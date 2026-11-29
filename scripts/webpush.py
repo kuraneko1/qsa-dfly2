@@ -33,6 +33,7 @@ SUBS_PATH = STATE_DIR / "subscriptions.json"
 PREFS_PATH = STATE_DIR / "notify_prefs.json"
 
 DEFAULT_PREFS = {
+    "task_queued": True,
     "gpu_ready": True,
     "train_done": True,
     "train_error": True,
@@ -257,7 +258,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Send Web Push notification to registered iOS/PWA devices")
     parser.add_argument("--title", required=True)
     parser.add_argument("--body", required=True)
-    parser.add_argument("--event", default="test", choices=["test", "gpu_ready", "train_done", "train_error", "checkpoint"])
+    parser.add_argument("--event", default="test", choices=["test", "task_queued", "gpu_ready", "train_done", "train_error", "checkpoint"])
     parser.add_argument("--url", default="/")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()

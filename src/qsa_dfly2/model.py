@@ -440,7 +440,9 @@ def lk_dpace_loss(
     kl = (p * (log_p - log_q)).sum(dim=-1)
 
     lam = overlap.detach().clamp(0.0, 1.0)
-    slot_loss = lam * kl + (1.0 - lam) * tv
+    # Keep a minimum KL weight floor (0.25) so early steps (overlap ~ 0) get strong log-prob gradients
+    kl_w = lam.clamp(min=0.25)
+    slot_loss = kl_w * kl + (1.0 - lam) * tv
 
     if target_ids is not None:
         ce = F.cross_entropy(

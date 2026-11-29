@@ -412,6 +412,13 @@ def render_html(token: str) -> str:
         <div class="card-head"><span>Notification Triggers</span></div>
         <div class="row-item">
           <span class="row-left">
+            <svg class="ico" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+            <strong>タスクキュー投入時</strong>
+          </span>
+          <label class="switch"><input type="checkbox" id="pref_task_queued" onchange="savePrefs()"><span class="slider"></span></label>
+        </div>
+        <div class="row-item">
+          <span class="row-left">
             <svg class="ico" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
             <strong>GPU 確保完了・学習開始</strong>
           </span>
@@ -649,6 +656,7 @@ async function sendTestPush() {{
 
 async function savePrefs() {{
   const prefs = {{
+    task_queued: document.getElementById('pref_task_queued').checked,
     gpu_ready: document.getElementById('pref_gpu_ready').checked,
     train_done: document.getElementById('pref_train_done').checked,
     train_error: document.getElementById('pref_train_error').checked,

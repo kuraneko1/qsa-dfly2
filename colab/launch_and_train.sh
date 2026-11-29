@@ -37,6 +37,8 @@ cat << EOF > "${LOCAL_RUN_DIR}/run_meta.json"
 EOF
 echo "{\"phase\":\"provisioning\",\"step\":0,\"total_steps\":100,\"elapsed_sec\":0}" > "${LOCAL_RUN_DIR}/metrics.jsonl"
 
+notify "task_queued" "Colab WebUI" "Phase 1 スモーク (${SESSION}) をタスクキューに投入しました。GPU 確保待機を開始します。"
+
 # 1. Provision GPU session (A100 -> H100 -> G4, with optional retry loop)
 ACQUIRED=""
 ROUND=0

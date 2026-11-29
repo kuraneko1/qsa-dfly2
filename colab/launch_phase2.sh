@@ -52,6 +52,8 @@ cat << EOF > "${LOCAL_RUN_DIR}/run_meta.json"
 EOF
 echo "{\"phase\":\"provisioning\",\"step\":0,\"total_steps\":${STEPS},\"elapsed_sec\":0}" > "${LOCAL_RUN_DIR}/metrics.jsonl"
 
+notify "task_queued" "Colab WebUI" "Phase 2a 本学習 (${SESSION}) をタスクキューに投入しました。GPU 確保待機を開始します。"
+
 # 1. Provision GPU (prioritize G4 96GB -> A100 -> H100) with duplicate guard
 ACQUIRED=""
 ROUND=0
