@@ -131,14 +131,12 @@ def render_html(token: str) -> str:
   }}
   * {{ box-sizing: border-box; -webkit-tap-highlight-color: transparent; }}
   html, body {{
-    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    position: fixed; inset: 0;
+    background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Hiragino Sans", sans-serif;
     -webkit-font-smoothing: antialiased;
-  }}
-  body {{
-    padding-top: calc(56px + var(--safe-top));
-    padding-bottom: calc(78px + var(--safe-bot));
-    min-height: 100vh;
+    overscroll-behavior: none;
   }}
   svg.ico {{
     width: 17px; height: 17px; stroke: currentColor; fill: none;
@@ -169,7 +167,18 @@ def render_html(token: str) -> str:
   .phase-pill.train {{ color: var(--ok); border-color: rgba(52,211,153,0.28); background: rgba(52,211,153,0.08); }}
   .phase-pill.stopping, .phase-pill.stop_requested {{ color: var(--warn); border-color: rgba(245,158,11,0.3); background: rgba(245,158,11,0.08); }}
 
-  main {{ max-width: 720px; margin: 0 auto; padding: 14px 14px; }}
+  main {{
+    position: fixed;
+    top: calc(48px + var(--safe-top));
+    bottom: calc(62px + var(--safe-bot));
+    left: 0; right: 0;
+    overflow-y: auto; overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-y: contain;
+    padding: 14px 14px 20px;
+  }}
+  .main-inner {{ max-width: 720px; margin: 0 auto; }}
+  .table-wrap {{ width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }}
   .panel {{ display: none; animation: fadeIn .16s ease; }}
   .panel.active {{ display: block; }}
   @keyframes fadeIn {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}
@@ -222,7 +231,7 @@ def render_html(token: str) -> str:
     margin: 0; background: #060608; border: 1px solid var(--border); border-radius: 10px;
     padding: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px; line-height: 1.55; color: #d4d4d8;
-    height: calc(100vh - 245px - var(--safe-top) - var(--safe-bot)); min-height: 280px;
+    height: 58vh; min-height: 260px;
     overflow: auto; white-space: pre-wrap; word-break: break-word;
   }}
 
@@ -303,6 +312,7 @@ def render_html(token: str) -> str:
   </header>
 
   <main>
+   <div class="main-inner">
     <div class="run-picker">
       <select id="runSelect" onchange="onRunChange()"></select>
     </div>
@@ -346,10 +356,10 @@ def render_html(token: str) -> str:
       </div>
       <div class="card">
         <div class="card-head"><span>Recent Steps</span></div>
-        <table>
+        <div class="table-wrap"><table>
           <thead><tr><th>Step</th><th>Phase</th><th>Loss</th><th>τ</th><th>Slots</th><th>tok/s</th></tr></thead>
           <tbody id="histBody"></tbody>
-        </table>
+        </table></div>
       </div>
     </section>
 
@@ -451,6 +461,7 @@ def render_html(token: str) -> str:
         <div class="toast" id="ctrlMsg"></div>
       </div>
     </section>
+   </div>
   </main>
 
   <nav class="tabbar">
