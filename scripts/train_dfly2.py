@@ -312,8 +312,19 @@ def extract_real_qsa_cache(
         captured_last_h.clear()
         out = model(input_ids=input_ids, use_cache=True, logits_to_keep=1)
         pkv = out.past_key_values
-        ks = [pkv.key_cache[il][0].detach().to(torch.bfloat16).cpu() for il in cfg.paired_layers]
-        vs = [pkv.value_cache[il][0].detach().to(torch.bfloat16).cpu() for il in cfg.paired_layers]
+        def _get_kv(cache_obj, layer_idx):
+            if hasattr(cache_obj, "layers") and layer_idx < len(cache_obj.layers):
+                lyr = cache_obj.layers[layer_idx]
+                return lyr.keys[0], lyr.values[0]
+            if hasattr(cache_obj, "key_cache"):
+                return cache_obj.key_cache[layer_idx][0], cache_obj.value_cache[layer_idx][0]
+            k, v = cache_obj[layer_idx]
+            return k[0], v[0]
+        ks, vs = [], []
+        for il in cfg.paired_layers:
+            k_t, v_t = _get_kv(pkv, il)
+            ks.append(k_t.detach().to(torch.bfloat16).cpu())
+            vs.append(v_t.detach().to(torch.bfloat16).cpu())
         tops = [captured_top[il] for il in cfg.paired_layers]
 
         torch.save(
