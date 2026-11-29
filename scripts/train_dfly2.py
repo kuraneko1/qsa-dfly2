@@ -30,6 +30,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import shutil
 import time
 from pathlib import Path
@@ -392,6 +393,22 @@ def train_from_cache(
     ckpt_dir = out_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+    stop_flag = out_dir / "STOP"
+    if stop_flag.exists():
+        stop_flag.unlink()
+    meta = {
+        "title": f"Qwen3.8-27B QSA x DFly2 ({out_dir.name})",
+        "paired_layers": list(cfg.paired_layers),
+        "gamma": cfg.gamma,
+        "steps": steps,
+        "lr": lr,
+        "n_anchors": n_anchors,
+        "pid": os.getpid(),
+        "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    meta_path = out_dir / "run_meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    mirror_file(meta_path, mirror_dir)
 
     bundle = torch.load(cache_dir / "init_bundle.pt", map_location="cpu")
     emb_w = bundle["embed_weight"].to(device=device, dtype=dtype)
@@ -471,6 +488,14 @@ def train_from_cache(
     last_loss = float("nan")
     try:
         for step in range(start_step + 1, steps + 1):
+            if stop_flag.exists():
+                print(f"[STOP] Graceful stop requested before step {step}. Saving checkpoint & exiting...", flush=True)
+                append_metric(
+                    metrics_path,
+                    {"phase": "stopping", "step": last_step, "total_steps": steps, "elapsed_sec": round(time.time() - t0, 2)},
+                    mirror_dir,
+                )
+                break
             last_step = step
             st = time.time()
             # Cosine LR schedule
@@ -542,9 +567,15 @@ def train_from_cache(
                 mirror_file(resume_path, mirror_dir, "checkpoints/resume_state.pt")
                 write_manifest(out_dir, cfg, {"last_step": step, "last_loss": last_loss, "best_tau": best_tau}, mirror_dir)
     finally:
-        # Always save final weights and manifest even if interrupted
+        # Always save final weights, resume state, and manifest even if interrupted or gracefully stopped
         final_path = save_weights(drafter.state_dict(), out_dir / "final.safetensors")
         mirror_file(final_path, mirror_dir)
+        resume_path = ckpt_dir / "resume_state.pt"
+        torch.save(
+            {"model": drafter.state_dict(), "optimizer": opt.state_dict(), "step": last_step, "best_tau": best_tau},
+            resume_path,
+        )
+        mirror_file(resume_path, mirror_dir, "checkpoints/resume_state.pt")
         write_manifest(out_dir, cfg, {"last_step": last_step, "last_loss": last_loss, "best_tau": best_tau}, mirror_dir)
         append_metric(
             metrics_path,
