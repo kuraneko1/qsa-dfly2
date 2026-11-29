@@ -46,6 +46,10 @@ while ! colab sessions 2>/dev/null | grep -q "${SESSION}"; do
     exit 0
   fi
   for GPU_SPEC in "A100 --high-mem" "H100" "G4" "A100"; do
+    if colab sessions 2>/dev/null | grep -q "${SESSION}"; then
+      ACQUIRED="existing"
+      break
+    fi
     echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: ${GPU_SPEC}..."
     if timeout 25 colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
       ACQUIRED="${GPU_SPEC}"
