@@ -44,6 +44,7 @@ from qsa_dfly2.model import (
     DFly2Config,
     DFly2Drafter,
     ZeroCenteredRMSNorm,
+    apply_partial_rope,
     chunked_lk_dpace_loss,
 )
 
@@ -269,6 +270,8 @@ def extract_real_qsa_cache(
 
     # Register lightweight hooks on paired QSA layers and final decoder layer
     captured_top: dict[int, torch.Tensor] = {}
+    captured_k: dict[int, torch.Tensor] = {}
+    captured_v: dict[int, torch.Tensor] = {}
     captured_last_h: list[torch.Tensor] = []
 
     def make_qsa_pre_hook(layer_idx: int):
@@ -276,6 +279,19 @@ def extract_real_qsa_cache(
             hidden_states = args[0] if args else kwargs["hidden_states"]
             pos_emb = args[1] if len(args) > 1 else kwargs["position_embeddings"]
             cos, sin = pos_emb
+            b, l, _ = hidden_states.shape
+            k = module.k_norm(module.k_proj(hidden_states).view(b, l, -1, module.head_dim)).transpose(1, 2)
+            v = module.v_proj(hidden_states).view(b, l, -1, module.head_dim).transpose(1, 2)
+            rope_d = min(cfg.rope_dim, cos.shape[-1])
+            k = apply_partial_rope(
+                k,
+                cos[:, None, :, :rope_d].to(k.dtype),
+                sin[:, None, :, :rope_d].to(k.dtype),
+                rope_d,
+            )
+            captured_k[layer_idx] = k[0].detach().to(torch.bfloat16).cpu()
+            captured_v[layer_idx] = v[0].detach().to(torch.bfloat16).cpu()
+
             indexer = module._qsa_indexer
             scores, valid = indexer(hidden_states.float(), cos[0].float(), sin[0].float())
             nb = scores.shape[-1]
@@ -283,7 +299,7 @@ def extract_real_qsa_cache(
             if kb > 0:
                 top_idx = scores.topk(kb, dim=-1).indices[0].to(torch.int32).cpu()
             else:
-                top_idx = torch.zeros(hidden_states.shape[1], 1, dtype=torch.int32)
+                top_idx = torch.zeros(l, 1, dtype=torch.int32)
             captured_top[layer_idx] = top_idx
 
         return _hook
@@ -309,22 +325,12 @@ def extract_real_qsa_cache(
         input_ids = torch.tensor([ids], dtype=torch.long, device="cuda")
 
         captured_top.clear()
+        captured_k.clear()
+        captured_v.clear()
         captured_last_h.clear()
-        out = model(input_ids=input_ids, use_cache=True, logits_to_keep=1)
-        pkv = out.past_key_values
-        def _get_kv(cache_obj, layer_idx):
-            if hasattr(cache_obj, "layers") and layer_idx < len(cache_obj.layers):
-                lyr = cache_obj.layers[layer_idx]
-                return lyr.keys[0], lyr.values[0]
-            if hasattr(cache_obj, "key_cache"):
-                return cache_obj.key_cache[layer_idx][0], cache_obj.value_cache[layer_idx][0]
-            k, v = cache_obj[layer_idx]
-            return k[0], v[0]
-        ks, vs = [], []
-        for il in cfg.paired_layers:
-            k_t, v_t = _get_kv(pkv, il)
-            ks.append(k_t.detach().to(torch.bfloat16).cpu())
-            vs.append(v_t.detach().to(torch.bfloat16).cpu())
+        out = model(input_ids=input_ids, use_cache=False, logits_to_keep=1)
+        ks = [captured_k[il] for il in cfg.paired_layers]
+        vs = [captured_v[il] for il in cfg.paired_layers]
         tops = [captured_top[il] for il in cfg.paired_layers]
 
         torch.save(
@@ -351,7 +357,7 @@ def extract_real_qsa_cache(
             mirror_dir,
         )
         print(f"[extract {saved:03d}/{num_samples}] len={len(ids)} vram={torch.cuda.memory_allocated()/(1024**3):.1f}GB", flush=True)
-        del out, pkv
+        del out
         torch.cuda.empty_cache()
 
     for h in handles:
