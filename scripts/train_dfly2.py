@@ -164,8 +164,10 @@ def gather_block_kv(
     return ctx_k, ctx_v, valid[:, None, None, :]
 
 
-def load_text_samples(data_path: Path | None, num_samples: int, hf_dataset: str) -> list[str]:
-    """Load training texts from a local jsonl/jsonl.gz/txt file or HF streaming dataset."""
+def load_text_samples(
+    data_path: Path | None, num_samples: int, hf_dataset: str, mix_domains: bool = False, skip_offset: int = 0
+) -> list[str]:
+    """Load training texts from local file or ungated HF streaming datasets (web + code + math/reasoning)."""
     texts: list[str] = []
     if data_path is not None and data_path.exists():
         opener = gzip.open if data_path.suffix == ".gz" else open
@@ -177,27 +179,73 @@ def load_text_samples(data_path: Path | None, num_samples: int, hf_dataset: str)
                         if key in obj and isinstance(obj[key], str) and len(obj[key]) > 200:
                             texts.append(obj[key])
                             break
-                    if len(texts) >= num_samples:
+                    if len(texts) >= num_samples + skip_offset:
                         break
             else:
                 raw = f.read()
                 chunk = max(4000, len(raw) // max(1, num_samples))
                 for i in range(0, len(raw), chunk):
-                    if len(texts) >= num_samples:
+                    if len(texts) >= num_samples + skip_offset:
                         break
                     texts.append(raw[i : i + chunk])
-        return texts
+        return texts[skip_offset : skip_offset + num_samples]
 
     from datasets import load_dataset
 
-    ds = load_dataset(hf_dataset, "sample-10BT", split="train", streaming=True)
-    for row in ds:
-        txt = row.get("text") or row.get("content") or ""
-        if len(txt) > 1500:
-            texts.append(txt)
-        if len(texts) >= num_samples:
-            break
-    return texts
+    def _pull(ds_name: str, config: str | None, quota: int, min_chars: int = 1200) -> list[str]:
+        out: list[str] = []
+        try:
+            ds = load_dataset(ds_name, config, split="train", streaming=True) if config else load_dataset(ds_name, split="train", streaming=True)
+            seen = 0
+            for row in ds:
+                txt = ""
+                if "text" in row and isinstance(row["text"], str):
+                    txt = row["text"]
+                elif "content" in row and isinstance(row["content"], str):
+                    txt = row["content"]
+                elif "messages" in row and isinstance(row["messages"], list):
+                    txt = "
+
+".join(f"{m.get('role','')}: {m.get('content','')}" for m in row["messages"] if isinstance(m, dict))
+                elif "problem" in row and "solution" in row:
+                    txt = f"Problem:
+{row['problem']}
+
+Solution:
+{row['solution']}"
+                elif "instruction" in row and "response" in row:
+                    txt = f"Instruction:
+{row['instruction']}
+
+Response:
+{row['response']}"
+                if len(txt) < min_chars:
+                    continue
+                if seen < skip_offset:
+                    seen += 1
+                    continue
+                out.append(txt)
+                if len(out) >= quota:
+                    break
+        except Exception as e:
+            print(f"[data] warning: failed to stream {ds_name} ({e}), falling back", flush=True)
+        return out
+
+    if mix_domains:
+        q_math = max(1, int(num_samples * 0.35))
+        q_code = max(1, int(num_samples * 0.35))
+        q_web = max(1, num_samples - q_math - q_code)
+        texts.extend(_pull("open-r1/OpenR1-Math-220k", "default", q_math, min_chars=1500))
+        texts.extend(_pull("ise-uiuc/Magicoder-Evol-Instruct-110K", None, q_code, min_chars=800))
+        if len(texts) < num_samples:
+            texts.extend(_pull(hf_dataset, "sample-10BT", num_samples - len(texts), min_chars=2500))
+        # Interleave so every batch sees mixed domains
+        import random
+        rng = random.Random(42 + skip_offset)
+        rng.shuffle(texts)
+        return texts[:num_samples]
+
+    return _pull(hf_dataset, "sample-10BT", num_samples, min_chars=1500)
 
 
 @torch.no_grad()
@@ -212,6 +260,8 @@ def extract_real_qsa_cache(
     data_path: Path | None,
     hf_dataset: str,
     top_k_blocks: int = 512,
+    mix_domains: bool = False,
+    skip_offset: int = 0,
 ) -> None:
     """Stage A: Load BF16 Qwen3.8-27B QSA, dump paired-layer (K, V, top_blocks) + h_last + init_bundle."""
     from transformers import AutoModelForImageTextToText, AutoTokenizer
@@ -313,7 +363,7 @@ def extract_real_qsa_cache(
         handles.append(lm.layers[il].self_attn.register_forward_pre_hook(make_qsa_pre_hook(il), with_kwargs=True))
     handles.append(lm.layers[-1].register_forward_hook(last_layer_hook))
 
-    texts = load_text_samples(data_path, num_samples * 2, hf_dataset)
+    texts = load_text_samples(data_path, num_samples * 2, hf_dataset, mix_domains=mix_domains, skip_offset=skip_offset)
     saved = 0
     for txt in texts:
         if saved >= num_samples:
@@ -404,6 +454,8 @@ def train_from_cache(
     device: torch.device,
     dtype: torch.dtype,
     resume_ckpt: Path | None = None,
+    grad_accum: int = 1,
+    warmup_steps: int = 20,
 ) -> None:
     """Stage B: Train DFly2Drafter from SSD cache with checkpoints, best tracking, and manifest."""
     metrics_path = out_dir / "metrics.jsonl"
@@ -515,26 +567,35 @@ def train_from_cache(
                 break
             last_step = step
             st = time.time()
-            # Cosine LR schedule
-            progress = (step - 1) / max(1, steps - 1)
-            cur_lr = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+            # Linear warmup + Cosine LR schedule
+            if warmup_steps > 0 and step <= warmup_steps:
+                cur_lr = lr * (step / max(1, warmup_steps))
+            else:
+                progress = (step - warmup_steps) / max(1, steps - warmup_steps)
+                cur_lr = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
             for pg in opt.param_groups:
                 pg["lr"] = cur_lr
 
             drafter.train()
-            draft_h, teacher_h, target_ids = forward_sample(train_files[(step - 1) % len(train_files)], is_eval=False)
-
             opt.zero_grad(set_to_none=True)
-            loss = chunked_lk_dpace_loss(
-                draft_h, teacher_h, head_w, target_norm=target_norm, target_ids=target_ids,
-                chunk_blocks=chunk_blocks, dpace_alpha=0.5,
-            )
-            loss.backward()
+            accum_loss = 0.0
+            last_dh, last_th = None, None
+            for ga in range(max(1, grad_accum)):
+                fidx = ((step - 1) * max(1, grad_accum) + ga) % len(train_files)
+                draft_h, teacher_h, target_ids = forward_sample(train_files[fidx], is_eval=False)
+                loss = chunked_lk_dpace_loss(
+                    draft_h, teacher_h, head_w, target_norm=target_norm, target_ids=target_ids,
+                    chunk_blocks=chunk_blocks, dpace_alpha=0.5,
+                ) / max(1, grad_accum)
+                loss.backward()
+                accum_loss += loss.item()
+                last_dh, last_th = draft_h.detach(), teacher_h
+
             torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
             opt.step()
 
-            mean_tau, slot_acc = compute_slot_acceptance_metrics(draft_h.detach(), teacher_h, head_w, target_norm)
-            last_loss = loss.item()
+            mean_tau, slot_acc = compute_slot_acceptance_metrics(last_dh, last_th, head_w, target_norm)
+            last_loss = accum_loss
             dt = max(time.time() - st, 1e-6)
             vram_gb = torch.cuda.memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
             rec = {
@@ -545,7 +606,7 @@ def train_from_cache(
                 "mean_tau": round(mean_tau, 4),
                 "slot_acc": slot_acc,
                 "lr": round(cur_lr, 7),
-                "tok_per_sec": round((n_anchors * cfg.gamma) / dt, 1),
+                "tok_per_sec": round((n_anchors * cfg.gamma * max(1, grad_accum)) / dt, 1),
                 "vram_gb": round(vram_gb, 2),
                 "elapsed_sec": round(time.time() - t0, 2),
             }
@@ -654,6 +715,10 @@ def main() -> None:
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--eval-every", type=int, default=25)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--mix-domains", action="store_true", help="Mix math/reasoning + code + web datasets")
+    parser.add_argument("--skip-offset", type=int, default=0)
+    parser.add_argument("--grad-accum", type=int, default=1)
+    parser.add_argument("--warmup-steps", type=int, default=20)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -675,6 +740,8 @@ def main() -> None:
             seq_len=args.seq_len,
             data_path=args.data_path,
             hf_dataset=args.hf_dataset,
+            mix_domains=args.mix_domains,
+            skip_offset=args.skip_offset,
         )
 
     train_from_cache(
@@ -691,6 +758,8 @@ def main() -> None:
         device=device,
         dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
         resume_ckpt=args.resume,
+        grad_accum=args.grad_accum,
+        warmup_steps=args.warmup_steps,
     )
 
 
