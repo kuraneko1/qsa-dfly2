@@ -6,7 +6,7 @@ set -euo pipefail
 
 SESSION="${SESSION:-dfly2-smoke}"
 RETRY_WAIT="${RETRY_WAIT:-1}"          # 1 = keep retrying A100/H100/G4 until acquired
-RETRY_INTERVAL="${RETRY_INTERVAL:-180}" # seconds between retry rounds
+RETRY_INTERVAL="${RETRY_INTERVAL:-60}" # seconds between retry rounds
 REPO_DIR="$HOME/projects/qsa-dfly2"
 LOCAL_RUN_DIR="${REPO_DIR}/runs/${SESSION}"
 REMOTE_DIR="/content/runs/smoke"
@@ -47,7 +47,7 @@ while ! colab sessions 2>/dev/null | grep -q "${SESSION}"; do
   fi
   for GPU_SPEC in "A100 --high-mem" "H100" "G4" "A100"; do
     echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: ${GPU_SPEC}..."
-    if timeout 45 colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
+    if timeout 25 colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
       ACQUIRED="${GPU_SPEC}"
       break
     fi
