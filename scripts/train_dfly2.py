@@ -148,16 +148,27 @@ def gather_block_kv(
     k_seq: torch.Tensor,
     v_seq: torch.Tensor,
     top_blocks: torch.Tensor,
+    anchors: torch.Tensor | None = None,
     block_size: int = 4,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather target GQA K/V for top_blocks plus the current tail block right before each anchor."""
     n_kv, seq_len, head_dim = k_seq.shape
     n_anc, k_blk = top_blocks.shape
     offsets = torch.arange(block_size, device=top_blocks.device, dtype=torch.long)
     tok_idx = top_blocks.long().unsqueeze(-1) * block_size + offsets
     tok_idx = tok_idx.reshape(n_anc, k_blk * block_size)
-    valid = (tok_idx >= 0) & (tok_idx < seq_len)
-    safe_idx = tok_idx.clamp(0, seq_len - 1)
 
+    if anchors is not None:
+        # Include the incomplete tail block [((A-1)//r)*r .. A-1] excluded from QSAIndexer block scoring
+        tail_offsets = torch.arange(-block_size, 0, device=top_blocks.device, dtype=torch.long)
+        tail_idx = anchors.long().unsqueeze(-1) + tail_offsets  # [N_anc, block_size]
+        tok_idx = torch.cat((tok_idx, tail_idx), dim=-1)
+        # Strict causality: context must be strictly before anchor (kv_idx < anchor)
+        valid = (tok_idx >= 0) & (tok_idx < anchors.long().unsqueeze(-1)) & (tok_idx < seq_len)
+    else:
+        valid = (tok_idx >= 0) & (tok_idx < seq_len)
+
+    safe_idx = tok_idx.clamp(0, seq_len - 1)
     flat_idx = safe_idx.reshape(-1)
     ctx_k = k_seq[:, flat_idx, :].view(n_kv, n_anc, -1, head_dim).permute(1, 0, 2, 3).contiguous()
     ctx_v = v_seq[:, flat_idx, :].view(n_kv, n_anc, -1, head_dim).permute(1, 0, 2, 3).contiguous()
@@ -518,7 +529,7 @@ def train_from_cache(
 
         ctx_ks, ctx_vs, ctx_masks = [], [], []
         for i in range(cfg.num_layers):
-            ck, cv, cm = gather_block_kv(ks[i], vs[i], tops[i][anchors - 1], block_size=4)
+            ck, cv, cm = gather_block_kv(ks[i], vs[i], tops[i][anchors - 1], anchors=anchors, block_size=4)
             ctx_ks.append(ck)
             ctx_vs.append(cv)
             ctx_masks.append(cm)
