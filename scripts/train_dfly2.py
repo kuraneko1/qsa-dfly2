@@ -204,21 +204,11 @@ def load_text_samples(
                 elif "content" in row and isinstance(row["content"], str):
                     txt = row["content"]
                 elif "messages" in row and isinstance(row["messages"], list):
-                    txt = "
-
-".join(f"{m.get('role','')}: {m.get('content','')}" for m in row["messages"] if isinstance(m, dict))
+                    txt = "\n\n".join(f"{m.get('role','')}: {m.get('content','')}" for m in row["messages"] if isinstance(m, dict))
                 elif "problem" in row and "solution" in row:
-                    txt = f"Problem:
-{row['problem']}
-
-Solution:
-{row['solution']}"
+                    txt = f"Problem:\n{row['problem']}\n\nSolution:\n{row['solution']}"
                 elif "instruction" in row and "response" in row:
-                    txt = f"Instruction:
-{row['instruction']}
-
-Response:
-{row['response']}"
+                    txt = f"Instruction:\n{row['instruction']}\n\nResponse:\n{row['response']}"
                 if len(txt) < min_chars:
                     continue
                 if seen < skip_offset:
