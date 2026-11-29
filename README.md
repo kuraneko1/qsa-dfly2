@@ -18,7 +18,7 @@
 | Indexer 学習資産 | `~/projects/qsa-indexer-forge` | `QSAIndexer` / `modeling_qsa.py` / 16k-64k データ |
 | 推論エンジン (Phase 1) | `kuraneko1/Qwen3.8-27B-QSA-llama.cpp` | `qwen35.cpp` + `ggml-cuda/qsa-attn.cu` |
 | 推論エンジン (将来) | `Strata` | 共通 GGUF 仕様 (`dfly2.*`) で後から統合 |
-| Z170 PC | V100 32GB (GPU0 空き) + PG500-216 32GB (GPU1) | 推論・Phase 0 検証・GGUF 変換・ベンチマーク |
+| Z170 PC | **GPU1 専用** (`CUDA_VISIBLE_DEVICES=1`, PG500-216 32GB) ※GPU0 は別エージェント使用中のため厳禁 | 推論・GGUF 変換・ベンチマーク |
 | Ubuntu PC | RTX 4070 12GB / `gh` / `colab` CLI | 開発・GitHub 管理・Colab 実行制御 |
 | Google Colab | `colab` CLI v0.8.0 (残高 1000.00 CU) | クラウド GPU での Phase 0 検証・学習実験 |
 
