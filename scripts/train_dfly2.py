@@ -4,19 +4,33 @@ Two-stage execution fits BF16 27B target + 1B DFly2 drafter cleanly on a single 
 (Colab A100-80GB / H100-80GB) with zero quantization compromise:
   Stage A (extract): Load frozen BF16 27B QSA -> dump paired-layer (K, V, top_blocks)
                      + last_hidden + init_bundle.pt to local SSD -> free 27B.
-  Stage B (train):   Initialize DFly2Drafter from init_bundle.pt -> train with
-                     Chunked LK + D-PACE (alpha=0.5) -> emit real-time metrics.jsonl.
+  Stage B (train):   Initialize DFly2Drafter from init_bundle.pt (target weight copy)
+                     -> train with Chunked LK + D-PACE (alpha=0.5)
+                     -> emit real-time metrics.jsonl, periodic checkpoints, best/final
+                     safetensors, manifest.json (SHA256), and optional Google Drive mirror.
 
-Local end-to-end verification (no 27B download, runs in seconds on CPU/GPU):
-  PYTHONPATH=src python scripts/train_dfly2.py --synthetic-e2e --out-dir /tmp/dfly2-e2e
+Examples:
+  # Local synthetic E2E check:
+  PYTHONPATH=src python scripts/train_dfly2.py --synthetic-e2e --out-dir /tmp/dfly2-e2e --steps 20
+
+  # Colab A100/H100 80GB Phase 1 smoke (real BF16 Qwen3.8-27B-QSA):
+  PYTHONPATH=src python scripts/train_dfly2.py \
+      --model-id higa2515/Qwen3.8-27B-QSA-BF16 \
+      --out-dir /content/runs/smoke \
+      --mirror-dir /content/drive/MyDrive/qsa-dfly2-runs/smoke \
+      --num-samples 24 --seq-len 4096 --steps 150 --save-every 50
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gc
+import gzip
+import hashlib
 import json
 import math
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -33,23 +47,77 @@ from qsa_dfly2.model import (
 )
 
 
-def append_metric(metrics_path: Path, record: dict[str, Any]) -> None:
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def save_weights(state_dict: dict[str, torch.Tensor], path: Path) -> Path:
+    """Save weights as safetensors when available, falling back to .pt."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cpu_sd = {k: v.detach().cpu().contiguous() for k, v in state_dict.items()}
+    try:
+        from safetensors.torch import save_file
+
+        if path.suffix != ".safetensors":
+            path = path.with_suffix(".safetensors")
+        save_file(cpu_sd, str(path))
+        return path
+    except ImportError:
+        pt_path = path.with_suffix(".pt")
+        torch.save(cpu_sd, pt_path)
+        return pt_path
+
+
+def mirror_file(src: Path, mirror_dir: Path | None, rel_name: str | None = None) -> None:
+    if mirror_dir is None or not src.exists():
+        return
+    dst = mirror_dir / (rel_name or src.name)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+
+
+def write_manifest(out_dir: Path, cfg: DFly2Config, summary: dict[str, Any], mirror_dir: Path | None) -> None:
+    cfg_path = out_dir / "config.json"
+    cfg_path.write_text(json.dumps(dataclasses.asdict(cfg), indent=2), encoding="utf-8")
+    mirror_file(cfg_path, mirror_dir)
+
+    files = []
+    for p in sorted(out_dir.rglob("*")):
+        if p.is_file() and p.parent.name != "cache" and p.name != "manifest.json":
+            rel = str(p.relative_to(out_dir))
+            files.append({"path": rel, "bytes": p.stat().st_size, "sha256": sha256_file(p)})
+
+    manifest = {
+        "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "summary": summary,
+        "files": files,
+    }
+    m_path = out_dir / "manifest.json"
+    m_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    mirror_file(m_path, mirror_dir)
+
+
+def append_metric(metrics_path: Path, record: dict[str, Any], mirror_dir: Path | None = None) -> None:
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     with metrics_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
         f.flush()
+    mirror_file(metrics_path, mirror_dir)
 
 
 def build_rope_cos_sin(
     positions: torch.Tensor, rope_dim: int, rope_theta: float = 10_000_000.0
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute partial RoPE cos/sin for arbitrary positions [..., L]."""
     half = rope_dim // 2
     inv_freq = 1.0 / (
         rope_theta ** (torch.arange(0, half, device=positions.device, dtype=torch.float32) / half)
     )
-    freqs = positions.float().unsqueeze(-1) * inv_freq  # [..., L, half]
-    emb = torch.cat((freqs, freqs), dim=-1)             # [..., L, rope_dim]
+    freqs = positions.float().unsqueeze(-1) * inv_freq
+    emb = torch.cat((freqs, freqs), dim=-1)
     return emb.cos(), emb.sin()
 
 
@@ -60,7 +128,6 @@ def compute_slot_acceptance_metrics(
     lm_head_weight: torch.Tensor,
     target_norm: nn.Module | None,
 ) -> tuple[float, list[float]]:
-    """Compute greedy/distribution overlap acceptance per slot and mean accepted length tau."""
     dh = target_norm(draft_hidden) if target_norm is not None else draft_hidden
     th = target_norm(teacher_hidden) if target_norm is not None else teacher_hidden
     d_logits = F.linear(dh.to(lm_head_weight.dtype), lm_head_weight).float()
@@ -68,10 +135,8 @@ def compute_slot_acceptance_metrics(
 
     p = F.softmax(t_logits, dim=-1)
     q = F.softmax(d_logits, dim=-1)
-    # Per-slot expected acceptance probability: sum_v min(p_v, q_v)
-    acc = torch.minimum(p, q).sum(dim=-1)  # [N_blocks, gamma]
+    acc = torch.minimum(p, q).sum(dim=-1)
     slot_means = acc.mean(dim=0).tolist()
-    # Expected accepted length including bonus token: 1 + sum_k prod_{i<=k} acc_i
     surv = torch.cumprod(acc, dim=-1)
     mean_tau = (1.0 + surv.sum(dim=-1)).mean().item()
     return mean_tau, [round(x, 4) for x in slot_means]
@@ -83,22 +148,13 @@ def gather_block_kv(
     top_blocks: torch.Tensor,
     block_size: int = 4,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Gather target GQA K/V tokens for selected top_blocks.
-
-    Args:
-        k_seq, v_seq: [n_kv, T, head_dim]
-        top_blocks: [N_anchors, K_blk] int32 block indices (-1 for padding)
-    Returns:
-        ctx_k, ctx_v: [N_anchors, n_kv, M, head_dim] where M = K_blk * block_size
-        valid_mask: [N_anchors, 1, 1, M] bool
-    """
     n_kv, seq_len, head_dim = k_seq.shape
     n_anc, k_blk = top_blocks.shape
     offsets = torch.arange(block_size, device=top_blocks.device, dtype=torch.long)
-    tok_idx = top_blocks.long().unsqueeze(-1) * block_size + offsets  # [N_anc, K_blk, r]
+    tok_idx = top_blocks.long().unsqueeze(-1) * block_size + offsets
     tok_idx = tok_idx.reshape(n_anc, k_blk * block_size)
     valid = (tok_idx >= 0) & (tok_idx < seq_len)
-    safe_idx = tok_idx.clamp(0, seq_len - 1)  # [N_anc, M]
+    safe_idx = tok_idx.clamp(0, seq_len - 1)
 
     flat_idx = safe_idx.reshape(-1)
     ctx_k = k_seq[:, flat_idx, :].view(n_kv, n_anc, -1, head_dim).permute(1, 0, 2, 3).contiguous()
@@ -106,88 +162,283 @@ def gather_block_kv(
     return ctx_k, ctx_v, valid[:, None, None, :]
 
 
-def run_synthetic_e2e(out_dir: Path, steps: int = 25, device: torch.device = torch.device("cpu")) -> None:
-    """End-to-end sanity check of Stage A (dump) -> Stage B (train + metrics.jsonl)."""
-    cache_dir = out_dir / "cache"
+def load_text_samples(data_path: Path | None, num_samples: int, hf_dataset: str) -> list[str]:
+    """Load training texts from a local jsonl/jsonl.gz/txt file or HF streaming dataset."""
+    texts: list[str] = []
+    if data_path is not None and data_path.exists():
+        opener = gzip.open if data_path.suffix == ".gz" else open
+        with opener(data_path, "rt", encoding="utf-8", errors="ignore") as f:
+            if data_path.name.endswith((".jsonl", ".jsonl.gz")):
+                for line in f:
+                    obj = json.loads(line)
+                    for key in ("text", "doc", "content", "prompt"):
+                        if key in obj and isinstance(obj[key], str) and len(obj[key]) > 200:
+                            texts.append(obj[key])
+                            break
+                    if len(texts) >= num_samples:
+                        break
+            else:
+                raw = f.read()
+                chunk = max(4000, len(raw) // max(1, num_samples))
+                for i in range(0, len(raw), chunk):
+                    if len(texts) >= num_samples:
+                        break
+                    texts.append(raw[i : i + chunk])
+        return texts
+
+    from datasets import load_dataset
+
+    ds = load_dataset(hf_dataset, "sample-10BT", split="train", streaming=True)
+    for row in ds:
+        txt = row.get("text") or row.get("content") or ""
+        if len(txt) > 1500:
+            texts.append(txt)
+        if len(texts) >= num_samples:
+            break
+    return texts
+
+
+@torch.no_grad()
+def extract_real_qsa_cache(
+    model_id: str,
+    cfg: DFly2Config,
+    cache_dir: Path,
+    metrics_path: Path,
+    mirror_dir: Path | None,
+    num_samples: int,
+    seq_len: int,
+    data_path: Path | None,
+    hf_dataset: str,
+    top_k_blocks: int = 512,
+) -> None:
+    """Stage A: Load BF16 Qwen3.8-27B QSA, dump paired-layer (K, V, top_blocks) + h_last + init_bundle."""
+    from transformers import AutoModelForImageTextToText, AutoTokenizer
+
     cache_dir.mkdir(parents=True, exist_ok=True)
-    metrics_path = out_dir / "metrics.jsonl"
-    if metrics_path.exists():
-        metrics_path.unlink()
-
-    cfg = DFly2Config(
-        hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-        rope_dim=8,
-        paired_layers=(3, 7, 11),
-        gamma=5,
-    )
-    vocab_size = 128
-    seq_len = 96
-    top_k_blk = 8
-
-    torch.manual_seed(42)
-    embed_w = torch.randn(vocab_size, cfg.hidden_size) * 0.05
-    lm_head_w = torch.randn(vocab_size, cfg.hidden_size) * 0.05
-    final_norm_w = torch.zeros(cfg.hidden_size)
-
-    # Stage A: dump synthetic target features to SSD
     t0 = time.time()
-    append_metric(metrics_path, {"phase": "extract_start", "step": 0, "total_steps": steps, "elapsed_sec": 0.0})
-    for s_idx in range(4):
-        input_ids = torch.randint(0, vocab_size, (seq_len,))
-        # Make teacher hidden smoothly correlated with next-token embeddings so drafter can learn fast
-        emb_seq = F.embedding(input_ids, embed_w)
-        last_hidden = torch.roll(emb_seq, shifts=-1, dims=0) * 8.0
-        ks = [torch.randn(cfg.num_key_value_heads, seq_len, cfg.head_dim) for _ in cfg.paired_layers]
-        vs = [torch.randn(cfg.num_key_value_heads, seq_len, cfg.head_dim) for _ in cfg.paired_layers]
-        n_blk = seq_len // 4
-        tops = [
-            torch.randint(0, max(1, n_blk - 1), (seq_len, min(top_k_blk, n_blk)), dtype=torch.int32)
-            for _ in cfg.paired_layers
-        ]
-        torch.save(
-            {"input_ids": input_ids, "last_hidden": last_hidden, "ks": ks, "vs": vs, "tops": tops},
-            cache_dir / f"sample_{s_idx:04d}.pt",
-        )
+    append_metric(metrics_path, {"phase": "extract_load_model", "step": 0, "total_steps": num_samples, "elapsed_sec": 0.0}, mirror_dir)
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    model = AutoModelForImageTextToText.from_pretrained(
+        model_id,
+        trust_remote_code=True,
+        torch_dtype=torch.bfloat16,
+        device_map={"": 0},
+    )
+    model.eval()
+    lm = model.model.language_model
+
+    # Export init bundle: embed, lm_head, final_norm, paired layers, and optional MTP fusion
+    paired_sd = {}
+    for idx, il in enumerate(cfg.paired_layers):
+        layer = lm.layers[il]
+        paired_sd[idx] = {
+            "input_layernorm.weight": layer.input_layernorm.weight.detach().cpu(),
+            "post_attention_layernorm.weight": layer.post_attention_layernorm.weight.detach().cpu(),
+            "self_attn.q_proj.weight": layer.self_attn.q_proj.weight.detach().cpu(),
+            "self_attn.k_proj.weight": layer.self_attn.k_proj.weight.detach().cpu(),
+            "self_attn.v_proj.weight": layer.self_attn.v_proj.weight.detach().cpu(),
+            "self_attn.o_proj.weight": layer.self_attn.o_proj.weight.detach().cpu(),
+            "self_attn.q_norm.weight": layer.self_attn.q_norm.weight.detach().cpu(),
+            "self_attn.k_norm.weight": layer.self_attn.k_norm.weight.detach().cpu(),
+            "mlp.gate_proj.weight": layer.mlp.gate_proj.weight.detach().cpu(),
+            "mlp.up_proj.weight": layer.mlp.up_proj.weight.detach().cpu(),
+            "mlp.down_proj.weight": layer.mlp.down_proj.weight.detach().cpu(),
+        }
+
+    mtp_fusion = None
+    mtp_mod = getattr(model, "mtp", None) or getattr(lm, "mtp", None)
+    if mtp_mod is not None and hasattr(mtp_mod, "fc"):
+        mtp_fusion = {
+            "pre_fc_norm_emb": mtp_mod.pre_fc_norm_embedding.weight.detach().cpu(),
+            "pre_fc_norm_hid": mtp_mod.pre_fc_norm_hidden.weight.detach().cpu(),
+            "fc": mtp_mod.fc.weight.detach().cpu(),
+        }
+
     torch.save(
-        {"embed_weight": embed_w, "lm_head_weight": lm_head_w, "final_norm_weight": final_norm_w},
+        {
+            "embed_weight": lm.embed_tokens.weight.detach().cpu(),
+            "lm_head_weight": model.lm_head.weight.detach().cpu(),
+            "final_norm_weight": lm.norm.weight.detach().cpu(),
+            "paired_layers_sd": paired_sd,
+            "mtp_fusion": mtp_fusion,
+        },
         cache_dir / "init_bundle.pt",
     )
+
+    # Register lightweight hooks on paired QSA layers and final decoder layer
+    captured_top: dict[int, torch.Tensor] = {}
+    captured_last_h: list[torch.Tensor] = []
+
+    def make_qsa_pre_hook(layer_idx: int):
+        def _hook(module, args, kwargs):
+            hidden_states = args[0] if args else kwargs["hidden_states"]
+            pos_emb = args[1] if len(args) > 1 else kwargs["position_embeddings"]
+            cos, sin = pos_emb
+            indexer = module._qsa_indexer
+            scores, valid = indexer(hidden_states.float(), cos[0].float(), sin[0].float())
+            nb = scores.shape[-1]
+            kb = min(nb, top_k_blocks)
+            if kb > 0:
+                top_idx = scores.topk(kb, dim=-1).indices[0].to(torch.int32).cpu()
+            else:
+                top_idx = torch.zeros(hidden_states.shape[1], 1, dtype=torch.int32)
+            captured_top[layer_idx] = top_idx
+
+        return _hook
+
+    def last_layer_hook(module, args, output):
+        h = output[0] if isinstance(output, tuple) else output
+        captured_last_h.append(h[0].detach().to(torch.bfloat16).cpu())
+
+    handles = []
+    for il in cfg.paired_layers:
+        handles.append(lm.layers[il].self_attn.register_forward_pre_hook(make_qsa_pre_hook(il), with_kwargs=True))
+    handles.append(lm.layers[-1].register_forward_hook(last_layer_hook))
+
+    texts = load_text_samples(data_path, num_samples * 2, hf_dataset)
+    saved = 0
+    for txt in texts:
+        if saved >= num_samples:
+            break
+        ids = tokenizer.encode(txt, add_special_tokens=True)
+        if len(ids) < max(256, seq_len // 2):
+            continue
+        ids = ids[:seq_len]
+        input_ids = torch.tensor([ids], dtype=torch.long, device="cuda")
+
+        captured_top.clear()
+        captured_last_h.clear()
+        out = model(input_ids=input_ids, use_cache=True, logits_to_keep=1)
+        pkv = out.past_key_values
+        ks = [pkv.key_cache[il][0].detach().to(torch.bfloat16).cpu() for il in cfg.paired_layers]
+        vs = [pkv.value_cache[il][0].detach().to(torch.bfloat16).cpu() for il in cfg.paired_layers]
+        tops = [captured_top[il] for il in cfg.paired_layers]
+
+        torch.save(
+            {
+                "input_ids": input_ids[0].cpu(),
+                "last_hidden": captured_last_h[0],
+                "ks": ks,
+                "vs": vs,
+                "tops": tops,
+            },
+            cache_dir / f"sample_{saved:04d}.pt",
+        )
+        saved += 1
+        append_metric(
+            metrics_path,
+            {
+                "phase": "extract",
+                "step": saved,
+                "total_steps": num_samples,
+                "seq_len": len(ids),
+                "vram_gb": round(torch.cuda.memory_allocated() / (1024**3), 2),
+                "elapsed_sec": round(time.time() - t0, 2),
+            },
+            mirror_dir,
+        )
+        print(f"[extract {saved:03d}/{num_samples}] len={len(ids)} vram={torch.cuda.memory_allocated()/(1024**3):.1f}GB", flush=True)
+        del out, pkv
+        torch.cuda.empty_cache()
+
+    for h in handles:
+        h.remove()
+    del model, lm
+    gc.collect()
+    torch.cuda.empty_cache()
     append_metric(
         metrics_path,
-        {"phase": "extract_done", "step": 0, "total_steps": steps, "samples": 4, "elapsed_sec": round(time.time() - t0, 2)},
+        {"phase": "extract_done", "step": saved, "total_steps": saved, "elapsed_sec": round(time.time() - t0, 2)},
+        mirror_dir,
     )
 
-    # Stage B: train DFly2Drafter from dumped SSD cache
-    bundle = torch.load(cache_dir / "init_bundle.pt", map_location=device)
-    emb_w = bundle["embed_weight"].to(device)
-    head_w = bundle["lm_head_weight"].to(device)
-    target_norm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps).to(device)
-    target_norm.weight.data.copy_(bundle["final_norm_weight"].to(device))
-    target_norm.requires_grad_(False)
 
-    drafter = DFly2Drafter(cfg).to(device)
+def init_drafter_from_bundle(drafter: DFly2Drafter, bundle: dict[str, Any]) -> None:
+    """Copy paired QSA layer Attention/FFN + optional MTP fusion weights into DFly2Drafter."""
+    paired_sd = bundle.get("paired_layers_sd")
+    if paired_sd is not None:
+        for i, layer in enumerate(drafter.layers):
+            if i in paired_sd:
+                layer.load_state_dict(paired_sd[i], strict=True)
     if drafter.correction is not None:
         drafter.correction.init_from_paired_attention(drafter.layers[-1].self_attn)
-    opt = torch.optim.AdamW(drafter.parameters(), lr=3e-3, weight_decay=0.01)
+    mtp_fusion = bundle.get("mtp_fusion")
+    if mtp_fusion is not None:
+        drafter.init_mtp_fusion_from_target(
+            mtp_fusion["pre_fc_norm_emb"],
+            mtp_fusion["pre_fc_norm_hid"],
+            mtp_fusion["fc"],
+        )
+
+
+def train_from_cache(
+    cfg: DFly2Config,
+    cache_dir: Path,
+    out_dir: Path,
+    mirror_dir: Path | None,
+    steps: int,
+    lr: float,
+    n_anchors: int,
+    save_every: int,
+    eval_every: int,
+    chunk_blocks: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    resume_ckpt: Path | None = None,
+) -> None:
+    """Stage B: Train DFly2Drafter from SSD cache with checkpoints, best tracking, and manifest."""
+    metrics_path = out_dir / "metrics.jsonl"
+    ckpt_dir = out_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+
+    bundle = torch.load(cache_dir / "init_bundle.pt", map_location="cpu")
+    emb_w = bundle["embed_weight"].to(device=device, dtype=dtype)
+    head_w = bundle["lm_head_weight"].to(device=device, dtype=dtype)
+    target_norm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps).to(device=device, dtype=dtype)
+    target_norm.weight.data.copy_(bundle["final_norm_weight"].to(device=device, dtype=dtype))
+    target_norm.requires_grad_(False)
+
+    drafter = DFly2Drafter(cfg).to(device=device, dtype=dtype)
+    init_drafter_from_bundle(drafter, bundle)
+    opt = torch.optim.AdamW(drafter.parameters(), lr=lr, weight_decay=0.01)
+
+    start_step = 0
+    best_tau = -1.0
+    if resume_ckpt is not None and resume_ckpt.exists():
+        state = torch.load(resume_ckpt, map_location=device)
+        drafter.load_state_dict(state["model"])
+        opt.load_state_dict(state["optimizer"])
+        start_step = int(state.get("step", 0))
+        best_tau = float(state.get("best_tau", -1.0))
+        print(f"Resumed from {resume_ckpt} at step {start_step} (best_tau={best_tau:.3f})", flush=True)
 
     sample_files = sorted(cache_dir.glob("sample_*.pt"))
-    n_anchors = 12
+    if len(sample_files) < 2:
+        train_files, val_files = sample_files, sample_files
+    else:
+        n_val = max(1, len(sample_files) // 10)
+        val_files, train_files = sample_files[:n_val], sample_files[n_val:]
 
-    for step in range(1, steps + 1):
-        st = time.time()
-        sample = torch.load(sample_files[(step - 1) % len(sample_files)], map_location=device)
-        input_ids = sample["input_ids"]
-        last_hidden = sample["last_hidden"]
-        ks, vs, tops = sample["ks"], sample["vs"], sample["tops"]
+    def forward_sample(sample_path: Path, is_eval: bool = False):
+        sample = torch.load(sample_path, map_location="cpu")
+        input_ids = sample["input_ids"].to(device)
+        last_hidden = sample["last_hidden"].to(device=device, dtype=dtype)
+        ks = [k.to(device=device, dtype=dtype) for k in sample["ks"]]
+        vs = [v.to(device=device, dtype=dtype) for v in sample["vs"]]
+        tops = [t.to(device) for t in sample["tops"]]
 
-        # Sample anchors A in [16, seq_len - gamma - 2]
-        anchors = torch.randint(16, seq_len - cfg.gamma - 2, (n_anchors,), device=device)
+        seq_len = input_ids.shape[0]
+        lo = min(64, max(8, seq_len // 8))
+        hi = seq_len - cfg.gamma - 2
+        if is_eval:
+            anchors = torch.linspace(lo, hi, steps=min(n_anchors, max(1, hi - lo)), device=device).long()
+        else:
+            anchors = torch.randint(lo, hi, (n_anchors,), device=device)
+
         anchor_emb = F.embedding(input_ids[anchors], emb_w)
-        h_prev = last_hidden[anchors - 1]  # row A-1 produced anchor at row A
+        h_prev = last_hidden[anchors - 1]
 
         ctx_ks, ctx_vs, ctx_masks = [], [], []
         for i in range(cfg.num_layers):
@@ -198,11 +449,11 @@ def run_synthetic_e2e(out_dir: Path, steps: int = 25, device: torch.device = tor
 
         blk_pos = anchors.unsqueeze(1) + torch.arange(0, 1 + cfg.gamma, device=device).unsqueeze(0)
         cos_blk, sin_blk = build_rope_cos_sin(blk_pos, cfg.rope_dim)
-        cos_blk, sin_blk = cos_blk.unsqueeze(1), sin_blk.unsqueeze(1)
+        cos_blk = cos_blk.unsqueeze(1).to(dtype)
+        sin_blk = sin_blk.unsqueeze(1).to(dtype)
 
         h_blk = drafter.forward_block(anchor_emb, h_prev, ctx_ks, ctx_vs, cos_blk, sin_blk, ctx_masks)
 
-        # Draft slot k (1..gamma) predicts token at row A+k (standing in for target row A+k-1)
         prev_pos = anchors.unsqueeze(1) + torch.arange(0, cfg.gamma, device=device).unsqueeze(0)
         prev_embs = F.embedding(input_ids[prev_pos], emb_w)
         if drafter.correction is not None:
@@ -212,46 +463,149 @@ def run_synthetic_e2e(out_dir: Path, steps: int = 25, device: torch.device = tor
         else:
             draft_h = h_blk[:, 1:]
 
-        teacher_pos = anchors.unsqueeze(1) + torch.arange(0, cfg.gamma, device=device).unsqueeze(0)
-        teacher_h = last_hidden[teacher_pos]
-        target_ids = input_ids[teacher_pos + 1]
+        teacher_h = last_hidden[prev_pos]
+        target_ids = input_ids[prev_pos + 1]
+        return draft_h, teacher_h, target_ids
 
-        opt.zero_grad(set_to_none=True)
-        loss = chunked_lk_dpace_loss(
-            draft_h, teacher_h, head_w, target_norm=target_norm, target_ids=target_ids, chunk_blocks=4, dpace_alpha=0.5
+    last_step = start_step
+    last_loss = float("nan")
+    try:
+        for step in range(start_step + 1, steps + 1):
+            last_step = step
+            st = time.time()
+            # Cosine LR schedule
+            progress = (step - 1) / max(1, steps - 1)
+            cur_lr = lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * progress)))
+            for pg in opt.param_groups:
+                pg["lr"] = cur_lr
+
+            drafter.train()
+            draft_h, teacher_h, target_ids = forward_sample(train_files[(step - 1) % len(train_files)], is_eval=False)
+
+            opt.zero_grad(set_to_none=True)
+            loss = chunked_lk_dpace_loss(
+                draft_h, teacher_h, head_w, target_norm=target_norm, target_ids=target_ids,
+                chunk_blocks=chunk_blocks, dpace_alpha=0.5,
+            )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
+            opt.step()
+
+            mean_tau, slot_acc = compute_slot_acceptance_metrics(draft_h.detach(), teacher_h, head_w, target_norm)
+            last_loss = loss.item()
+            dt = max(time.time() - st, 1e-6)
+            vram_gb = torch.cuda.memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
+            rec = {
+                "phase": "train",
+                "step": step,
+                "total_steps": steps,
+                "loss": round(last_loss, 5),
+                "mean_tau": round(mean_tau, 4),
+                "slot_acc": slot_acc,
+                "lr": round(cur_lr, 7),
+                "tok_per_sec": round((n_anchors * cfg.gamma) / dt, 1),
+                "vram_gb": round(vram_gb, 2),
+                "elapsed_sec": round(time.time() - t0, 2),
+            }
+            append_metric(metrics_path, rec, mirror_dir)
+            if step == 1 or step % 5 == 0 or step == steps:
+                print(f"[step {step:04d}/{steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} slots={rec['slot_acc']} vram={vram_gb:.1f}GB", flush=True)
+
+            if eval_every > 0 and (step % eval_every == 0 or step == steps):
+                drafter.eval()
+                with torch.no_grad():
+                    val_taus = []
+                    for vf in val_files:
+                        dh_v, th_v, _ = forward_sample(vf, is_eval=True)
+                        vt, vslots = compute_slot_acceptance_metrics(dh_v, th_v, head_w, target_norm)
+                        val_taus.append(vt)
+                    val_tau = sum(val_taus) / len(val_taus)
+                append_metric(
+                    metrics_path,
+                    {"phase": "eval", "step": step, "total_steps": steps, "mean_tau": round(val_tau, 4), "slot_acc": vslots, "elapsed_sec": round(time.time() - t0, 2)},
+                    mirror_dir,
+                )
+                print(f"[eval {step:04d}] val_tau={val_tau:.4f} (best={best_tau:.4f})", flush=True)
+                if val_tau > best_tau:
+                    best_tau = val_tau
+                    best_path = save_weights(drafter.state_dict(), out_dir / "best.safetensors")
+                    mirror_file(best_path, mirror_dir)
+
+            if save_every > 0 and step % save_every == 0:
+                sp = save_weights(drafter.state_dict(), ckpt_dir / f"step_{step:06d}.safetensors")
+                mirror_file(sp, mirror_dir, f"checkpoints/{sp.name}")
+                resume_path = ckpt_dir / "resume_state.pt"
+                torch.save(
+                    {"model": drafter.state_dict(), "optimizer": opt.state_dict(), "step": step, "best_tau": best_tau},
+                    resume_path,
+                )
+                mirror_file(resume_path, mirror_dir, "checkpoints/resume_state.pt")
+                write_manifest(out_dir, cfg, {"last_step": step, "last_loss": last_loss, "best_tau": best_tau}, mirror_dir)
+    finally:
+        # Always save final weights and manifest even if interrupted
+        final_path = save_weights(drafter.state_dict(), out_dir / "final.safetensors")
+        mirror_file(final_path, mirror_dir)
+        write_manifest(out_dir, cfg, {"last_step": last_step, "last_loss": last_loss, "best_tau": best_tau}, mirror_dir)
+        append_metric(
+            metrics_path,
+            {"phase": "done", "step": last_step, "total_steps": steps, "best_tau": round(best_tau, 4), "elapsed_sec": round(time.time() - t0, 2)},
+            mirror_dir,
         )
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
-        opt.step()
 
-        mean_tau, slot_acc = compute_slot_acceptance_metrics(draft_h.detach(), teacher_h, head_w, target_norm)
-        dt = max(time.time() - st, 1e-6)
-        vram_gb = torch.cuda.memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
-        rec = {
-            "phase": "train",
-            "step": step,
-            "total_steps": steps,
-            "loss": round(loss.item(), 5),
-            "mean_tau": round(mean_tau, 4),
-            "slot_acc": slot_acc,
-            "lr": opt.param_groups[0]["lr"],
-            "tok_per_sec": round((n_anchors * cfg.gamma) / dt, 1),
-            "vram_gb": round(vram_gb, 2),
-            "elapsed_sec": round(time.time() - t0, 2),
-        }
-        append_metric(metrics_path, rec)
-        if step == 1 or step % 5 == 0 or step == steps:
-            print(f"[step {step:03d}/{steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} slots={rec['slot_acc']}")
 
-    torch.save(drafter.state_dict(), out_dir / "dfly2_drafter.pt")
-    append_metric(metrics_path, {"phase": "done", "step": steps, "total_steps": steps, "elapsed_sec": round(time.time() - t0, 2)})
+def run_synthetic_e2e(out_dir: Path, steps: int = 20, device: torch.device = torch.device("cpu")) -> None:
+    cache_dir = out_dir / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    metrics_path = out_dir / "metrics.jsonl"
+    if metrics_path.exists():
+        metrics_path.unlink()
+
+    cfg = DFly2Config(
+        hidden_size=64, intermediate_size=128, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=16, rope_dim=8, paired_layers=(3, 7, 11), gamma=5,
+    )
+    vocab_size, seq_len, top_k_blk = 128, 96, 8
+    torch.manual_seed(42)
+    embed_w = torch.randn(vocab_size, cfg.hidden_size) * 0.05
+    lm_head_w = torch.randn(vocab_size, cfg.hidden_size) * 0.05
+    final_norm_w = torch.zeros(cfg.hidden_size)
+
+    for s_idx in range(4):
+        input_ids = torch.randint(0, vocab_size, (seq_len,))
+        emb_seq = F.embedding(input_ids, embed_w)
+        last_hidden = torch.roll(emb_seq, shifts=-1, dims=0) * 8.0
+        ks = [torch.randn(cfg.num_key_value_heads, seq_len, cfg.head_dim) for _ in cfg.paired_layers]
+        vs = [torch.randn(cfg.num_key_value_heads, seq_len, cfg.head_dim) for _ in cfg.paired_layers]
+        n_blk = seq_len // 4
+        tops = [torch.randint(0, max(1, n_blk - 1), (seq_len, min(top_k_blk, n_blk)), dtype=torch.int32) for _ in cfg.paired_layers]
+        torch.save({"input_ids": input_ids, "last_hidden": last_hidden, "ks": ks, "vs": vs, "tops": tops}, cache_dir / f"sample_{s_idx:04d}.pt")
+    torch.save({"embed_weight": embed_w, "lm_head_weight": lm_head_w, "final_norm_weight": final_norm_w}, cache_dir / "init_bundle.pt")
+
+    train_from_cache(
+        cfg=cfg, cache_dir=cache_dir, out_dir=out_dir, mirror_dir=None,
+        steps=steps, lr=3e-3, n_anchors=12, save_every=10, eval_every=10,
+        chunk_blocks=4, device=device, dtype=torch.float32,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Single-GPU BF16 Full-Model DFly2 Trainer")
-    parser.add_argument("--synthetic-e2e", action="store_true", help="Run local end-to-end verification with synthetic target")
+    parser.add_argument("--synthetic-e2e", action="store_true")
+    parser.add_argument("--model-id", type=str, default="higa2515/Qwen3.8-27B-QSA-BF16")
+    parser.add_argument("--data-path", type=Path, default=None)
+    parser.add_argument("--hf-dataset", type=str, default="HuggingFaceFW/fineweb-edu")
     parser.add_argument("--out-dir", type=Path, default=Path("runs/smoke"))
-    parser.add_argument("--steps", type=int, default=25)
+    parser.add_argument("--mirror-dir", type=Path, default=None, help="Optional Google Drive mirror dir")
+    parser.add_argument("--skip-extract", action="store_true")
+    parser.add_argument("--num-samples", type=int, default=24)
+    parser.add_argument("--seq-len", type=int, default=4096)
+    parser.add_argument("--steps", type=int, default=150)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--n-anchors", type=int, default=32)
+    parser.add_argument("--chunk-blocks", type=int, default=8)
+    parser.add_argument("--save-every", type=int, default=50)
+    parser.add_argument("--eval-every", type=int, default=25)
+    parser.add_argument("--resume", type=Path, default=None)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -259,8 +613,36 @@ def main() -> None:
         run_synthetic_e2e(args.out_dir, steps=args.steps, device=device)
         return
 
-    raise NotImplementedError(
-        "Real HF 27B QSA extraction hook will be connected in the next commit after --synthetic-e2e and WebUI verification."
+    cfg = DFly2Config()
+    cache_dir = args.out_dir / "cache"
+    metrics_path = args.out_dir / "metrics.jsonl"
+    if not args.skip_extract:
+        extract_real_qsa_cache(
+            model_id=args.model_id,
+            cfg=cfg,
+            cache_dir=cache_dir,
+            metrics_path=metrics_path,
+            mirror_dir=args.mirror_dir,
+            num_samples=args.num_samples,
+            seq_len=args.seq_len,
+            data_path=args.data_path,
+            hf_dataset=args.hf_dataset,
+        )
+
+    train_from_cache(
+        cfg=cfg,
+        cache_dir=cache_dir,
+        out_dir=args.out_dir,
+        mirror_dir=args.mirror_dir,
+        steps=args.steps,
+        lr=args.lr,
+        n_anchors=args.n_anchors,
+        save_every=args.save_every,
+        eval_every=args.eval_every,
+        chunk_blocks=args.chunk_blocks,
+        device=device,
+        dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
+        resume_ckpt=args.resume,
     )
 
 
