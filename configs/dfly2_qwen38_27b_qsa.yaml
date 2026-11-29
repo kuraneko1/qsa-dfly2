@@ -1,0 +1,42 @@
+# Qwen3.8-27B QSA x DFly2 初期設定
+
+target:
+  model_id: "higa2515/Qwen3.8-27B-QSA-BF16"
+  num_hidden_layers: 64
+  hidden_size: 5120
+  intermediate_size: 17408
+  num_attention_heads: 24
+  num_key_value_heads: 4
+  head_dim: 256
+  attn_output_gate: true
+  rope_dim: 64
+  qsa_block_size: 4
+  qsa_top_k_blocks: 512  # K = 2048 tokens
+  qsa_layer_indices: [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63]
+
+drafter:
+  name: "dfly2-qsa-gqa-3l"
+  num_layers: 3
+  paired_layers: [51, 55, 59]   # 比較候補: [55, 59, 63]
+  gamma: 5                      # 1ステップあたりの予測トークン数 (block = 1 anchor + 5 draft)
+  intermediate_size: 17408      # Dense コピー初期化 (~1.05B params)
+  init_from_target: true
+  use_last_hidden_injection: true
+  use_intra_block_correction: true
+  use_intra_block_context_attn: true
+  context_corr_layer_idx: 2     # 最終ドラフト層 (paired_layers[2]) の KV & Index を再利用
+
+training:
+  loss: "lk_dpace"              # LK distillation loss + D-PACE slot weighting
+  optimizer: "muon_adamw"
+  seq_len: 32768
+  global_batch_size: 64
+  learning_rate: 1.0e-4
+  warmup_ratio: 0.03
+  dtype: "bfloat16"
+
+phase0_coverage:
+  context_lengths: [8192, 16384, 32768, 65536]
+  block_gammas: [1, 2, 3, 4, 5, 6, 7]
+  top_k_blocks: 512
+  paired_layers: [51, 55, 59, 63]
