@@ -6,7 +6,8 @@ set -euo pipefail
 
 SESSION="${SESSION:-dfly2-smoke}"
 RETRY_WAIT="${RETRY_WAIT:-1}"          # 1 = keep retrying A100/H100/G4 until acquired
-RETRY_INTERVAL="${RETRY_INTERVAL:-60}" # seconds between retry rounds
+RETRY_INTERVAL="${RETRY_INTERVAL:-60}"
+AUTO_STOP="${AUTO_STOP:-1}"           # 1 = stop Colab session automatically after fetch # seconds between retry rounds
 REPO_DIR="$HOME/projects/qsa-dfly2"
 LOCAL_RUN_DIR="${REPO_DIR}/runs/${SESSION}"
 REMOTE_DIR="/content/runs/smoke"
@@ -137,5 +138,9 @@ PYEOF
 
 echo "[$(date -Is)] Fetching artifacts locally..."
 bash "${REPO_DIR}/colab/fetch_run.sh" "${SESSION}" "${REMOTE_DIR}" "${LOCAL_RUN_DIR}"
-notify "train_done" "Phase 1 ミニ学習完了！" "モデルと結果を回収・SHA256検証しました (${SESSION})。"
+if [ "${AUTO_STOP}" = "1" ]; then
+  echo "[$(date -Is)] Stopping Colab session ${SESSION} to save compute units..."
+  colab stop --session "${SESSION}" || true
+fi
+notify "train_done" "Colab WebUI" "学習完了・Z170 SATA 回収＆インスタンス停止完了 (${SESSION})。"
 echo "[$(date -Is)] === Complete ==="
