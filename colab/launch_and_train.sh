@@ -20,7 +20,7 @@ notify() {
   python3 "${REPO_DIR}/scripts/webpush.py" --event "${event}" --title "${title}" --body "${body}" >/dev/null 2>&1 || true
 }
 
-trap 'notify "train_error" "⚠️ DFly2 学習エラー" "セッション ${SESSION} でエラーが発生しました。ログを確認してください。"' ERR
+trap 'notify "train_error" "DFly2 学習エラー" "セッション ${SESSION} でエラーが発生しました。ログを確認してください。"' ERR
 
 echo "[$(date -Is)] === Starting Phase 1 Colab Launcher (session=${SESSION}, retry=${RETRY_WAIT}) ==="
 cat << EOF > "${LOCAL_RUN_DIR}/run_meta.json"
@@ -73,7 +73,7 @@ print(f"{torch.cuda.get_device_name(0)} ({round(torch.cuda.get_device_properties
 PYEOF
 )"
 echo "[$(date -Is)] GPU Acquired: ${GPU_INFO}"
-notify "gpu_ready" "🚀 Colab GPU 確保完了！" "${GPU_INFO} を確保しました。Phase 1 ミニ学習を開始します。"
+notify "gpu_ready" "Colab GPU 確保完了！" "${GPU_INFO} を確保しました。Phase 1 ミニ学習を開始します。"
 
 colab url --session "${SESSION}" || true
 
@@ -133,5 +133,5 @@ PYEOF
 
 echo "[$(date -Is)] Fetching artifacts locally..."
 bash "${REPO_DIR}/colab/fetch_run.sh" "${SESSION}" "${REMOTE_DIR}" "${LOCAL_RUN_DIR}"
-notify "train_done" "✅ Phase 1 ミニ学習完了！" "モデルと結果を回収・SHA256検証しました (${SESSION})。"
+notify "train_done" "Phase 1 ミニ学習完了！" "モデルと結果を回収・SHA256検証しました (${SESSION})。"
 echo "[$(date -Is)] === Complete ==="

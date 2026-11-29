@@ -1,15 +1,11 @@
-"""Modern iOS-compliant PWA Real-time Training Monitor & Control WebUI.
+"""Minimalist, chic iOS-compliant PWA Real-time Training Monitor & Control WebUI.
 
 Features:
-- Apple HIG-inspired dark glassmorphism mobile UI with bottom tab bar and safe-area support
-- Full iOS 16.4+ PWA support: dynamic manifest.webmanifest (preserves auth token),
-  apple-touch-icon PNGs, Service Worker (/sw.js), and RFC 8291/8292 Web Push (VAPID + aes128gcm)
-- Settings screen with iOS PWA diagnostics, one-tap Push Enable, Test Notification button,
+- Monochrome dark aesthetic (Zinc/Obsidian palette) with zero emojis — 100% crisp inline SVG icons
+- Full iOS 16.4+ PWA support: dynamic manifest.webmanifest, monochrome PNG icons,
+  Service Worker (/sw.js), and RFC 8291/8292 Web Push (VAPID ES256 + aes128gcm)
+- Settings tab with iOS PWA diagnostics, Push subscription, Test Notification,
   per-event toggles (GPU acquired / Training done / Error / Checkpoint), and Graceful/Force Stop
-- Multi-run switcher (--runs-root) and external notification endpoint (POST /api/notify)
-
-Usage:
-  python3 scripts/monitor_webui.py --runs-root ~/projects/qsa-dfly2/runs --host 0.0.0.0 --port 8765
 """
 
 from __future__ import annotations
@@ -34,14 +30,10 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import webpush  # noqa: E402
 
-SW_JS = """self.addEventListener('install', (event) => {
-  self.skipWaiting();
-});
-self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
-});
+SW_JS = """self.addEventListener('install', () => { self.skipWaiting(); });
+self.addEventListener('activate', (e) => { e.waitUntil(self.clients.claim()); });
 self.addEventListener('push', (event) => {
-  let data = { title: 'Training Monitor', body: '新しい更新があります', url: '/', tag: 'qsa-dfly2' };
+  let data = { title: 'DFly2 Monitor', body: 'New training update', url: '/', tag: 'qsa-dfly2' };
   if (event.data) {
     try { data = Object.assign(data, event.data.json()); } catch (e) { data.body = event.data.text(); }
   }
@@ -74,33 +66,31 @@ _ICON_CACHE: dict[int, bytes] = {}
 
 
 def make_icon_png(size: int) -> bytes:
+    """Generate a minimalist monochrome app icon (obsidian background + hairline geometry)."""
     if size in _ICON_CACHE:
         return _ICON_CACHE[size]
     from PIL import Image, ImageDraw
 
-    img = Image.new("RGBA", (size, size), (10, 14, 24, 255))
+    img = Image.new("RGBA", (size, size), (9, 9, 11, 255))
     draw = ImageDraw.Draw(img)
-    # Subtle gradient background
-    for y in range(size):
-        t = y / max(1, size - 1)
-        r = int(12 + 16 * t)
-        g = int(20 + 28 * t)
-        b = int(42 + 46 * t)
-        draw.line([(0, y), (size, y)], fill=(r, g, b, 255))
-    # Rounded accent ring & stylized pulse curve
-    pad = int(size * 0.14)
-    lw = max(3, size // 28)
-    draw.rounded_rectangle([pad, pad, size - pad, size - pad], radius=int(size * 0.22), outline=(77, 163, 255, 220), width=lw)
+    pad = int(size * 0.16)
+    lw = max(2, size // 42)
+    draw.rounded_rectangle(
+        [pad, pad, size - pad, size - pad],
+        radius=int(size * 0.20),
+        outline=(63, 63, 70, 255),
+        width=lw,
+    )
     pts = [
-        (size * 0.22, size * 0.62),
-        (size * 0.36, size * 0.56),
-        (size * 0.48, size * 0.66),
-        (size * 0.62, size * 0.36),
-        (size * 0.78, size * 0.30),
+        (size * 0.24, size * 0.64),
+        (size * 0.39, size * 0.56),
+        (size * 0.51, size * 0.62),
+        (size * 0.64, size * 0.38),
+        (size * 0.76, size * 0.34),
     ]
-    draw.line(pts, fill=(52, 211, 153, 255), width=max(4, size // 20), joint="curve")
+    draw.line(pts, fill=(244, 244, 245, 255), width=max(3, size // 26), joint="curve")
     cx, cy = pts[-1]
-    cr = max(5, size // 22)
+    cr = max(4, size // 26)
     draw.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=(52, 211, 153, 255))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -114,28 +104,28 @@ def render_html(token: str) -> str:
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
-<meta name="theme-color" content="#07090f" />
+<meta name="theme-color" content="#09090b" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<meta name="apple-mobile-web-app-title" content="DFly2 Monitor" />
+<meta name="apple-mobile-web-app-title" content="DFly2" />
 <link rel="manifest" href="/manifest.webmanifest?token={token}" />
 <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
 <link rel="icon" type="image/png" href="/icon-192.png" />
 <title>DFly2 Monitor</title>
 <style>
   :root {{
-    --bg: #07090f;
-    --surface: rgba(20, 25, 38, 0.82);
-    --surface-solid: #141926;
-    --surface-hi: rgba(31, 40, 61, 0.72);
+    --bg: #09090b;
+    --surface: #111114;
+    --surface-2: #18181b;
     --border: rgba(255, 255, 255, 0.08);
-    --text: #f3f6fc;
-    --muted: #8b95ab;
-    --blue: #5aa9ff;
-    --green: #34d399;
-    --amber: #fbbf24;
-    --red: #f87171;
-    --purple: #a78bfa;
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --text: #f4f4f5;
+    --text-2: #a1a1aa;
+    --muted: #71717a;
+    --accent: #e4e4e7;
+    --ok: #34d399;
+    --warn: #f59e0b;
+    --err: #ef4444;
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bot: env(safe-area-inset-bottom, 0px);
   }}
@@ -146,154 +136,161 @@ def render_html(token: str) -> str:
     -webkit-font-smoothing: antialiased;
   }}
   body {{
-    padding-top: calc(58px + var(--safe-top));
-    padding-bottom: calc(82px + var(--safe-bot));
-    background-image:
-      radial-gradient(circle at 15% -10%, rgba(90,169,255,0.16), transparent 42%),
-      radial-gradient(circle at 90% 5%, rgba(52,211,153,0.10), transparent 36%);
+    padding-top: calc(56px + var(--safe-top));
+    padding-bottom: calc(78px + var(--safe-bot));
     min-height: 100vh;
+  }}
+  svg.ico {{
+    width: 17px; height: 17px; stroke: currentColor; fill: none;
+    stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0;
   }}
   header {{
     position: fixed; top: 0; left: 0; right: 0; z-index: 30;
     padding: calc(10px + var(--safe-top)) 16px 10px;
-    background: rgba(7, 9, 15, 0.78);
+    background: rgba(9, 9, 11, 0.84);
     backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px);
     border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between;
   }}
-  .brand {{ display: flex; align-items: center; gap: 10px; }}
+  .brand {{ display: flex; align-items: center; gap: 9px; }}
   .dot {{
-    width: 9px; height: 9px; border-radius: 50%; background: var(--green);
-    box-shadow: 0 0 10px var(--green); animation: pulse 2s infinite;
+    width: 7px; height: 7px; border-radius: 50%; background: var(--ok);
+    animation: pulse 2.4s ease-in-out infinite;
   }}
-  .dot.idle {{ background: var(--muted); box-shadow: none; animation: none; }}
-  .dot.warn {{ background: var(--amber); box-shadow: 0 0 10px var(--amber); }}
-  @keyframes pulse {{ 0%,100% {{ opacity: 1; transform: scale(1); }} 50% {{ opacity: .45; transform: scale(.85); }} }}
-  .brand-title {{ font-size: 16px; font-weight: 700; letter-spacing: -0.01em; }}
+  .dot.idle {{ background: var(--muted); animation: none; }}
+  .dot.warn {{ background: var(--warn); }}
+  @keyframes pulse {{ 0%,100% {{ opacity: 1; }} 50% {{ opacity: .35; }} }}
+  .brand-title {{ font-size: 15px; font-weight: 600; letter-spacing: -0.02em; }}
   .phase-pill {{
-    font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px;
-    background: rgba(90,169,255,0.16); color: var(--blue); border: 1px solid rgba(90,169,255,0.28);
+    font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px;
+    background: var(--surface-2); color: var(--text-2); border: 1px solid var(--border);
+    letter-spacing: 0.02em; text-transform: uppercase;
   }}
-  .phase-pill.train {{ background: rgba(52,211,153,0.15); color: var(--green); border-color: rgba(52,211,153,0.3); }}
-  .phase-pill.provisioning, .phase-pill.extract {{ background: rgba(167,139,250,0.16); color: var(--purple); border-color: rgba(167,139,250,0.3); }}
-  .phase-pill.stopping, .phase-pill.stop_requested {{ background: rgba(251,191,36,0.16); color: var(--amber); border-color: rgba(251,191,36,0.3); }}
-  .phase-pill.done {{ background: rgba(139,149,171,0.15); color: var(--muted); border-color: var(--border); }}
+  .phase-pill.train {{ color: var(--ok); border-color: rgba(52,211,153,0.28); background: rgba(52,211,153,0.08); }}
+  .phase-pill.stopping, .phase-pill.stop_requested {{ color: var(--warn); border-color: rgba(245,158,11,0.3); background: rgba(245,158,11,0.08); }}
 
-  main {{ max-width: 760px; margin: 0 auto; padding: 12px 14px; }}
-  .panel {{ display: none; animation: fadeIn .18s ease; }}
+  main {{ max-width: 720px; margin: 0 auto; padding: 14px 14px; }}
+  .panel {{ display: none; animation: fadeIn .16s ease; }}
   .panel.active {{ display: block; }}
-  @keyframes fadeIn {{ from {{ opacity: 0; transform: translateY(4px); }} to {{ opacity: 1; transform: none; }} }}
+  @keyframes fadeIn {{ from {{ opacity: 0; }} to {{ opacity: 1; }} }}
 
-  .run-picker {{
-    display: flex; gap: 8px; margin-bottom: 12px;
-  }}
+  .run-picker {{ margin-bottom: 12px; }}
   select {{
-    flex: 1; appearance: none; -webkit-appearance: none;
-    background: var(--surface-solid) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238b95ab' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 12px center;
-    color: var(--text); border: 1px solid var(--border); border-radius: 14px;
-    padding: 11px 34px 11px 14px; font-size: 14px; font-weight: 600;
+    width: 100%; appearance: none; -webkit-appearance: none;
+    background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='2'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 12px center;
+    color: var(--text); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 36px 10px 13px; font-size: 13.5px; font-weight: 500;
   }}
   .card {{
-    background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
-    padding: 15px; margin-bottom: 12px; backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+    padding: 15px; margin-bottom: 10px;
   }}
-  .card-title {{ font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }}
-  .hero-title {{ font-size: 16px; font-weight: 700; margin-bottom: 4px; letter-spacing: -0.01em; }}
-  .hero-sub {{ font-size: 12.5px; color: var(--muted); line-height: 1.45; }}
+  .card-head {{
+    font-size: 11.5px; font-weight: 600; color: var(--muted); text-transform: uppercase;
+    letter-spacing: 0.04em; margin-bottom: 10px;
+    display: flex; justify-content: space-between; align-items: center;
+  }}
+  .hero-title {{ font-size: 15.5px; font-weight: 600; letter-spacing: -0.015em; margin-bottom: 4px; }}
+  .hero-sub {{ font-size: 12px; color: var(--muted); line-height: 1.5; }}
 
-  .prog-meta {{ display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin: 12px 0 6px; font-variant-numeric: tabular-nums; }}
-  .prog-track {{ height: 9px; border-radius: 999px; background: rgba(255,255,255,0.06); overflow: hidden; }}
-  .prog-fill {{ height: 100%; width: 0%; border-radius: 999px; background: linear-gradient(90deg, var(--blue), var(--green)); transition: width .35s cubic-bezier(.4,0,.2,1); }}
+  .prog-meta {{
+    display: flex; justify-content: space-between; font-size: 11.5px; color: var(--text-2);
+    margin: 14px 0 6px; font-variant-numeric: tabular-nums;
+  }}
+  .prog-track {{ height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }}
+  .prog-fill {{ height: 100%; width: 0%; border-radius: 999px; background: var(--text); transition: width .35s ease; }}
 
-  .kpi-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 12px; }}
+  .kpi-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-bottom: 10px; }}
   @media (min-width: 560px) {{ .kpi-grid {{ grid-template-columns: repeat(3, 1fr); }} }}
   .kpi {{
-    background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 13px 14px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 13px; padding: 12px 13px;
   }}
-  .kpi-label {{ font-size: 11.5px; color: var(--muted); font-weight: 500; }}
-  .kpi-val {{ font-size: 23px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }}
+  .kpi-label {{ font-size: 11px; color: var(--muted); font-weight: 500; letter-spacing: 0.01em; }}
+  .kpi-val {{ font-size: 21px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; letter-spacing: -0.025em; }}
+  .kpi-val.ok {{ color: var(--ok); }}
 
-  .bars {{ display: flex; gap: 10px; align-items: flex-end; height: 112px; padding-top: 10px; }}
+  .bars {{ display: flex; gap: 10px; align-items: flex-end; height: 104px; padding-top: 8px; }}
   .bar-col {{ flex: 1; text-align: center; }}
-  .bar-val {{ font-size: 12px; font-weight: 700; margin-bottom: 5px; font-variant-numeric: tabular-nums; }}
-  .bar-track {{ height: 74px; background: rgba(255,255,255,0.05); border-radius: 8px; display: flex; align-items: flex-end; overflow: hidden; }}
-  .bar {{ width: 100%; background: linear-gradient(180deg, var(--green), rgba(52,211,153,0.45)); border-radius: 8px 8px 0 0; min-height: 3px; transition: height .3s; }}
-  .bar-lbl {{ font-size: 11px; color: var(--muted); margin-top: 5px; font-weight: 600; }}
+  .bar-val {{ font-size: 11.5px; font-weight: 600; color: var(--text-2); margin-bottom: 5px; font-variant-numeric: tabular-nums; }}
+  .bar-track {{ height: 66px; background: var(--surface-2); border-radius: 6px; display: flex; align-items: flex-end; overflow: hidden; }}
+  .bar {{ width: 100%; background: var(--ok); opacity: 0.85; border-radius: 6px 6px 0 0; min-height: 2px; transition: height .3s; }}
+  .bar-lbl {{ font-size: 10.5px; color: var(--muted); margin-top: 5px; font-weight: 500; }}
 
-  svg.chart {{ width: 100%; height: 185px; display: block; }}
+  svg.chart {{ width: 100%; height: 180px; display: block; }}
 
   pre.logbox {{
-    margin: 0; background: #05070c; border: 1px solid var(--border); border-radius: 14px;
-    padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11.5px; line-height: 1.5; color: #cbd5e1;
-    height: calc(100vh - 255px - var(--safe-top) - var(--safe-bot)); min-height: 280px;
+    margin: 0; background: #060608; border: 1px solid var(--border); border-radius: 10px;
+    padding: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; line-height: 1.55; color: #d4d4d8;
+    height: calc(100vh - 245px - var(--safe-top) - var(--safe-bot)); min-height: 280px;
     overflow: auto; white-space: pre-wrap; word-break: break-word;
   }}
 
-  table {{ width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }}
-  th, td {{ text-align: right; padding: 8px 5px; border-bottom: 1px solid var(--border); }}
-  th {{ color: var(--muted); font-weight: 600; font-size: 11px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 11.5px; font-variant-numeric: tabular-nums; }}
+  th, td {{ text-align: right; padding: 8px 4px; border-bottom: 1px solid var(--border); }}
+  th {{ color: var(--muted); font-weight: 500; font-size: 10.5px; }}
   th:first-child, td:first-child {{ text-align: left; }}
 
   .btn {{
-    border: none; border-radius: 14px; padding: 13px 16px; font-size: 14px; font-weight: 700;
-    cursor: pointer; width: 100%; color: #fff; display: flex; align-items: center; justify-content: center; gap: 8px;
-    transition: transform .1s, opacity .15s;
+    border: 1px solid var(--border-strong); border-radius: 11px; padding: 11px 14px;
+    font-size: 13px; font-weight: 600; cursor: pointer; width: 100%;
+    display: flex; align-items: center; justify-content: center; gap: 7px;
+    transition: opacity .15s, transform .08s; background: var(--surface-2); color: var(--text);
   }}
-  .btn:active {{ transform: scale(0.98); opacity: .88; }}
-  .btn-primary {{ background: linear-gradient(135deg, #3b82f6, #2563eb); }}
-  .btn-green {{ background: linear-gradient(135deg, #10b981, #059669); }}
-  .btn-warn {{ background: linear-gradient(135deg, #d97706, #b45309); }}
-  .btn-red {{ background: linear-gradient(135deg, #ef4444, #b91c1c); }}
-  .btn-ghost {{ background: rgba(255,255,255,0.07); color: var(--text); border: 1px solid var(--border); }}
-  .btn-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }}
+  .btn:active {{ transform: scale(0.985); opacity: .82; }}
+  .btn-primary {{ background: var(--text); color: #09090b; border-color: var(--text); }}
+  .btn-warn {{ background: rgba(245,158,11,0.10); color: var(--warn); border-color: rgba(245,158,11,0.32); }}
+  .btn-danger {{ background: rgba(239,68,68,0.10); color: var(--err); border-color: rgba(239,68,68,0.32); }}
+  .btn-row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }}
 
-  .check-item {{
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 10px 0; border-bottom: 1px solid var(--border); font-size: 13.5px;
+  .row-item {{
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 11px 0; border-bottom: 1px solid var(--border); font-size: 13px;
   }}
-  .check-item:last-child {{ border-bottom: none; }}
-  .badge-ok {{ color: var(--green); font-weight: 700; font-size: 12px; }}
-  .badge-ng {{ color: var(--amber); font-weight: 700; font-size: 12px; }}
-  .ios-guide {{
-    background: rgba(90,169,255,0.10); border: 1px solid rgba(90,169,255,0.28);
-    border-radius: 14px; padding: 12px; font-size: 12.5px; line-height: 1.55; margin-bottom: 12px;
-  }}
+  .row-item:last-child {{ border-bottom: none; padding-bottom: 2px; }}
+  .row-left {{ display: flex; align-items: center; gap: 9px; color: var(--text-2); }}
+  .row-left strong {{ color: var(--text); font-weight: 500; }}
+  .st-ok {{ color: var(--ok); font-weight: 600; font-size: 12px; }}
+  .st-ng {{ color: var(--warn); font-weight: 600; font-size: 12px; }}
 
-  /* iOS Switch */
-  .switch {{ position: relative; display: inline-block; width: 46px; height: 27px; flex-shrink: 0; }}
+  .guide {{
+    background: var(--surface); border: 1px solid var(--border-strong);
+    border-radius: 13px; padding: 13px; font-size: 12.5px; line-height: 1.6;
+    color: var(--text-2); margin-bottom: 10px;
+  }}
+  .guide-head {{ display: flex; align-items: center; gap: 8px; color: var(--text); font-weight: 600; margin-bottom: 6px; }}
+
+  .switch {{ position: relative; display: inline-block; width: 44px; height: 26px; flex-shrink: 0; }}
   .switch input {{ opacity: 0; width: 0; height: 0; }}
   .slider {{
-    position: absolute; cursor: pointer; inset: 0; background: rgba(255,255,255,0.16);
+    position: absolute; cursor: pointer; inset: 0; background: #27272a;
     border-radius: 999px; transition: .2s;
   }}
   .slider:before {{
-    content: ""; position: absolute; height: 21px; width: 21px; left: 3px; bottom: 3px;
-    background: #fff; border-radius: 50%; transition: .2s; box-shadow: 0 1px 4px rgba(0,0,0,0.35);
+    content: ""; position: absolute; height: 20px; width: 20px; left: 3px; bottom: 3px;
+    background: #f4f4f5; border-radius: 50%; transition: .2s;
   }}
-  input:checked + .slider {{ background: var(--green); }}
-  input:checked + .slider:before {{ transform: translateX(19px); }}
+  input:checked + .slider {{ background: var(--ok); }}
+  input:checked + .slider:before {{ transform: translateX(18px); }}
 
-  .toast {{
-    font-size: 12.5px; color: var(--green); margin-top: 10px; min-height: 18px; line-height: 1.45;
-  }}
-  .toast.err {{ color: var(--amber); }}
+  .toast {{ font-size: 12px; color: var(--ok); margin-top: 10px; min-height: 16px; line-height: 1.45; }}
+  .toast.err {{ color: var(--warn); }}
 
   nav.tabbar {{
     position: fixed; bottom: 0; left: 0; right: 0; z-index: 30;
     padding: 8px 8px calc(8px + var(--safe-bot));
-    background: rgba(11, 14, 22, 0.86);
+    background: rgba(9, 9, 11, 0.88);
     backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px);
     border-top: 1px solid var(--border);
     display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
   }}
   .nav-btn {{
     background: none; border: none; color: var(--muted); cursor: pointer;
-    display: flex; flex-direction: column; align-items: center; gap: 3px;
-    padding: 4px 0; font-size: 10.5px; font-weight: 600;
+    display: flex; flex-direction: column; align-items: center; gap: 4px;
+    padding: 4px 0; font-size: 10px; font-weight: 600; letter-spacing: 0.01em;
   }}
-  .nav-btn.active {{ color: var(--blue); }}
-  .nav-ico {{ font-size: 20px; line-height: 1; }}
+  .nav-btn svg.ico {{ width: 20px; height: 20px; }}
+  .nav-btn.active {{ color: var(--text); }}
 </style>
 </head>
 <body>
@@ -310,7 +307,7 @@ def render_html(token: str) -> str:
       <select id="runSelect" onchange="onRunChange()"></select>
     </div>
 
-    <!-- HOME TAB -->
+    <!-- OVERVIEW -->
     <section id="tab-home" class="panel active">
       <div class="card">
         <div class="hero-title" id="runTitle">読み込み中...</div>
@@ -323,32 +320,32 @@ def render_html(token: str) -> str:
       </div>
 
       <div class="kpi-grid">
-        <div class="kpi"><div class="kpi-label">Loss (LK+D-PACE)</div><div class="kpi-val" id="loss" style="color:var(--blue)">-</div></div>
-        <div class="kpi"><div class="kpi-label">平均受理長 τ</div><div class="kpi-val" id="tau" style="color:var(--green)">-</div></div>
-        <div class="kpi"><div class="kpi-label">Best Val τ</div><div class="kpi-val" id="bestTau" style="color:var(--purple)">-</div></div>
+        <div class="kpi"><div class="kpi-label">Loss (LK+D-PACE)</div><div class="kpi-val" id="loss">-</div></div>
+        <div class="kpi"><div class="kpi-label">平均受理長 τ</div><div class="kpi-val ok" id="tau">-</div></div>
+        <div class="kpi"><div class="kpi-label">Best Val τ</div><div class="kpi-val" id="bestTau">-</div></div>
         <div class="kpi"><div class="kpi-label">速度 (tok/s)</div><div class="kpi-val" id="tps">-</div></div>
         <div class="kpi"><div class="kpi-label">VRAM (GB)</div><div class="kpi-val" id="vram">-</div></div>
         <div class="kpi"><div class="kpi-label">経過時間</div><div class="kpi-val" id="elapsed">-</div></div>
       </div>
 
       <div class="card">
-        <div class="card-title"><span>スロット別受理率（Slot 1〜5）</span><span id="lastUpd">-</span></div>
+        <div class="card-head"><span>Slot Acceptance</span><span id="lastUpd" style="text-transform:none">-</span></div>
         <div class="bars" id="slotBars"></div>
       </div>
     </section>
 
-    <!-- CHARTS TAB -->
+    <!-- METRICS -->
     <section id="tab-charts" class="panel">
       <div class="card">
-        <div class="card-title"><span>Loss 推移</span><span id="lossRange">-</span></div>
-        <svg id="lossChart" class="chart" viewBox="0 0 500 185"></svg>
+        <div class="card-head"><span>Loss</span><span id="lossRange">-</span></div>
+        <svg id="lossChart" class="chart" viewBox="0 0 500 180"></svg>
       </div>
       <div class="card">
-        <div class="card-title"><span>平均受理長 τ 推移（高いほど高速）</span><span id="tauRange">-</span></div>
-        <svg id="tauChart" class="chart" viewBox="0 0 500 185"></svg>
+        <div class="card-head"><span>Mean Accepted Length (τ)</span><span id="tauRange">-</span></div>
+        <svg id="tauChart" class="chart" viewBox="0 0 500 180"></svg>
       </div>
       <div class="card">
-        <div class="card-title"><span>ステップ履歴（直近 20 件）</span></div>
+        <div class="card-head"><span>Recent Steps</span></div>
         <table>
           <thead><tr><th>Step</th><th>Phase</th><th>Loss</th><th>τ</th><th>Slots</th><th>tok/s</th></tr></thead>
           <tbody id="histBody"></tbody>
@@ -356,12 +353,12 @@ def render_html(token: str) -> str:
       </div>
     </section>
 
-    <!-- LOGS TAB -->
+    <!-- LOGS -->
     <section id="tab-logs" class="panel">
       <div class="card">
-        <div class="card-title">
-          <span>リアルタイム出力ログ</span>
-          <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px">
+        <div class="card-head">
+          <span>Live Output</span>
+          <label style="font-size:11.5px;color:var(--text-2);text-transform:none;display:flex;align-items:center;gap:6px">
             <input type="checkbox" id="autoScroll" checked /> 自動追従
           </label>
         </div>
@@ -369,47 +366,87 @@ def render_html(token: str) -> str:
       </div>
     </section>
 
-    <!-- SETTINGS & CONTROL TAB -->
+    <!-- SETTINGS -->
     <section id="tab-settings" class="panel">
-      <div id="iosInstallGuide" class="ios-guide" style="display:none">
-        <b>📱 iPhone でプッシュ通知を受け取る手順</b><br/>
-        1. Safari 下部の <b>共有ボタン（□↑）</b> をタップ<br/>
-        2. <b>「ホーム画面に追加」</b> を選んで追加<br/>
-        3. ホーム画面の <b>DFly2 Monitor</b> アイコンから開いて下の「通知を有効にする」をタップ
+      <div id="iosInstallGuide" class="guide" style="display:none">
+        <div class="guide-head">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+          <span>iOS でプッシュ通知を有効にする手順</span>
+        </div>
+        Safari 下部の共有ボタンから「ホーム画面に追加」を実行し、ホーム画面アイコンから開いて下のボタンで通知を許可してください。
       </div>
 
       <div class="card">
-        <div class="card-title"><span>iOS PWA & 通知ステータス診断</span><span id="subCount">登録端末: 0</span></div>
-        <div class="check-item"><span>HTTPS 接続（Push 必須）</span><span id="chkHttps">-</span></div>
-        <div class="check-item"><span>PWA ホーム画面起動（Standalone）</span><span id="chkStandalone">-</span></div>
-        <div class="check-item"><span>Service Worker</span><span id="chkSw">-</span></div>
-        <div class="check-item"><span>通知許可 / Push 購読</span><span id="chkPerm">-</span></div>
+        <div class="card-head"><span>PWA & Push Diagnostics</span><span id="subCount" style="text-transform:none">登録端末: 0</span></div>
+        <div class="row-item"><span class="row-left"><strong>HTTPS 接続</strong></span><span id="chkHttps">-</span></div>
+        <div class="row-item"><span class="row-left"><strong>Standalone 起動</strong></span><span id="chkStandalone">-</span></div>
+        <div class="row-item"><span class="row-left"><strong>Service Worker</strong></span><span id="chkSw">-</span></div>
+        <div class="row-item"><span class="row-left"><strong>通知購読ステータス</strong></span><span id="chkPerm">-</span></div>
         <div class="btn-row" style="margin-top:12px">
-          <button class="btn btn-primary" onclick="enablePush()">🔔 通知を有効にする</button>
-          <button class="btn btn-green" onclick="sendTestPush()">📨 テスト通知を送る</button>
+          <button class="btn btn-primary" onclick="enablePush()">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span>通知を有効化</span>
+          </button>
+          <button class="btn" onclick="sendTestPush()">
+            <svg class="ico" viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+            <span>テスト送信</span>
+          </button>
         </div>
         <div class="toast" id="pushMsg"></div>
       </div>
 
       <div class="card">
-        <div class="card-title"><span>自動通知を送るタイミング</span></div>
-        <div class="check-item"><span>🚀 GPU 確保完了・学習開始</span><label class="switch"><input type="checkbox" id="pref_gpu_ready" onchange="savePrefs()"><span class="slider"></span></label></div>
-        <div class="check-item"><span>✅ 学習完了・モデル回収完了</span><label class="switch"><input type="checkbox" id="pref_train_done" onchange="savePrefs()"><span class="slider"></span></label></div>
-        <div class="check-item"><span>⚠️ エラー / 停止イベント</span><label class="switch"><input type="checkbox" id="pref_train_error" onchange="savePrefs()"><span class="slider"></span></label></div>
-        <div class="check-item"><span>💾 定期チェックポイント保存</span><label class="switch"><input type="checkbox" id="pref_checkpoint" onchange="savePrefs()"><span class="slider"></span></label></div>
+        <div class="card-head"><span>Notification Triggers</span></div>
+        <div class="row-item">
+          <span class="row-left">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+            <strong>GPU 確保完了・学習開始</strong>
+          </span>
+          <label class="switch"><input type="checkbox" id="pref_gpu_ready" onchange="savePrefs()"><span class="slider"></span></label>
+        </div>
+        <div class="row-item">
+          <span class="row-left">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            <strong>学習完了・モデル回収</strong>
+          </span>
+          <label class="switch"><input type="checkbox" id="pref_train_done" onchange="savePrefs()"><span class="slider"></span></label>
+        </div>
+        <div class="row-item">
+          <span class="row-left">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <strong>エラー・停止イベント</strong>
+          </span>
+          <label class="switch"><input type="checkbox" id="pref_train_error" onchange="savePrefs()"><span class="slider"></span></label>
+        </div>
+        <div class="row-item">
+          <span class="row-left">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+            <strong>定期チェックポイント保存</strong>
+          </span>
+          <label class="switch"><input type="checkbox" id="pref_checkpoint" onchange="savePrefs()"><span class="slider"></span></label>
+        </div>
       </div>
 
       <div class="card">
-        <div class="card-title"><span>学習の停止コントロール</span></div>
+        <div class="card-head"><span>Process Control</span></div>
         <div class="hero-sub" style="margin-bottom:12px">
-          <b>安全に停止</b>：現ステップ終了後にチェックポイント（final / resume_state / manifest）を保存して安全終了します。
+          安全停止は現ステップ完了後にチェックポイント（final / resume_state / manifest）を保存して終了します。
         </div>
         <div class="btn-row">
-          <button class="btn btn-warn" onclick="sendControl('graceful_stop')">⏹ 安全に停止</button>
-          <button class="btn btn-red" onclick="sendControl('force_stop')">⛔ 強制停止</button>
+          <button class="btn btn-warn" onclick="sendControl('graceful_stop')">
+            <svg class="ico" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg>
+            <span>安全に停止</span>
+          </button>
+          <button class="btn btn-danger" onclick="sendControl('force_stop')">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+            <span>強制停止</span>
+          </button>
         </div>
-        <div style="margin-top:10px">
-          <button class="btn btn-ghost" onclick="sendControl('clear_stop')">STOP フラグを解除</button>
+        <div style="margin-top:8px">
+          <button class="btn" onclick="sendControl('clear_stop')">
+            <svg class="ico" viewBox="0 0 24 24"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+            <span>STOP フラグを解除</span>
+          </button>
         </div>
         <div class="toast" id="ctrlMsg"></div>
       </div>
@@ -417,10 +454,22 @@ def render_html(token: str) -> str:
   </main>
 
   <nav class="tabbar">
-    <button class="nav-btn active" onclick="switchTab('home', this)"><span class="nav-ico">◉</span><span>概要</span></button>
-    <button class="nav-btn" onclick="switchTab('charts', this)"><span class="nav-ico">📈</span><span>グラフ</span></button>
-    <button class="nav-btn" onclick="switchTab('logs', this)"><span class="nav-ico">≡</span><span>ログ</span></button>
-    <button class="nav-btn" onclick="switchTab('settings', this)"><span class="nav-ico">⚙</span><span>設定・通知</span></button>
+    <button class="nav-btn active" onclick="switchTab('home', this)">
+      <svg class="ico" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+      <span>概要</span>
+    </button>
+    <button class="nav-btn" onclick="switchTab('charts', this)">
+      <svg class="ico" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      <span>グラフ</span>
+    </button>
+    <button class="nav-btn" onclick="switchTab('logs', this)">
+      <svg class="ico" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+      <span>ログ</span>
+    </button>
+    <button class="nav-btn" onclick="switchTab('settings', this)">
+      <svg class="ico" viewBox="0 0 24 24"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+      <span>設定</span>
+    </button>
   </nav>
 
 <script>
@@ -458,7 +507,7 @@ function fmtSec(s) {{
 function drawAreaChart(svgId, rangeId, pts, color) {{
   const svg = document.getElementById(svgId);
   if (!pts.length) {{
-    svg.innerHTML = '<text x="20" y="95" fill="#8b95ab" font-size="13">学習ステップ待機中...</text>';
+    svg.innerHTML = '<text x="16" y="92" fill="#71717a" font-size="12">学習ステップ待機中...</text>';
     document.getElementById(rangeId).textContent = '-';
     return;
   }}
@@ -467,7 +516,7 @@ function drawAreaChart(svgId, rangeId, pts, color) {{
   const minY = Math.min(...ys), maxY = Math.max(...ys);
   const spanY = (maxY - minY) || 1;
   document.getElementById(rangeId).textContent = `${{minY.toFixed(3)}} – ${{maxY.toFixed(3)}}`;
-  const W = 500, H = 185, padL = 42, padR = 12, padT = 16, padB = 22;
+  const W = 500, H = 180, padL = 42, padR = 12, padT = 16, padB = 22;
   const toX = x => padL + (x - minX) / Math.max(1e-9, maxX - minX) * (W - padL - padR);
   const toY = y => H - padB - (y - minY) / spanY * (H - padT - padB);
   const line = pts.map((p, i) => (i ? 'L' : 'M') + toX(p[0]).toFixed(1) + ',' + toY(p[1]).toFixed(1)).join(' ');
@@ -475,14 +524,14 @@ function drawAreaChart(svgId, rangeId, pts, color) {{
   const gradId = 'g_' + svgId;
   svg.innerHTML =
     `<defs><linearGradient id="${{gradId}}" x1="0" y1="0" x2="0" y2="1">` +
-    `<stop offset="0%" stop-color="${{color}}" stop-opacity="0.32"/>` +
-    `<stop offset="100%" stop-color="${{color}}" stop-opacity="0.01"/></linearGradient></defs>` +
-    `<line x1="${{padL}}" y1="${{padT}}" x2="${{W-padR}}" y2="${{padT}}" stroke="rgba(255,255,255,0.06)"/>` +
+    `<stop offset="0%" stop-color="${{color}}" stop-opacity="0.22"/>` +
+    `<stop offset="100%" stop-color="${{color}}" stop-opacity="0.00"/></linearGradient></defs>` +
+    `<line x1="${{padL}}" y1="${{padT}}" x2="${{W-padR}}" y2="${{padT}}" stroke="rgba(255,255,255,0.05)"/>` +
     `<line x1="${{padL}}" y1="${{H-padB}}" x2="${{W-padR}}" y2="${{H-padB}}" stroke="rgba(255,255,255,0.09)"/>` +
-    `<text x="4" y="${{padT+4}}" fill="#8b95ab" font-size="11">${{maxY.toFixed(3)}}</text>` +
-    `<text x="4" y="${{H-padB}}" fill="#8b95ab" font-size="11">${{minY.toFixed(3)}}</text>` +
+    `<text x="4" y="${{padT+4}}" fill="#71717a" font-size="10.5">${{maxY.toFixed(3)}}</text>` +
+    `<text x="4" y="${{H-padB}}" fill="#71717a" font-size="10.5">${{minY.toFixed(3)}}</text>` +
     `<path d="${{area}}" fill="url(#${{gradId}})"/>` +
-    `<path d="${{line}}" fill="none" stroke="${{color}}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>`;
+    `<path d="${{line}}" fill="none" stroke="${{color}}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`;
 }}
 
 function urlBase64ToUint8Array(base64String) {{
@@ -496,9 +545,7 @@ function urlBase64ToUint8Array(base64String) {{
 
 async function initServiceWorker() {{
   if ('serviceWorker' in navigator) {{
-    try {{
-      swReg = await navigator.serviceWorker.register('/sw.js');
-    }} catch (e) {{}}
+    try {{ swReg = await navigator.serviceWorker.register('/sw.js'); }} catch (e) {{}}
   }}
   updatePwaDiagnostics();
 }}
@@ -509,19 +556,19 @@ async function updatePwaDiagnostics() {{
   const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
   document.getElementById('iosInstallGuide').style.display = (isIOS && !isStandalone) ? 'block' : 'none';
 
-  document.getElementById('chkHttps').innerHTML = isHttps ? '<span class="badge-ok">OK (HTTPS)</span>' : '<span class="badge-ng">HTTP（HTTPS URLを使用）</span>';
-  document.getElementById('chkStandalone').innerHTML = isStandalone ? '<span class="badge-ok">OK (ホーム画面起動)</span>' : '<span class="badge-ng">ブラウザタブ起動</span>';
-  document.getElementById('chkSw').innerHTML = swReg ? '<span class="badge-ok">登録済み</span>' : '<span class="badge-ng">未登録</span>';
+  document.getElementById('chkHttps').innerHTML = isHttps ? '<span class="st-ok">OK</span>' : '<span class="st-ng">HTTP</span>';
+  document.getElementById('chkStandalone').innerHTML = isStandalone ? '<span class="st-ok">OK</span>' : '<span class="st-ng">Browser Tab</span>';
+  document.getElementById('chkSw').innerHTML = swReg ? '<span class="st-ok">Active</span>' : '<span class="st-ng">Inactive</span>';
 
-  let permText = '非対応（iOSはホーム画面追加が必要）';
+  let permText = '非対応';
   let ok = false;
   if ('Notification' in window && 'PushManager' in window && swReg) {{
     const sub = await swReg.pushManager.getSubscription();
-    if (Notification.permission === 'granted' && sub) {{ permText = '購読済み (受信可)'; ok = true; }}
-    else if (Notification.permission === 'denied') {{ permText = 'ブロック中（iOS設定から許可）'; }}
-    else {{ permText = '未許可（下のボタンで有効化）'; }}
+    if (Notification.permission === 'granted' && sub) {{ permText = '購読済み'; ok = true; }}
+    else if (Notification.permission === 'denied') {{ permText = 'ブロック中'; }}
+    else {{ permText = '未登録'; }}
   }}
-  document.getElementById('chkPerm').innerHTML = ok ? `<span class="badge-ok">${{permText}}</span>` : `<span class="badge-ng">${{permText}}</span>`;
+  document.getElementById('chkPerm').innerHTML = ok ? `<span class="st-ok">${{permText}}</span>` : `<span class="st-ng">${{permText}}</span>`;
 }}
 
 async function enablePush() {{
@@ -531,7 +578,7 @@ async function enablePush() {{
   try {{
     if (!('Notification' in window) || !('PushManager' in window)) {{
       msg.className = 'toast err';
-      msg.textContent = 'iOS では Safari の共有ボタン →「ホーム画面に追加」し、追加したアイコンから HTTPS URL で開いてから押してください。';
+      msg.textContent = 'iOS では共有メニューからホーム画面に追加し、追加したアイコンから開いて実行してください。';
       return;
     }}
     if (!swReg) swReg = await navigator.serviceWorker.register('/sw.js');
@@ -539,7 +586,7 @@ async function enablePush() {{
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') {{
       msg.className = 'toast err';
-      msg.textContent = '通知が許可されませんでした（許可状態: ' + perm + '）';
+      msg.textContent = '通知が許可されませんでした (' + perm + ')';
       updatePwaDiagnostics();
       return;
     }}
@@ -558,12 +605,12 @@ async function enablePush() {{
       body: JSON.stringify(sub.toJSON()),
     }});
     const d = await saveRes.json();
-    msg.textContent = `通知を有効化しました（登録端末数: ${{d.count}}）。右の「テスト通知」で確認してください！`;
+    msg.textContent = `購読を登録しました（登録端末: ${{d.count}}）。テスト送信で確認してください。`;
     updatePwaDiagnostics();
     refresh();
   }} catch (e) {{
     msg.className = 'toast err';
-    msg.textContent = '有効化エラー: ' + e;
+    msg.textContent = 'エラー: ' + e;
   }}
 }}
 
@@ -575,7 +622,7 @@ async function sendTestPush() {{
     const res = await fetch(apiUrl('/api/push/test'), {{ method: 'POST' }});
     const d = await res.json();
     if (d.sent > 0) {{
-      msg.textContent = `✅ テスト通知を ${{d.sent}} 台へ送信しました！iPhone の通知バナーを確認してください。`;
+      msg.textContent = `送信完了（${{d.sent}} 台）。通知バナーを確認してください。`;
     }} else {{
       msg.className = 'toast err';
       msg.textContent = d.message || ('送信失敗: ' + JSON.stringify(d.errors || d));
@@ -605,7 +652,7 @@ async function sendControl(action) {{
   if (action === 'force_stop' && !confirm('本当に強制停止しますか？')) return;
   const msg = document.getElementById('ctrlMsg');
   msg.className = 'toast';
-  msg.textContent = 'コマンド送信中...';
+  msg.textContent = '送信中...';
   try {{
     const res = await fetch(apiUrl('/api/control'), {{
       method: 'POST',
@@ -684,14 +731,14 @@ async function refresh() {{
     document.getElementById('elapsed').textContent = fmtSec(last.elapsed_sec ?? cur.elapsed_sec);
     document.getElementById('lastUpd').textContent = new Date().toLocaleTimeString();
 
-    drawAreaChart('lossChart', 'lossRange', trains.map(r => [r.step, r.loss]), '#5aa9ff');
+    drawAreaChart('lossChart', 'lossRange', trains.map(r => [r.step, r.loss]), '#e4e4e7');
     drawAreaChart('tauChart', 'tauRange', trains.map(r => [r.step, r.mean_tau]), '#34d399');
 
     if (cur.slot_acc) {{
       document.getElementById('slotBars').innerHTML = cur.slot_acc.map((v, i) =>
         `<div class="bar-col"><div class="bar-val">${{(v*100).toFixed(0)}}%</div>` +
         `<div class="bar-track"><div class="bar" style="height:${{Math.max(4, v*100)}}%"></div></div>` +
-        `<div class="bar-lbl">Slot ${{i+1}}</div></div>`
+        `<div class="bar-lbl">S${{i+1}}</div></div>`
       ).join('');
     }} else {{
       document.getElementById('slotBars').innerHTML = '<div class="hero-sub">学習開始後に表示されます</div>';
@@ -749,7 +796,7 @@ def start_colab_poller(session: str, remote_dir: str, local_dir: Path, poll_sec:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Modern iOS PWA Training Monitor & Control WebUI")
+    parser = argparse.ArgumentParser(description="Chic iOS PWA Training Monitor & Control WebUI")
     parser.add_argument("--runs-root", type=Path, default=Path("runs"))
     parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--colab-session", type=str, default="")
@@ -792,30 +839,29 @@ def main() -> None:
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
 
-            # Public PWA static assets (iOS requires unauthenticated icon/sw fetch)
             if parsed.path == "/sw.js":
                 self._send_bytes(200, "application/javascript; charset=utf-8", SW_JS.encode("utf-8"), {"Cache-Control": "no-cache"})
                 return
             if parsed.path == "/icon-192.png":
-                self._send_bytes(200, "image/png", make_icon_png(192), {"Cache-Control": "public, max-age=86400"})
+                self._send_bytes(200, "image/png", make_icon_png(192), {"Cache-Control": "public, max-age=3600"})
                 return
             if parsed.path == "/icon-512.png":
-                self._send_bytes(200, "image/png", make_icon_png(512), {"Cache-Control": "public, max-age=86400"})
+                self._send_bytes(200, "image/png", make_icon_png(512), {"Cache-Control": "public, max-age=3600"})
                 return
 
             if not self._check_token(qs):
-                self._send_json(401, {"error": "Unauthorized: append ?token=<token> to URL"})
+                self._send_json(401, {"error": "Unauthorized"})
                 return
 
             if parsed.path == "/manifest.webmanifest":
                 manifest = {
-                    "name": "DFly2 Training Monitor",
+                    "name": "DFly2 Monitor",
                     "short_name": "DFly2",
                     "start_url": f"/?token={token}",
                     "scope": "/",
                     "display": "standalone",
-                    "background_color": "#07090f",
-                    "theme_color": "#07090f",
+                    "background_color": "#09090b",
+                    "theme_color": "#09090b",
                     "icons": [
                         {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
                         {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
@@ -825,7 +871,7 @@ def main() -> None:
                 return
 
             if parsed.path in ("/", "/index.html"):
-                self._send_bytes(200, "text/html; charset=utf-8", render_html(token).encode("utf-8"))
+                self._send_bytes(200, "text/html; charset=utf-8", render_html(token).encode("utf-8"), {"Cache-Control": "no-cache"})
                 return
 
             if parsed.path == "/api/push/vapid-key":
@@ -903,8 +949,8 @@ def main() -> None:
 
             if parsed.path == "/api/push/test":
                 res = webpush.broadcast_push(
-                    title="DFly2 Monitor テスト通知",
-                    body="iOS PWA プッシュ通知が正常に動作しています 🎉",
+                    title="DFly2 Monitor",
+                    body="iOS PWA プッシュ通知のテスト送信に成功しました。",
                     event="test",
                     url=f"/?token={token}",
                     force=True,
