@@ -33,7 +33,7 @@ import webpush  # noqa: E402
 SW_JS = """self.addEventListener('install', () => { self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(self.clients.claim()); });
 self.addEventListener('push', (event) => {
-  let data = { title: 'DFly2 Monitor', body: 'New training update', url: '/', tag: 'qsa-dfly2' };
+  let data = { title: 'Colab WebUI', body: 'New training update', url: '/', tag: 'qsa-dfly2' };
   if (event.data) {
     try { data = Object.assign(data, event.data.json()); } catch (e) { data.body = event.data.text(); }
   }
@@ -62,6 +62,13 @@ self.addEventListener('notificationclick', (event) => {
 });
 """
 
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#09090b"/>
+  <rect x="6" y="6" width="52" height="52" rx="10" fill="none" stroke="#27272a" stroke-width="2"/>
+  <path d="M18 24 L28 32 L18 40" fill="none" stroke="#f4f4f5" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="33" y1="40" x2="46" y2="40" stroke="#34d399" stroke-width="3.4" stroke-linecap="round"/>
+</svg>"""
+
 _ICON_CACHE: dict[int, bytes] = {}
 
 
@@ -81,17 +88,12 @@ def make_icon_png(size: int) -> bytes:
         outline=(63, 63, 70, 255),
         width=lw,
     )
-    pts = [
-        (size * 0.24, size * 0.64),
-        (size * 0.39, size * 0.56),
-        (size * 0.51, size * 0.62),
-        (size * 0.64, size * 0.38),
-        (size * 0.76, size * 0.34),
-    ]
-    draw.line(pts, fill=(244, 244, 245, 255), width=max(3, size // 26), joint="curve")
-    cx, cy = pts[-1]
-    cr = max(4, size // 26)
-    draw.ellipse([cx - cr, cy - cr, cx + cr, cy + cr], fill=(52, 211, 153, 255))
+    sw = max(4, size // 18)
+    # Minimalist terminal chevron ">" in crisp white + status underscore "_" in muted emerald
+    draw.line([(size * 0.28, size * 0.37), (size * 0.44, size * 0.50), (size * 0.28, size * 0.63)],
+              fill=(244, 244, 245, 255), width=sw, joint="curve")
+    draw.line([(size * 0.52, size * 0.63), (size * 0.72, size * 0.63)],
+              fill=(52, 211, 153, 255), width=sw)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     _ICON_CACHE[size] = buf.getvalue()
@@ -107,11 +109,12 @@ def render_html(token: str) -> str:
 <meta name="theme-color" content="#09090b" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-<meta name="apple-mobile-web-app-title" content="DFly2" />
+<meta name="apple-mobile-web-app-title" content="Colab WebUI" />
 <link rel="manifest" href="/manifest.webmanifest?token={token}" />
 <link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
-<link rel="icon" type="image/png" href="/icon-192.png" />
-<title>DFly2 Monitor</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="alternate icon" type="image/png" href="/icon-192.png" />
+<title>Colab WebUI</title>
 <style>
   :root {{
     --bg: #09090b;
@@ -306,7 +309,7 @@ def render_html(token: str) -> str:
   <header>
     <div class="brand">
       <span id="liveDot" class="dot"></span>
-      <span class="brand-title">DFly2 Monitor</span>
+      <span class="brand-title">Colab WebUI</span>
     </div>
     <span id="phasePill" class="phase-pill">waiting</span>
   </header>
@@ -853,6 +856,9 @@ def main() -> None:
             if parsed.path == "/sw.js":
                 self._send_bytes(200, "application/javascript; charset=utf-8", SW_JS.encode("utf-8"), {"Cache-Control": "no-cache"})
                 return
+            if parsed.path in ("/favicon.svg", "/favicon.ico"):
+                self._send_bytes(200, "image/svg+xml; charset=utf-8", FAVICON_SVG.encode("utf-8"), {"Cache-Control": "public, max-age=3600"})
+                return
             if parsed.path == "/icon-192.png":
                 self._send_bytes(200, "image/png", make_icon_png(192), {"Cache-Control": "public, max-age=3600"})
                 return
@@ -866,8 +872,8 @@ def main() -> None:
 
             if parsed.path == "/manifest.webmanifest":
                 manifest = {
-                    "name": "DFly2 Monitor",
-                    "short_name": "DFly2",
+                    "name": "Colab WebUI",
+                    "short_name": "Colab WebUI",
                     "start_url": f"/?token={token}",
                     "scope": "/",
                     "display": "standalone",
@@ -960,7 +966,7 @@ def main() -> None:
 
             if parsed.path == "/api/push/test":
                 res = webpush.broadcast_push(
-                    title="DFly2 Monitor",
+                    title="Colab WebUI",
                     body="iOS PWA プッシュ通知のテスト送信に成功しました。",
                     event="test",
                     url=f"/?token={token}",
@@ -971,7 +977,7 @@ def main() -> None:
 
             if parsed.path == "/api/notify":
                 res = webpush.broadcast_push(
-                    title=body.get("title", "DFly2 Monitor"),
+                    title=body.get("title", "Colab WebUI"),
                     body=body.get("body", ""),
                     event=body.get("event", "gpu_ready"),
                     url=f"/?token={token}",
