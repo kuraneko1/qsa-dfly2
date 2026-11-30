@@ -35,6 +35,8 @@ PREFS_PATH = STATE_DIR / "notify_prefs.json"
 DEFAULT_PREFS = {
     "task_queued": True,
     "gpu_ready": True,
+    "compile_start": True,
+    "first_step": True,
     "train_done": True,
     "train_error": True,
     "checkpoint": False,

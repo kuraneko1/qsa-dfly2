@@ -467,9 +467,23 @@ def render_html(token: str) -> str:
         <div class="row-item">
           <span class="row-left">
             <svg class="ico" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
-            <strong>GPU 確保完了・学習開始</strong>
+            <strong>GPU 確保完了</strong>
           </span>
           <label class="switch"><input type="checkbox" id="pref_gpu_ready" onchange="savePrefs()"><span class="slider"></span></label>
+        </div>
+        <div class="row-item">
+          <span class="row-left">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <strong>コンパイル開始（初回）</strong>
+          </span>
+          <label class="switch"><input type="checkbox" id="pref_compile_start" onchange="savePrefs()"><span class="slider"></span></label>
+        </div>
+        <div class="row-item">
+          <span class="row-left">
+            <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8"/></svg>
+            <strong>学習開始（初回 Step 1）</strong>
+          </span>
+          <label class="switch"><input type="checkbox" id="pref_first_step" onchange="savePrefs()"><span class="slider"></span></label>
         </div>
         <div class="row-item">
           <span class="row-left">
@@ -868,9 +882,9 @@ async function refresh() {{
     const ph = data.stop_requested ? 'stop_requested' : (last.phase || data.phase_override || 'waiting');
     const phEl = document.getElementById('phasePill');
     phEl.textContent = ph;
-    phEl.className = 'phase-pill ' + (ph === 'GPU確保中' || ph === '起動準備中' ? 'stopping' : ph);
+    phEl.className = 'phase-pill ' + (ph === 'GPU確保中' || ph === '起動準備中' || ph === 'コンパイル中' ? 'stopping' : ph);
     const dot = document.getElementById('liveDot');
-    dot.className = ph === 'done' ? 'dot idle' : (ph === 'stop_requested' || ph === 'stopping' || ph === 'GPU確保中' || ph === '起動準備中' ? 'dot warn' : 'dot');
+    dot.className = ph === 'done' ? 'dot idle' : (ph === 'stop_requested' || ph === 'stopping' || ph === 'GPU確保中' || ph === '起動準備中' || ph === 'コンパイル中' ? 'dot warn' : 'dot');
 
     document.getElementById('runTitle').textContent = meta.title || data.run || 'ランなし';
     const ci = data.colab_info || {{}};
@@ -879,7 +893,7 @@ async function refresh() {{
     const actStr = (ci.active_sessions !== undefined && ci.active_sessions !== '') ? `Active: ${{ci.active_sessions}}` : '';
     const hostStr = data.colab_session ? `Colab: ${{data.colab_session}}` : (meta.pid ? `PID: ${{meta.pid}}` : 'local');
     const qi = data.queue_info || {{}};
-    qActive = (ph === 'GPU確保中' || ph === '起動準備中');
+    qActive = (ph === 'GPU確保中' || ph === '起動準備中' || ph === 'コンパイル中');
     qStartTs = qi.start_ts || 0;
     qLastReqTs = qi.last_req_ts || 0;
     qRound = qi.round || 0;
@@ -1004,7 +1018,7 @@ _COLAB_INFO_CACHE: dict = {"ts": 0.0, "ccu_balance": "", "ccu_rate": "", "active
 from datetime import datetime
 import re
 
-_NOTIFIED_STATE: dict = {"best_step": -1, "err_sig": ""}
+_NOTIFIED_STATE: dict = {"best_step": -1, "err_sig": "", "compile_run": "", "first_step_run": ""}
 
 
 def parse_launch_log_queue(lines: list[str]) -> dict:
@@ -1035,6 +1049,27 @@ def parse_launch_log_queue(lines: list[str]) -> dict:
 
 def check_and_notify_events(run_name: str, rows: list[dict], log_tail: str, token: str) -> None:
     try:
+        # 0a. First-time torch.compile start notification
+        if "Starting stratified online training" in log_tail and not rows:
+            if _NOTIFIED_STATE["compile_run"] != run_name:
+                _NOTIFIED_STATE["compile_run"] = run_name
+                webpush.broadcast_push(
+                    title=f"{run_name}: コンパイル開始（初回）",
+                    body="torch.compile(drafter) の初回カーネル生成を開始しました。",
+                    event="compile_start",
+                    url=f"/?token={token}",
+                )
+        # 0b. First training step completed notification
+        trains = [r for r in rows if r.get("phase") == "train" and r.get("step", 0) >= 1]
+        if trains and _NOTIFIED_STATE["first_step_run"] != run_name:
+            _NOTIFIED_STATE["first_step_run"] = run_name
+            r0 = trains[0]
+            webpush.broadcast_push(
+                title=f"{run_name}: 学習開始（Step {r0.get('step')} 到達）",
+                body=f"初回コンパイル完了！loss={r0.get('loss', 0):.3f} tau={r0.get('mean_tau', 0):.3f}",
+                event="first_step",
+                url=f"/?token={token}",
+            )
         evals = [r for r in rows if r.get("phase") == "eval" and r.get("step", 0) > 0]
         if evals:
             ev = evals[-1]
@@ -1047,7 +1082,7 @@ def check_and_notify_events(run_name: str, rows: list[dict], log_tail: str, toke
                     webpush.broadcast_push(
                         title=f"{run_name}: Eval Step {st} (チェックポイント更新)",
                         body=f"val_tau={tau:.3f} {dom_s}".strip(),
-                        event="eval_best",
+                        event="checkpoint",
                         url=f"/?token={token}",
                     )
                 _NOTIFIED_STATE["best_step"] = st
@@ -1222,6 +1257,8 @@ def main() -> None:
                     if lp.exists() and lp.stat().st_size > 0:
                         lines = lp.read_text(encoding="utf-8", errors="ignore").splitlines()
                         log_tail = "\n".join(lines[-120:])
+                        if not rows and "Starting stratified online training" in log_tail:
+                            phase_override = "コンパイル中"
                     elif ll_lines:
                         log_tail = "\n".join(ll_lines[-80:])
                         if not rows:

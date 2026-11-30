@@ -74,7 +74,7 @@ notify() {
   python3 "${REPO_DIR}/scripts/webpush.py" --event "$1" --title "$2" --body "$3" >/dev/null 2>&1 || true
 }
 
-notify "train_start" "DFly2 ${RUN_ID} GPU確保キュー開始" "G4→H100→A100 で80GB+ GPUの確保を開始しました"
+notify "task_queued" "DFly2 ${RUN_ID} GPU確保キュー開始" "G4→H100→A100 で80GB+ GPUの確保を開始しました"
 _on_unexpected_err() {
   local rc=$?
   echo "[$(date -Is)] ERROR: launch_phase4_1pct.sh exited unexpectedly (rc=${rc})"
@@ -164,7 +164,7 @@ PYEOF
     echo "[$(date -Is)] GPU check (${SESSION}): ${VRAM_OK}"
     if echo "${VRAM_OK}" | grep -q "OK=1"; then
       echo "${SESSION}" > "${LOCAL_RUN_DIR}/active_session.txt"
-      notify "train_start" "DFly2 ${RUN_ID} GPU確保完了" "${VRAM_OK} (${SESSION}) — コード転送＆セットアップを開始します"
+      notify "gpu_ready" "DFly2 ${RUN_ID} GPU確保完了" "${VRAM_OK} (${SESSION}) — コード転送＆セットアップを開始します"
       break
     else
       echo "[$(date -Is)] VRAM < 65GB, releasing and retrying..."
@@ -279,7 +279,7 @@ nohup python3 "${REPO_DIR}/scripts/monitor_webui.py" \
   --remote-dir "${REMOTE_DIR}" \
   --host 0.0.0.0 --port 8765 --token jlDI34XAi9toybJT \
   > /tmp/monitor_webui.log 2>&1 < /dev/null &
-notify "train_start" "DFly2 ${SESSION} 開始" "4ドメイン均等オンライン学習 (${STEPS} steps) を開始しました"
+notify "gpu_ready" "DFly2 ${RUN_ID} 学習起動" "4ドメイン均等オンライン学習 (${STEPS} steps) を開始しました"
 
 # 6. Bulletproof Safe Watcher (pulls from Google Drive to Z170 SATA + verifies SHA256 BEFORE colab stop)
 while true; do
