@@ -167,7 +167,12 @@ def fast_chunked_lk_dpace_loss(
 
 
 def maybe_enable_fp8_teacher(model: nn.Module) -> bool:
-    """Quantize frozen 27B Teacher to true W8A8 FP8 (Float8DynamicActivationFloat8WeightConfig) for Blackwell sm_120."""
+    """Quantize frozen 27B Teacher to true W8A8 FP8 on sm_89+ (G4 Blackwell / H100 Hopper); auto-fallback to BF16 on A100 sm_80."""
+    if torch.cuda.is_available():
+        cc = torch.cuda.get_device_capability()
+        if cc < (8, 9):
+            print(f"[fp8] teacher W8A8 FP8 skipped on sm_{cc[0]}{cc[1]} (no native FP8 TC; using BF16)", flush=True)
+            return False
     try:
         from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, quantize_
         quantize_(model, Float8DynamicActivationFloat8WeightConfig())
@@ -178,7 +183,12 @@ def maybe_enable_fp8_teacher(model: nn.Module) -> bool:
 
 
 def maybe_enable_fp8_drafter(drafter: nn.Module) -> bool:
-    """Optionally convert Drafter Linear layers to FP8 dynamic training via torchao."""
+    """Optionally convert Drafter Linear layers to FP8 dynamic training via torchao on sm_89+ (G4/H100); BF16 on A100."""
+    if torch.cuda.is_available():
+        cc = torch.cuda.get_device_capability()
+        if cc < (8, 9):
+            print(f"[fp8] drafter FP8 skipped on sm_{cc[0]}{cc[1]} (no native FP8 TC; using BF16)", flush=True)
+            return False
     try:
         from torchao.float8 import Float8LinearConfig, convert_to_float8_training
         # Only convert Linear layers whose dims are multiples of 16 (excludes block_gate 24-out)
