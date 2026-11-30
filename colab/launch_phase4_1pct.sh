@@ -9,6 +9,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 # ===================== Tunable Hyperparameters =====================
 SESSION="${SESSION:-dfly2-p4}"
+RUN_ID="${RUN_ID:-dfly2-p4}"
 STEPS="${STEPS:-2500}"                  # 2500 steps * 4 domains * ~7.5K tok ~= 75M unique tok (~1.0% of DFly2 paper)
 LR="${LR:-8e-5}"                        # Slightly lower LR for Warm Start from Phase 3 best
 WARMUP_STEPS="${WARMUP_STEPS:-80}"
@@ -31,16 +32,16 @@ USE_COMPILE="${USE_COMPILE:-1}"
 
 # Warm start & backup targets (Google Drive 20TiB primary, Private HF optional)
 WARM_START_GDRIVE="${WARM_START_GDRIVE:-gdrive:qsa-dfly2-archive/dfly2-p3/best.safetensors}"
-GDRIVE_DEST="${GDRIVE_DEST:-gdrive:qsa-dfly2-archive/${SESSION}}"
+GDRIVE_DEST="${GDRIVE_DEST:-gdrive:qsa-dfly2-archive/${RUN_ID}}"
 HF_REPO="${HF_REPO:-}"  # Set HF_REPO="" to use Google Drive only
-HF_PREFIX="${HF_PREFIX:-${SESSION}}"
+HF_PREFIX="${HF_PREFIX:-${RUN_ID}}"
 # ===================================================================
 
 REPO_DIR="$HOME/projects/qsa-dfly2"
-REMOTE_DIR="/content/runs/${SESSION}"
-LOCAL_RUN_DIR="${REPO_DIR}/runs/${SESSION}"
+REMOTE_DIR="/content/runs/${RUN_ID}"
+LOCAL_RUN_DIR="${REPO_DIR}/runs/${RUN_ID}"
 Z170_HOST="z170-desktop1729"
-Z170_DIR="/mnt/data2/qsa27b/dfly2-runs/${SESSION}"
+Z170_DIR="/mnt/data2/qsa27b/dfly2-runs/${RUN_ID}"
 LOG="${LOCAL_RUN_DIR}/launch.log"
 
 if [ "${1:-}" = "--dry-run" ]; then
