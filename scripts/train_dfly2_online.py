@@ -1,41 +1,35 @@
 #!/usr/bin/env python3
-"""Phase 3 Fully Optimized Online Distillation Trainer for Qwen3.8-27B QSA DFly2.
+"""Phase 3 v2 Online Distillation Trainer for Qwen3.8-27B QSA DFly2.
 
-Key breakthroughs over offline train_dfly2.py:
-1. Zero-disk online distillation: Frozen 27B Teacher (with flash-linear-attention + optional FP8)
-   runs forward on-the-fly in VRAM and hands (K, V, top_blocks, h_last) straight to the 3-layer Drafter.
-   Scales effortlessly to 50M - 200M+ tokens with 0 GB of SSD cache.
-2. Background streaming & tokenization thread: Infinite packed multi-domain stream
-   (Math <think> 28%, Code 27%, EN prose 23%, JA prose 22%, + optional --on-policy-jsonl)
-   overlaps 100% with GPU compute.
-3. Dense multi-anchor utilization: Extracts 256-512 anchors (1,280-2,560 draft tokens) per 8K sequence
-   (4x-8x more gradient signal per Teacher forward than Phase 2b).
-4. Static-shape KV gather (gather_block_kv_fixed) + torch.compile(drafter) -> compiles ONCE, zero
-   dynamic-shape recompilations!
-5. Memory-lean Fused LK + D-PACE (--loss-mode exact or topk) + fused AdamW + optional Blackwell FP8.
-6. 100% compatible with strata-qsa27b (.safetensors), monitor_webui.py (metrics.jsonl), and HF mirror.
+Upgrades in v2:
+1. Hard HF Write Pre-Flight Check: If --hf-repo is set, verifies HF_TOKEN and uploads
+   a preflight marker BEFORE loading the 27B model. Fails immediately instead of silently skipping.
+2. Stratified 4-Domain Batching: Dedicated background queues for math / code / en / ja so every
+   optimizer step trains on a balanced 4-domain batch (1 math + 1 code + 1 en + 1 ja),
+   eliminating step-to-step domain gradient variance.
+3. Per-Domain Val Tau Logging: Fixed held-out validation set (3 per domain = 12 seqs) logs
+   both overall val_tau and per-domain domain_tau={math, code, en, ja} for WebUI switching.
+4. Zero-disk online distillation + FLA 0.6.0 + W8A8 FP8 Teacher/Drafter + static-shape torch.compile.
 """
 
 from __future__ import annotations
 
 import argparse
-import itertools
 import json
 import math
 import os
 import queue
 import random
 import sys
+import tempfile
 import threading
 import time
-from dataclasses import asdict
 from pathlib import Path
 from typing import Iterator
 
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file as st_load
-from safetensors.torch import save_file as st_save
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -53,16 +47,51 @@ from qsa_dfly2.model import (
     apply_partial_rope,
 )
 
-# Reuse proven helpers from train_dfly2.py
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import train_dfly2 as _td
 from train_dfly2 import (
     append_metric,
     build_rope_cos_sin,
     compute_slot_acceptance_metrics,
     init_drafter_from_bundle,
+    mirror_file,
     save_weights,
     write_manifest,
 )
+
+DOMAINS = ("math", "code", "en", "ja")
+
+
+def verify_hf_write_access(repo_id: str, prefix: str) -> None:
+    """Hard pre-flight check: fail immediately if HF_TOKEN is missing or repo upload fails."""
+    tok = (os.environ.get("HF_TOKEN") or "").strip()
+    if not tok:
+        tok_path = Path.home() / ".cache" / "huggingface" / "token"
+        if tok_path.exists():
+            tok = tok_path.read_text(encoding="utf-8").strip()
+            if tok:
+                os.environ["HF_TOKEN"] = tok
+    if not tok:
+        raise RuntimeError(
+            "FATAL: --hf-repo was specified but HF_TOKEN is empty (env & ~/.cache/huggingface/token missing). "
+            "Refusing to start training without verified checkpoint backup."
+        )
+    from huggingface_hub import HfApi
+
+    api = HfApi(token=tok)
+    api.create_repo(repo_id=repo_id, private=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        json.dump({"preflight_ok": True, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, tf)
+        tmp_path = tf.name
+    try:
+        path_in_repo = f"{prefix}/.preflight_ok".lstrip("/")
+        api.upload_file(path_or_fileobj=tmp_path, path_in_repo=path_in_repo, repo_id=repo_id)
+        print(f"[hf-preflight] OK: verified write access to {repo_id}/{path_in_repo}", flush=True)
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 def _infinite_packed_stream(
@@ -120,74 +149,44 @@ def _infinite_packed_stream(
         epoch += 1
 
 
-def _infinite_jsonl_stream(jsonl_path: Path, target_chars: int = 20000) -> Iterator[str]:
-    """Infinite packed stream from local on-policy self-generated JSONL rollouts."""
+def _ja_mixed_stream(seed: int) -> Iterator[str]:
+    """Alternates 50/50 between FineWeb-2 Japanese and Japanese Wikipedia."""
+    web = _infinite_packed_stream("HuggingFaceFW/fineweb-2", "jpn_Jpan", "raw", 15000, seed + 4)
+    wiki = _infinite_packed_stream("wikimedia/wikipedia", "20231101.ja", "raw", 15000, seed + 5)
+    toggle = 0
     while True:
-        buf, buf_len = [], 0
-        with open(jsonl_path, "rt", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                txt = obj.get("text") or obj.get("content") or ""
-                if len(txt) < 200:
-                    continue
-                buf.append(txt)
-                buf_len += len(txt)
-                if buf_len >= target_chars:
-                    yield "\n\n".join(buf)
-                    buf, buf_len = [], 0
-        if buf:
-            yield "\n\n".join(buf)
+        yield next(web if toggle % 2 == 0 else wiki)
+        toggle += 1
 
 
-class AsyncTokenStream:
-    """Background CPU thread that streams, packs, and tokenizes multi-domain sequences into a Queue."""
+class StratifiedTokenStream:
+    """4 dedicated per-domain background queues (math / code / en / ja) for stratified balanced batching."""
 
-    def __init__(
-        self,
-        tokenizer,
-        seq_len: int,
-        seed: int = 2026,
-        on_policy_jsonl: Path | None = None,
-        on_policy_ratio: float = 0.25,
-        queue_size: int = 16,
-    ) -> None:
+    def __init__(self, tokenizer, seq_len: int, seed: int = 2026, queue_size: int = 6) -> None:
         self.tokenizer = tokenizer
         self.seq_len = seq_len
         self.seed = seed
-        self.on_policy_jsonl = on_policy_jsonl
-        self.on_policy_ratio = on_policy_ratio
-        self.q: "queue.Queue[torch.Tensor]" = queue.Queue(maxsize=queue_size)
         self.stop_event = threading.Event()
-        self.thread = threading.Thread(target=self._worker, daemon=True)
-        self.thread.start()
+        self.queues: dict[str, "queue.Queue[torch.Tensor]"] = {
+            d: queue.Queue(maxsize=queue_size) for d in DOMAINS
+        }
+        stream_map: dict[str, Iterator[str]] = {
+            "math": _infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, seed + 1),
+            "code": _infinite_packed_stream("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "code_chat", 24000, seed + 2),
+            "en": _infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3),
+            "ja": _ja_mixed_stream(seed),
+        }
+        self.threads = []
+        for dom, it in stream_map.items():
+            t = threading.Thread(target=self._worker, args=(dom, it), daemon=True)
+            t.start()
+            self.threads.append(t)
 
-    def _worker(self) -> None:
-        rng = random.Random(self.seed)
-        sources: list[tuple[str, float, Iterator[str]]] = [
-            ("math", 0.28, _infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, self.seed + 1)),
-            ("code", 0.27, _infinite_packed_stream("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "code_chat", 24000, self.seed + 2)),
-            ("en", 0.23, _infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, self.seed + 3)),
-            ("ja_web", 0.11, _infinite_packed_stream("HuggingFaceFW/fineweb-2", "jpn_Jpan", "raw", 15000, self.seed + 4)),
-            ("ja_wiki", 0.11, _infinite_packed_stream("wikimedia/wikipedia", "20231101.ja", "raw", 15000, self.seed + 5)),
-        ]
-        if self.on_policy_jsonl is not None and self.on_policy_jsonl.exists():
-            scale = max(0.05, 1.0 - self.on_policy_ratio)
-            sources = [(n, w * scale, it) for (n, w, it) in sources]
-            sources.append(("on_policy", self.on_policy_ratio, _infinite_jsonl_stream(self.on_policy_jsonl, 22000)))
-
-        weights = [w for _, w, _ in sources]
-        iters = [it for _, _, it in sources]
-
+    def _worker(self, dom: str, it: Iterator[str]) -> None:
+        q = self.queues[dom]
         while not self.stop_event.is_set():
-            idx = rng.choices(range(len(sources)), weights=weights, k=1)[0]
             try:
-                txt = next(iters[idx])
+                txt = next(it)
             except Exception:
                 continue
             ids = self.tokenizer.encode(txt, add_special_tokens=True)
@@ -196,19 +195,26 @@ class AsyncTokenStream:
             t_ids = torch.tensor(ids[: self.seq_len], dtype=torch.long)
             while not self.stop_event.is_set():
                 try:
-                    self.q.put(t_ids, timeout=0.5)
+                    q.put(t_ids, timeout=0.5)
                     break
                 except queue.Full:
                     continue
 
-    def next_seq(self) -> torch.Tensor:
-        return self.q.get()
+    def next_seq(self, domain: str) -> torch.Tensor:
+        return self.queues[domain].get()
 
     def close(self) -> None:
         self.stop_event.set()
 
 
 def train_online(args: argparse.Namespace) -> None:
+    # 0. HARD HF PRE-FLIGHT CHECK BEFORE LOADING MODEL!
+    if args.hf_repo:
+        prefix = args.hf_prefix or args.out_dir.name
+        verify_hf_write_access(args.hf_repo, prefix)
+        _td._HF_REPO_ID = args.hf_repo
+        _td._HF_PREFIX = prefix
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -223,29 +229,24 @@ def train_online(args: argparse.Namespace) -> None:
     if stop_flag.exists():
         stop_flag.unlink()
 
-    if args.hf_repo:
-        import train_dfly2 as _td
-        _td._HF_REPO_ID = args.hf_repo
-        _td._HF_PREFIX = args.hf_prefix or out_dir.name
-
     cfg = DFly2Config()
     t0 = time.time()
 
-    # Check flash-linear-attention availability up front
     fla_ok = False
     try:
         import fla  # noqa: F401
         fla_ok = True
     except Exception:
         pass
-    print(f"[online] device={device} dtype={dtype} fla={fla_ok} loss_mode={args.loss_mode} topk={args.topk}", flush=True)
+    print(f"[online-v2] device={device} dtype={dtype} fla={fla_ok} stratified=4-domains loss_mode={args.loss_mode} topk={args.topk}", flush=True)
 
     meta = {
-        "mode": "online_phase3",
+        "mode": "online_phase3_v2_stratified",
         "model_id": args.model_id,
         "seq_len": args.seq_len,
         "total_steps": args.steps,
-        "seqs_per_step": args.seqs_per_step,
+        "seqs_per_step": 4,
+        "domains": list(DOMAINS),
         "anchors_per_seq": args.anchors_per_seq,
         "anchor_batch": args.anchor_batch,
         "max_pos_offset": args.max_pos_offset,
@@ -278,7 +279,6 @@ def train_online(args: argparse.Namespace) -> None:
 
     lm = model.model.language_model
 
-    # Extract paired layer weights & frozen embed/lm_head/norm BEFORE optional FP8 quantization of Teacher
     emb_w = lm.embed_tokens.weight.detach().to(device=device, dtype=dtype)
     head_w = model.lm_head.weight.detach().to(device=device, dtype=dtype)
     target_norm = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps).to(device=device, dtype=dtype)
@@ -313,24 +313,24 @@ def train_online(args: argparse.Namespace) -> None:
 
     if args.fp8_teacher and device.type == "cuda":
         ok = maybe_enable_fp8_teacher(lm)
-        print(f"[online] FP8 Teacher enabled: {ok} (vram={torch.cuda.memory_allocated()/(1024**3):.1f}GB)", flush=True)
+        print(f"[online-v2] FP8 Teacher enabled: {ok} (vram={torch.cuda.memory_allocated()/(1024**3):.1f}GB)", flush=True)
 
-    # 2. Initialize 3-layer Drafter (with optional Warm Start & FP8 & static-shape torch.compile)
+    # 2. Initialize 3-layer Drafter
     raw_drafter = DFly2Drafter(cfg).to(device=device, dtype=dtype)
     init_drafter_from_bundle(raw_drafter, bundle)
     del bundle, paired_sd
 
     if args.init_weights is not None and args.init_weights.exists():
         raw_drafter.load_state_dict(st_load(str(args.init_weights), device=str(device)), strict=True)
-        print(f"[online] Warm-started drafter from {args.init_weights}", flush=True)
+        print(f"[online-v2] Warm-started drafter from {args.init_weights}", flush=True)
 
     if args.fp8_drafter and device.type == "cuda":
         ok = maybe_enable_fp8_drafter(raw_drafter)
-        print(f"[online] FP8 Drafter enabled: {ok}", flush=True)
+        print(f"[online-v2] FP8 Drafter enabled: {ok}", flush=True)
 
     drafter = torch.compile(raw_drafter) if (args.compile and device.type == "cuda") else raw_drafter
     if args.compile and device.type == "cuda":
-        print("[online] Enabled static-shape torch.compile(drafter)", flush=True)
+        print("[online-v2] Enabled static-shape torch.compile(drafter)", flush=True)
 
     opt = torch.optim.AdamW(raw_drafter.parameters(), lr=args.lr, weight_decay=0.01, fused=(device.type == "cuda"))
 
@@ -342,9 +342,9 @@ def train_online(args: argparse.Namespace) -> None:
         opt.load_state_dict(state["optimizer"])
         start_step = int(state.get("step", 0))
         best_tau = float(state.get("best_tau", -1.0))
-        print(f"[online] Resumed from {args.resume} at step {start_step} (best_tau={best_tau:.3f})", flush=True)
+        print(f"[online-v2] Resumed from {args.resume} at step {start_step} (best_tau={best_tau:.3f})", flush=True)
 
-    # 3. Register GPU-resident hooks on Teacher QSA layers (ZERO CPU copy!)
+    # 3. GPU-resident hooks on Teacher QSA layers
     captured_top: dict[int, torch.Tensor] = {}
     captured_k: dict[int, torch.Tensor] = {}
     captured_v: dict[int, torch.Tensor] = {}
@@ -398,33 +398,27 @@ def train_online(args: argparse.Namespace) -> None:
             "tops": [captured_top[il] for il in cfg.paired_layers],
         }
 
-    # 4. Start Background Async Token Stream & Build Fixed In-Memory Val Set
-    stream = AsyncTokenStream(
-        tokenizer=tokenizer,
-        seq_len=args.seq_len,
-        seed=args.seed,
-        on_policy_jsonl=args.on_policy_jsonl,
-        on_policy_ratio=args.on_policy_ratio,
-        queue_size=16,
-    )
-
-    val_cache: list[dict] = []
-    print(f"[online] Caching {args.val_samples} fixed validation sequences in pinned CPU RAM...", flush=True)
-    for vi in range(args.val_samples):
-        seq_cpu = stream.next_seq()
-        sample_gpu = run_teacher_on_gpu(seq_cpu)
-        val_cache.append(
-            {
-                "input_ids": sample_gpu["input_ids"].cpu().pin_memory(),
-                "last_hidden": sample_gpu["last_hidden"].cpu().pin_memory(),
-                "ks": [k.cpu().pin_memory() for k in sample_gpu["ks"]],
-                "vs": [v.cpu().pin_memory() for v in sample_gpu["vs"]],
-                "tops": [t.cpu().pin_memory() for t in sample_gpu["tops"]],
-            }
-        )
-        del sample_gpu
+    # 4. Stratified 4-Domain Token Stream + Balanced Fixed Val Set (val_per_domain each)
+    stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6)
+    val_per_dom = max(1, args.val_samples // len(DOMAINS))
+    val_cache: dict[str, list[dict]] = {d: [] for d in DOMAINS}
+    print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs)...", flush=True)
+    for dom in DOMAINS:
+        for _ in range(val_per_dom):
+            seq_cpu = stream.next_seq(dom)
+            sample_gpu = run_teacher_on_gpu(seq_cpu)
+            val_cache[dom].append(
+                {
+                    "input_ids": sample_gpu["input_ids"].cpu().pin_memory(),
+                    "last_hidden": sample_gpu["last_hidden"].cpu().pin_memory(),
+                    "ks": [k.cpu().pin_memory() for k in sample_gpu["ks"]],
+                    "vs": [v.cpu().pin_memory() for v in sample_gpu["vs"]],
+                    "tops": [t.cpu().pin_memory() for t in sample_gpu["tops"]],
+                }
+            )
+            del sample_gpu
     torch.cuda.empty_cache()
-    print(f"[online] Val set ready ({len(val_cache)} seqs). Starting online training for {args.steps} steps!", flush=True)
+    print(f"[online-v2] Val set ready. Starting stratified online training for {args.steps} steps!", flush=True)
 
     def forward_anchors(sample: dict, anchors: torch.Tensor, is_eval: bool = False):
         input_ids = sample["input_ids"]
@@ -476,12 +470,13 @@ def train_online(args: argparse.Namespace) -> None:
         return draft_h, teacher_h, target_ids
 
     n_chunks_per_seq = max(1, args.anchors_per_seq // args.anchor_batch)
-    total_micro = args.seqs_per_step * n_chunks_per_seq
+    total_micro = len(DOMAINS) * n_chunks_per_seq
     total_teacher_tokens = 0
     total_draft_tokens = 0
     last_step = start_step
     last_loss = float("nan")
     last_tau, last_slots = 1.0, [0.0] * cfg.gamma
+    last_dom_train_tau: dict[str, float] = {}
 
     try:
         for step in range(start_step + 1, args.steps + 1):
@@ -505,21 +500,24 @@ def train_online(args: argparse.Namespace) -> None:
             step_teacher_toks = 0
             t_teacher_sum = 0.0
             t_draft_sum = 0.0
-            last_dh, last_th = None, None
+            is_tau_step = (step == 1 or step % 5 == 0 or step == args.steps)
+            step_dom_taus: dict[str, float] = {}
+            step_slots_list: list[list[float]] = []
 
-            for _ in range(args.seqs_per_step):
-                seq_cpu = stream.next_seq()
+            for dom in DOMAINS:
+                seq_cpu = stream.next_seq(dom)
                 step_teacher_toks += int(seq_cpu.shape[0])
                 _tt0 = time.time()
                 sample_gpu = run_teacher_on_gpu(seq_cpu)
                 if device.type == "cuda":
                     torch.cuda.synchronize()
                 t_teacher_sum += time.time() - _tt0
+
                 _td0 = time.time()
                 seq_len = int(sample_gpu["input_ids"].shape[0])
                 lo = min(64, max(8, seq_len // 8))
                 hi = seq_len - cfg.gamma - 2
-
+                dom_dh, dom_th = None, None
                 for c_idx in range(n_chunks_per_seq):
                     anchors = torch.randint(lo, hi, (args.anchor_batch,), device=device)
                     draft_h, teacher_h, target_ids = forward_anchors(sample_gpu, anchors, is_eval=False)
@@ -536,8 +534,12 @@ def train_online(args: argparse.Namespace) -> None:
                     ) / total_micro
                     loss.backward()
                     accum_loss += loss.item()
-                    if c_idx == n_chunks_per_seq - 1:
-                        last_dh, last_th = draft_h.detach(), teacher_h
+                    if is_tau_step and c_idx == n_chunks_per_seq - 1:
+                        dom_dh, dom_th = draft_h.detach(), teacher_h
+                if is_tau_step and dom_dh is not None:
+                    dtau, dslots = compute_slot_acceptance_metrics(dom_dh[:32], dom_th[:32], head_w, target_norm)
+                    step_dom_taus[dom] = round(dtau, 4)
+                    step_slots_list.append(dslots)
                 if device.type == "cuda":
                     torch.cuda.synchronize()
                 t_draft_sum += time.time() - _td0
@@ -551,10 +553,11 @@ def train_online(args: argparse.Namespace) -> None:
             total_draft_tokens += step_draft_toks
             last_loss = accum_loss
 
-            is_tau_step = (step == 1 or step % 5 == 0 or step == args.steps)
-            if is_tau_step and last_dh is not None:
-                # Heavy 248K lm_head acceptance metric every 5 steps; loss/tok_s logged EVERY step!
-                last_tau, last_slots = compute_slot_acceptance_metrics(last_dh[:64], last_th[:64], head_w, target_norm)
+            if is_tau_step and step_dom_taus:
+                last_dom_train_tau = step_dom_taus
+                last_tau = sum(step_dom_taus.values()) / len(step_dom_taus)
+                last_slots = [round(sum(s[i] for s in step_slots_list) / len(step_slots_list), 4) for i in range(cfg.gamma)]
+
             dt = max(time.time() - st, 1e-6)
             vram_gb = torch.cuda.memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
 
@@ -564,6 +567,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "total_steps": args.steps,
                 "loss": round(last_loss, 5),
                 "mean_tau": round(last_tau, 4),
+                "domain_tau": last_dom_train_tau,
                 "slot_acc": last_slots,
                 "lr": round(cur_lr, 7),
                 "tok_per_sec": round(step_draft_toks / dt, 1),
@@ -573,35 +577,43 @@ def train_online(args: argparse.Namespace) -> None:
                 "elapsed_sec": round(time.time() - t0, 2),
             }
             append_metric(metrics_path, rec, None)
+            dstr = " ".join(f"{k}={v:.2f}" for k, v in last_dom_train_tau.items())
             print(
-                f"[step {step:05d}/{args.steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} "
-                f"slots={rec['slot_acc']} draft_tok/s={rec['tok_per_sec']:.0f} "
-                f"teacher_tok/s={rec['teacher_tok_per_sec']:.0f} (t_T={t_teacher_sum:.2f}s t_D={t_draft_sum:.2f}s) seen={rec['total_teacher_m_tok']:.2f}M "
-                f"vram={vram_gb:.1f}GB",
+                f"[step {step:05d}/{args.steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} ({dstr}) "
+                f"draft_tok/s={rec['tok_per_sec']:.0f} (t_T={t_teacher_sum:.1f}s t_D={t_draft_sum:.1f}s) "
+                f"seen={rec['total_teacher_m_tok']:.2f}M vram={vram_gb:.1f}GB",
                 flush=True,
             )
 
             if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps):
                 drafter.eval()
-                val_taus = []
+                dom_val_tau: dict[str, float] = {}
+                all_val_taus: list[float] = []
+                all_vslots: list[list[float]] = []
                 with torch.no_grad():
-                    for vs_cpu in val_cache:
-                        vs_gpu = {
-                            "input_ids": vs_cpu["input_ids"].to(device, non_blocking=True),
-                            "last_hidden": vs_cpu["last_hidden"].to(device=device, dtype=dtype, non_blocking=True),
-                            "ks": [k.to(device=device, dtype=dtype, non_blocking=True) for k in vs_cpu["ks"]],
-                            "vs": [v.to(device=device, dtype=dtype, non_blocking=True) for v in vs_cpu["vs"]],
-                            "tops": [t.to(device, non_blocking=True) for t in vs_cpu["tops"]],
-                        }
-                        sl = int(vs_gpu["input_ids"].shape[0])
-                        lo_v = min(64, max(8, sl // 8))
-                        hi_v = sl - cfg.gamma - 2
-                        v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
-                        dh_v, th_v, _ = forward_anchors(vs_gpu, v_anchors, is_eval=True)
-                        vt, vslots = compute_slot_acceptance_metrics(dh_v[:64], th_v[:64], head_w, target_norm)
-                        val_taus.append(vt)
-                        del vs_gpu
-                val_tau = sum(val_taus) / max(1, len(val_taus))
+                    for dom in DOMAINS:
+                        d_taus = []
+                        for vs_cpu in val_cache[dom]:
+                            vs_gpu = {
+                                "input_ids": vs_cpu["input_ids"].to(device, non_blocking=True),
+                                "last_hidden": vs_cpu["last_hidden"].to(device=device, dtype=dtype, non_blocking=True),
+                                "ks": [k.to(device=device, dtype=dtype, non_blocking=True) for k in vs_cpu["ks"]],
+                                "vs": [v.to(device=device, dtype=dtype, non_blocking=True) for v in vs_cpu["vs"]],
+                                "tops": [t.to(device, non_blocking=True) for t in vs_cpu["tops"]],
+                            }
+                            sl = int(vs_gpu["input_ids"].shape[0])
+                            lo_v = min(64, max(8, sl // 8))
+                            hi_v = sl - cfg.gamma - 2
+                            v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
+                            dh_v, th_v, _ = forward_anchors(vs_gpu, v_anchors, is_eval=True)
+                            vt, vslots = compute_slot_acceptance_metrics(dh_v[:64], th_v[:64], head_w, target_norm)
+                            d_taus.append(vt)
+                            all_val_taus.append(vt)
+                            all_vslots.append(vslots)
+                            del vs_gpu
+                        dom_val_tau[dom] = round(sum(d_taus) / max(1, len(d_taus)), 4)
+                val_tau = sum(all_val_taus) / max(1, len(all_val_taus))
+                mean_vslots = [round(sum(s[i] for s in all_vslots) / max(1, len(all_vslots)), 4) for i in range(cfg.gamma)]
                 append_metric(
                     metrics_path,
                     {
@@ -609,13 +621,15 @@ def train_online(args: argparse.Namespace) -> None:
                         "step": step,
                         "total_steps": args.steps,
                         "mean_tau": round(val_tau, 4),
-                        "slot_acc": vslots,
+                        "domain_tau": dom_val_tau,
+                        "slot_acc": mean_vslots,
                         "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
                         "elapsed_sec": round(time.time() - t0, 2),
                     },
                     None,
                 )
-                print(f"[eval {step:05d}] val_tau={val_tau:.4f} (best={best_tau:.4f})", flush=True)
+                dstr_v = " ".join(f"{k}={v:.3f}" for k, v in dom_val_tau.items())
+                print(f"[eval {step:05d}] val_tau={val_tau:.4f} (best={best_tau:.4f}) | {dstr_v}", flush=True)
                 if val_tau > best_tau:
                     best_tau = val_tau
                     best_path = save_weights(raw_drafter.state_dict(), out_dir / "best.safetensors")
@@ -626,13 +640,12 @@ def train_online(args: argparse.Namespace) -> None:
                             "last_step": step,
                             "last_loss": last_loss,
                             "best_tau": best_tau,
+                            "domain_val_tau": dom_val_tau,
                             "total_teacher_tokens": total_teacher_tokens,
                             "total_draft_tokens": total_draft_tokens,
                         },
                         None,
                     )
-                    # Mirror ONLY best.safetensors + manifest.json to HF private repo
-                    from train_dfly2 import mirror_file
                     mirror_file(best_path, None)
 
             if args.save_every > 0 and step % args.save_every == 0:
@@ -660,34 +673,31 @@ def train_online(args: argparse.Namespace) -> None:
             {"phase": "done", "step": last_step, "total_steps": args.steps, "best_tau": round(best_tau, 4), "elapsed_sec": round(time.time() - t0, 2)},
             None,
         )
-        print(f"[online] DONE at step {last_step} (best_tau={best_tau:.4f}, seen={total_teacher_tokens/1e6:.2f}M tok)", flush=True)
+        print(f"[online-v2] DONE at step {last_step} (best_tau={best_tau:.4f}, seen={total_teacher_tokens/1e6:.2f}M tok)", flush=True)
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Phase 3 Online Distillation Trainer for Qwen3.8-27B QSA DFly2")
+    p = argparse.ArgumentParser(description="Phase 3 v2 Stratified Online Distillation Trainer")
     p.add_argument("--model-id", type=str, default="higa2515/Qwen3.8-27B-QSA-BF16")
     p.add_argument("--out-dir", type=Path, default=Path("runs/dfly2-p3"))
     p.add_argument("--init-weights", type=Path, default=None)
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--hf-repo", type=str, default=None)
     p.add_argument("--hf-prefix", type=str, default="")
-    p.add_argument("--on-policy-jsonl", type=Path, default=None, help="Optional JSONL of Qwen3.8-27B self-generated rollouts")
-    p.add_argument("--on-policy-ratio", type=float, default=0.25)
     p.add_argument("--seq-len", type=int, default=8192)
     p.add_argument("--top-k-blocks", type=int, default=512)
     p.add_argument("--max-pos-offset", type=int, default=262144)
-    p.add_argument("--steps", type=int, default=3000)
-    p.add_argument("--seqs-per-step", type=int, default=2, help="Number of 8K sequences forwarded through Teacher per optimizer step")
-    p.add_argument("--anchors-per-seq", type=int, default=512, help="Total anchors trained per 8K sequence (dense utilization)")
-    p.add_argument("--anchor-batch", type=int, default=128, help="Static anchor batch size per micro-step (keeps torch.compile static)")
+    p.add_argument("--steps", type=int, default=650)
+    p.add_argument("--anchors-per-seq", type=int, default=512)
+    p.add_argument("--anchor-batch", type=int, default=128)
     p.add_argument("--chunk-blocks", type=int, default=64)
     p.add_argument("--loss-mode", choices=["exact", "topk"], default="topk")
     p.add_argument("--topk", type=int, default=128)
     p.add_argument("--lr", type=float, default=1.2e-4)
-    p.add_argument("--warmup-steps", type=int, default=100)
-    p.add_argument("--eval-every", type=int, default=100)
-    p.add_argument("--save-every", type=int, default=250)
-    p.add_argument("--val-samples", type=int, default=16)
+    p.add_argument("--warmup-steps", type=int, default=50)
+    p.add_argument("--eval-every", type=int, default=50)
+    p.add_argument("--save-every", type=int, default=150)
+    p.add_argument("--val-samples", type=int, default=12)
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--fp8-teacher", action="store_true")
     p.add_argument("--fp8-drafter", action="store_true")
