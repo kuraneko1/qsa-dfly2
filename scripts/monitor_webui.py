@@ -110,9 +110,10 @@ def render_html(token: str) -> str:
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <meta name="apple-mobile-web-app-title" content="Colab WebUI" />
-<link rel="manifest" href="/manifest.webmanifest?token={token}" />
-<link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png" />
-<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<link rel="manifest" href="/manifest.webmanifest?token={token}&v=3" />
+<link rel="apple-touch-icon" sizes="192x192" href="/icon-192.png?v=3" />
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png?v=3" />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=3" />
 <link rel="alternate icon" type="image/png" href="/icon-192.png" />
 <title>Colab WebUI</title>
 <style>
@@ -931,13 +932,13 @@ def main() -> None:
                 self._send_bytes(200, "application/javascript; charset=utf-8", SW_JS.encode("utf-8"), {"Cache-Control": "no-cache"})
                 return
             if parsed.path in ("/favicon.svg", "/favicon.ico"):
-                self._send_bytes(200, "image/svg+xml; charset=utf-8", FAVICON_SVG.encode("utf-8"), {"Cache-Control": "public, max-age=3600"})
+                self._send_bytes(200, "image/svg+xml; charset=utf-8", FAVICON_SVG.encode("utf-8"), {"Cache-Control": "no-cache, no-store, must-revalidate"})
                 return
             if parsed.path == "/icon-192.png":
-                self._send_bytes(200, "image/png", make_icon_png(192), {"Cache-Control": "public, max-age=3600"})
+                self._send_bytes(200, "image/png", make_icon_png(192), {"Cache-Control": "no-cache, no-store, must-revalidate"})
                 return
             if parsed.path == "/icon-512.png":
-                self._send_bytes(200, "image/png", make_icon_png(512), {"Cache-Control": "public, max-age=3600"})
+                self._send_bytes(200, "image/png", make_icon_png(512), {"Cache-Control": "no-cache, no-store, must-revalidate"})
                 return
 
             if not self._check_token(qs):
@@ -954,11 +955,11 @@ def main() -> None:
                     "background_color": "#09090b",
                     "theme_color": "#09090b",
                     "icons": [
-                        {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
-                        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+                        {"src": "/icon-192.png?v=3", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+                        {"src": "/icon-512.png?v=3", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
                     ],
                 }
-                self._send_bytes(200, "application/manifest+json; charset=utf-8", json.dumps(manifest).encode("utf-8"))
+                self._send_bytes(200, "application/manifest+json; charset=utf-8", json.dumps(manifest).encode("utf-8"), {"Cache-Control": "no-cache, no-store, must-revalidate"})
                 return
 
             if parsed.path in ("/", "/index.html"):
