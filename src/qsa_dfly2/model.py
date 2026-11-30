@@ -128,8 +128,6 @@ class DFly2GQAAttention(nn.Module):
 
         k_all = torch.cat((ctx_k, k_blk), dim=2)
         v_all = torch.cat((ctx_v, v_blk), dim=2)
-        k_all = _repeat_kv(k_all, self.n_rep)
-        v_all = _repeat_kv(v_all, self.n_rep)
 
         attn_mask = None
         if ctx_valid_mask is not None:
@@ -139,7 +137,7 @@ class DFly2GQAAttention(nn.Module):
             attn_mask = torch.cat((ctx_valid_mask, blk_valid), dim=-1)
 
         out = F.scaled_dot_product_attention(
-            q, k_all, v_all, attn_mask=attn_mask, is_causal=False
+            q, k_all, v_all, attn_mask=attn_mask, is_causal=False, enable_gqa=(self.n_rep > 1)
         )
         out = out.transpose(1, 2).reshape(bsz, l_blk, self.n_q * self.head_dim)
         if gate is not None:
@@ -276,10 +274,8 @@ class IntraBlockCorrection(nn.Module):
                 q, cos_blk[:, :, 1:], sin_blk[:, :, 1:], self.cfg.rope_dim
             )
 
-            k_ctx = _repeat_kv(ctx_k, self.n_rep)
-            v_ctx = _repeat_kv(ctx_v, self.n_rep)
             ctx_attn = F.scaled_dot_product_attention(
-                q, k_ctx, v_ctx, attn_mask=ctx_valid_mask, is_causal=False
+                q, ctx_k, ctx_v, attn_mask=ctx_valid_mask, is_causal=False, enable_gqa=(self.n_rep > 1)
             )
 
             k_pre, v_pre = self.precompute_block_kv(h_blk, cos_blk, sin_blk)

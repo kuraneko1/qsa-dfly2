@@ -171,8 +171,14 @@ def maybe_enable_fp8_teacher(model: nn.Module) -> bool:
     if torch.cuda.is_available():
         cc = torch.cuda.get_device_capability()
         if cc < (8, 9):
-            print(f"[fp8] teacher W8A8 FP8 skipped on sm_{cc[0]}{cc[1]} (no native FP8 TC; using BF16)", flush=True)
-            return False
+            try:
+                from torchao.quantization import Int8WeightOnlyConfig, quantize_
+                quantize_(model, Int8WeightOnlyConfig())
+                print(f"[a100-int8] teacher quantized to W8A16 Int8WeightOnly on sm_{cc[0]}{cc[1]} (cuts VRAM ~51->27GB)", flush=True)
+                return True
+            except Exception as e:
+                print(f"[fp8] teacher W8A8 FP8 skipped on sm_{cc[0]}{cc[1]} & Int8 fallback failed ({e}); using BF16", flush=True)
+                return False
     try:
         from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, quantize_
         quantize_(model, Float8DynamicActivationFloat8WeightConfig())
