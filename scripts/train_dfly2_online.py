@@ -277,6 +277,35 @@ def _infinite_messages_chat_stream(ds_name: str, target_chars: int, seed: int) -
         epoch += 1
 
 
+def _pack_text_to_seq_stream(
+    text_iter: Iterator[str],
+    tokenizer,
+    seq_len: int,
+    asst_prefix: list[int],
+    im_end_id: int,
+    doc_id_start: int = 10_000_000,
+) -> Iterator[tuple[list[int], list[bool], list[int]]]:
+    """Pack per-document text stream into exact seq_len (ids, mask, doc_id) 3-tuples before blending."""
+    buf_ids: list[int] = []
+    buf_msk: list[bool] = []
+    buf_doc: list[int] = []
+    doc_counter = doc_id_start
+    for txt in text_iter:
+        ids = tokenizer.encode(txt, add_special_tokens=True)
+        if len(ids) < 32:
+            continue
+        msk = _build_assistant_mask_from_ids(ids, asst_prefix, im_end_id)
+        doc_counter += 1
+        buf_ids.extend(ids)
+        buf_msk.extend(msk)
+        buf_doc.extend([doc_counter] * len(ids))
+        while len(buf_ids) >= seq_len:
+            yield (buf_ids[:seq_len], buf_msk[:seq_len], buf_doc[:seq_len])
+            buf_ids = buf_ids[seq_len:]
+            buf_msk = buf_msk[seq_len:]
+            buf_doc = buf_doc[seq_len:]
+
+
 def _blend_streams(primary: Iterator, secondary: Iterator, secondary_every: int = 5) -> Iterator:
     """Yields (secondary_every-1) items from primary, then 1 item from secondary (e.g. 80/20 on-policy + QSA long-ctx)."""
     idx = 0
@@ -300,16 +329,19 @@ class StratifiedTokenStream:
         self._asst_prefix = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
         _end_ids = tokenizer.encode("<|im_end|>", add_special_tokens=False)
         self._im_end_id = _end_ids[0] if _end_ids else -1
+        def _pack_txt(it: Iterator[str], doc_start: int) -> Iterator[tuple[list[int], list[bool], list[int]]]:
+            return _pack_text_to_seq_stream(it, tokenizer, seq_len, self._asst_prefix, self._im_end_id, doc_id_start=doc_start)
+
         if data_mix == "onpolicy":
-            # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus
+            # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus (all blended at exact seq_len units)
             dao_en = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 11)
             whittle_math = _infinite_pretokenized_stream("logic65/whittle-distill-qwen3.8-27b", seq_len, seed + 12)
             whittle_code = _infinite_pretokenized_stream("logic65/whittle-distill-qwen3.8-27b", seq_len, seed + 22)
             dao_code = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 13, source_filter="code")
-            math_qsa = _infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, seed + 1)
-            ja_onpolicy = _infinite_messages_chat_stream("Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K", 18000, seed + 15)
-            en_qsa = _infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3)
-            ja_qsa = _ja_mixed_stream(seed)
+            math_qsa = _pack_txt(_infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, seed + 1), 10_000_000)
+            ja_onpolicy = _pack_txt(_infinite_messages_chat_stream("Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K", 18000, seed + 15), 20_000_000)
+            en_qsa = _pack_txt(_infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3), 30_000_000)
+            ja_qsa = _pack_txt(_ja_mixed_stream(seed), 40_000_000)
             stream_map: dict[str, Iterator] = {
                 "math": _blend_streams(whittle_math, math_qsa, secondary_every=5),
                 "code": _blend_streams(dao_code, whittle_code, secondary_every=4),
@@ -318,10 +350,10 @@ class StratifiedTokenStream:
             }
         else:
             stream_map = {
-                "math": _infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, seed + 1),
-                "code": _infinite_packed_stream("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "code_chat", 24000, seed + 2),
-                "en": _infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3),
-                "ja": _ja_mixed_stream(seed),
+                "math": _pack_txt(_infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, seed + 1), 10_000_000),
+                "code": _pack_txt(_infinite_packed_stream("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "code_chat", 24000, seed + 2), 20_000_000),
+                "en": _pack_txt(_infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3), 30_000_000),
+                "ja": _pack_txt(_ja_mixed_stream(seed), 40_000_000),
             }
         self.threads = []
         for dom, it in stream_map.items():
@@ -486,7 +518,7 @@ def train_online(args: argparse.Namespace) -> None:
     # 1. Load Frozen 27B Teacher
     from transformers import AutoModelForImageTextToText, AutoTokenizer
 
-    append_metric(metrics_path, {"phase": "load_teacher", "step": 0, "total_steps": args.steps, "elapsed_sec": 0.0}, None)
+    append_metric(metrics_path, {"phase": "load_teacher", "run_id": run_id, "step": 0, "total_steps": args.steps, "elapsed_sec": 0.0}, None)
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
     model = AutoModelForImageTextToText.from_pretrained(
         args.model_id,
@@ -541,7 +573,9 @@ def train_online(args: argparse.Namespace) -> None:
     init_drafter_from_bundle(raw_drafter, bundle)
     del bundle, paired_sd
 
-    if args.init_weights is not None and args.init_weights.exists():
+    if args.init_weights is not None:
+        if not args.init_weights.exists():
+            raise FileNotFoundError(f"FATAL: --init-weights file not found: {args.init_weights}")
         raw_drafter.load_state_dict(st_load(str(args.init_weights), device=str(device)), strict=True)
         print(f"[online-v2] Warm-started drafter from {args.init_weights}", flush=True)
 

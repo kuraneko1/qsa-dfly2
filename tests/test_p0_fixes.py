@@ -13,7 +13,9 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from qsa_dfly2.fast_ops import fast_chunked_lk_dpace_loss, gather_block_kv_fixed
 from qsa_dfly2.model import ZeroCenteredRMSNorm, dpace_position_weights, lk_dpace_loss
-from train_dfly2_online import build_anchor_pools
+from qsa_dfly2.model import DFly2Config
+from train_dfly2 import write_manifest
+from train_dfly2_online import _blend_streams, _pack_text_to_seq_stream, build_anchor_pools
 
 
 def test_p0_1_gather_block_kv_fixed_union_and_dedup() -> None:
@@ -175,8 +177,66 @@ def test_p0_3_build_anchor_pools_doc_and_horizon_masking() -> None:
     print("[PASS] test_p0_3_build_anchor_pools_doc_and_horizon_masking")
 
 
+def test_p0_r2_pack_and_blend_80_20_ratio() -> None:
+    class _DummyTok:
+        def encode(self, s: str, add_special_tokens: bool = True) -> list[int]:
+            return [int(x) for x in s.split()]
+
+    seq_len = 128
+    # Primary: already-packed pretokenized 3-tuples (doc_ids in 1..1000)
+    def _primary():
+        d = 0
+        while True:
+            d += 1
+            yield ([10] * seq_len, [True] * seq_len, [d] * seq_len)
+
+    # Secondary: short per-document strings (~40 tokens each, needs >3 docs to form 1 seq_len)
+    def _sec_texts():
+        i = 0
+        while True:
+            i += 1
+            yield " ".join(["20"] * 40)
+
+    sec_packed = _pack_text_to_seq_stream(_sec_texts(), _DummyTok(), seq_len, [], -1, doc_id_start=10_000_000)
+    blended = _blend_streams(_primary(), sec_packed, secondary_every=5)
+
+    sec_count = 0
+    for _ in range(20):
+        ids, msk, doc = next(blended)
+        assert len(ids) == seq_len and len(msk) == seq_len and len(doc) == seq_len
+        if doc[0] >= 10_000_000:
+            sec_count += 1
+            # Packed from 40-token docs -> multiple distinct doc_ids inside one 128-token seq
+            assert len(set(doc)) >= 3
+    assert sec_count == 4, f"expected exact 20% (4/20) secondary seqs, got {sec_count}/20"
+    print("[PASS] test_p0_r2_pack_and_blend_80_20_ratio")
+
+
+def test_p0_r2_manifest_summary_schema_and_sha256() -> None:
+    import hashlib, json, tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        out_dir = Path(td)
+        best_p = out_dir / "best.safetensors"
+        payload = b"phase4-dummy-weights-payload"
+        best_p.write_bytes(payload)
+        run_id = "dfly2-p4-20261130-220000"
+        write_manifest(out_dir, DFly2Config(), {"run_id": run_id, "completed_step": 1500}, None)
+
+        m = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        s = m.get("summary", {})
+        assert s.get("run_id") == run_id
+        assert int(s.get("completed_step", -1)) >= 1500
+        exp = [f["sha256"] for f in m.get("files", []) if f.get("path") == "best.safetensors"]
+        assert exp and len(exp[0]) == 64
+        assert exp[0] == hashlib.sha256(payload).hexdigest()
+    print("[PASS] test_p0_r2_manifest_summary_schema_and_sha256")
+
+
 if __name__ == "__main__":
     test_p0_1_gather_block_kv_fixed_union_and_dedup()
     test_p0_2_dpace_and_lk_loss_exact_and_topk()
     test_p0_3_build_anchor_pools_doc_and_horizon_masking()
+    test_p0_r2_pack_and_blend_80_20_ratio()
+    test_p0_r2_manifest_summary_schema_and_sha256()
     print("ALL P0 UNIT TESTS PASSED!")

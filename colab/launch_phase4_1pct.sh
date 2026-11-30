@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Phase 4 (1% Paper Scale: ~75M unique tokens) Ready-to-Fire Launcher
+# Phase 4 G4 Ready-to-Fire Launcher (~49.2M unique teacher tokens @ 1500 steps)
 # Usage:
-#   ./colab/launch_phase4_1pct.sh                 # Launch with defaults (2500 steps ~= 75M unique tok)
+#   ./colab/launch_phase4_1pct.sh                 # Launch with defaults (1500 steps ~= 49.2M unique tok)
 #   STEPS=1250 LR=1e-4 ./colab/launch_phase4_1pct.sh  # Override any hyperparameter
 #   ./colab/launch_phase4_1pct.sh --dry-run       # Print resolved config without launching
 set -euo pipefail
@@ -338,27 +338,37 @@ PYEOF
   if echo "${STATUS}" | grep -q "DONE=1"; then
     notify "train_done" "DFly2 ${RUN_ID} 学習完了・回収開始" "Z170 SATA へのモデル回収とSHA256検証を開始します"
     echo "[$(date -Is)] DONE! Pulling best.safetensors from Google Drive -> Z170 SATA & verifying SHA256 + run_id..."
-    if ssh -o BatchMode=yes "${Z170_HOST}" "set -euo pipefail
-      export PATH=\"\$HOME/.local/bin:\$PATH\"
-      mkdir -p '${Z170_DIR}'
-      rclone copyto '${GDRIVE_DEST}/manifest.json' '${Z170_DIR}/manifest.json'
-      rclone copyto '${GDRIVE_DEST}/best.safetensors' '${Z170_DIR}/best.safetensors'
-      python3 -c \"
-import json, hashlib, os
-m = json.load(open('${Z170_DIR}/manifest.json'))
-assert m.get('run_id') == '${RUN_EXEC_ID}', f'run_id mismatch: {m.get(\"run_id\")} != ${RUN_EXEC_ID}'
-assert int(m.get('completed_step', -1)) >= int('${STEPS}'), f'incomplete step: {m.get(\"completed_step\")}'
-p = '${Z170_DIR}/best.safetensors'
+    if ssh -o BatchMode=yes "${Z170_HOST}" bash -s -- "${Z170_DIR}" "${GDRIVE_DEST}" "${RUN_EXEC_ID}" "${STEPS}" << 'SSHEOF'
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+Z170_DIR="$1"
+GDRIVE_DEST="$2"
+RUN_EXEC_ID="$3"
+STEPS="$4"
+mkdir -p "${Z170_DIR}"
+rclone copyto "${GDRIVE_DEST}/manifest.json" "${Z170_DIR}/manifest.json"
+rclone copyto "${GDRIVE_DEST}/best.safetensors" "${Z170_DIR}/best.safetensors"
+python3 - "${Z170_DIR}" "${RUN_EXEC_ID}" "${STEPS}" << 'PYEOF'
+import hashlib, json, os, sys
+z170_dir, run_exec_id, target_steps = sys.argv[1], sys.argv[2], int(sys.argv[3])
+m = json.load(open(os.path.join(z170_dir, "manifest.json"), encoding="utf-8"))
+s = m.get("summary", {})
+assert s.get("run_id") == run_exec_id, f"run_id mismatch: {s.get('run_id')} != {run_exec_id}"
+assert int(s.get("completed_step", -1)) >= target_steps, f"incomplete step: {s.get('completed_step')}"
+p = os.path.join(z170_dir, "best.safetensors")
 sz = os.path.getsize(p)
-assert sz > 2_000_000_000, f'too small: {sz}'
-exp = [f['sha256'] for f in m.get('files', []) if f['path'] == 'best.safetensors']
-assert exp and len(exp[0]) == 64, f'missing mandatory sha256 in manifest.json: {exp}'
+assert sz > 2_000_000_000, f"too small: {sz}"
+exp = [f["sha256"] for f in m.get("files", []) if f.get("path") == "best.safetensors"]
+assert exp and len(exp[0]) == 64, f"missing mandatory sha256 in manifest.json: {exp}"
 h = hashlib.sha256()
-with open(p, 'rb') as fp:
-    for ch in iter(lambda: fp.read(8*1024*1024), b''): h.update(ch)
-assert h.hexdigest() == exp[0], f'sha256 mismatch: {h.hexdigest()} != {exp[0]}'
-print(f'Z170_VERIFIED_OK run_id={m.get(\"run_id\")} step={m.get(\"completed_step\")} size={sz/1e9:.2f}GB')
-\""; then
+with open(p, "rb") as fp:
+    for ch in iter(lambda: fp.read(8 * 1024 * 1024), b""):
+        h.update(ch)
+assert h.hexdigest() == exp[0], f"sha256 mismatch: {h.hexdigest()} != {exp[0]}"
+print(f"Z170_VERIFIED_OK run_id={s.get('run_id')} step={s.get('completed_step')} size={sz/1e9:.2f}GB")
+PYEOF
+SSHEOF
+    then
       echo "[$(date -Is)] Z170 verification PASSED! Safely stopping Colab session ${SESSION}."
       colab stop -s "${SESSION}" || true
       notify "train_done" "DFly2 ${SESSION} 完了" "Google Drive & Z170保存・SHA256検証完了後にGPU停止しました"
