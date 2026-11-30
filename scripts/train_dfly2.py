@@ -335,6 +335,7 @@ def extract_real_qsa_cache(
     top_k_blocks: int = 512,
     mix_domains: bool = False,
     skip_offset: int = 0,
+    mix_v2: bool = False,
 ) -> None:
     """Stage A: Load BF16 Qwen3.8-27B QSA, dump paired-layer (K, V, top_blocks) + h_last + init_bundle."""
     from transformers import AutoModelForImageTextToText, AutoTokenizer
