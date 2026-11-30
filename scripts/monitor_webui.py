@@ -1297,8 +1297,49 @@ def main() -> None:
                     if lp.exists() and lp.stat().st_size > 0:
                         lines = lp.read_text(encoding="utf-8", errors="ignore").splitlines()
                         log_tail = "\n".join(lines[-120:])
-                        if not rows and "Starting stratified online training" in log_tail:
-                            phase_override = "コンパイル中"
+                        if not rows:
+                            full_txt = "\n".join(lines)
+                            if "[prompts]" in full_txt or "[vllm]" in full_txt or "[shard " in full_txt:
+                                import re as _re
+                                _m_gen = _re.search(r"\[gen\] model=(\S+) quant=(\S+) prompts=(\d+) shards=(\d+)", full_txt)
+                                _total_sh = int(_m_gen.group(4)) if _m_gen else 60
+                                _cum_sec = 0.0
+                                for _ln in lines:
+                                    _ms = _re.search(
+                                        r"\[shard (\d+)/(\d+)\] kept=(\d+)/(\d+) gen_tok=([0-9.]+)K in ([0-9.]+)s \(([0-9.]+) tok/s\) \| total=(\d+) rows, ([0-9.]+)M gen tok",
+                                        _ln,
+                                    )
+                                    if _ms:
+                                        _si, _ns = int(_ms.group(1)), int(_ms.group(2))
+                                        _kept, _bsz = int(_ms.group(3)), int(_ms.group(4))
+                                        _dt, _tps = float(_ms.group(6)), float(_ms.group(7))
+                                        _tot_m = float(_ms.group(9))
+                                        _cum_sec += _dt
+                                        rows.append({
+                                            "phase": "train",
+                                            "step": _si + 1,
+                                            "total_steps": _ns,
+                                            "tok_per_sec": round(_tps, 1),
+                                            "teacher_tok_per_sec": round(_tps, 1),
+                                            "total_teacher_m_tok": _tot_m,
+                                            "mean_tau": round(_kept / max(1, _bsz), 3),
+                                            "loss": round(1.0 - _kept / max(1, _bsz), 4),
+                                            "elapsed_sec": round(_cum_sec, 1),
+                                        })
+                                if not meta:
+                                    meta = {
+                                        "mode": "ja_think_vllm_gen",
+                                        "model_id": f"{_m_gen.group(1)} ({_m_gen.group(2).upper()})" if _m_gen else "Qwen/Qwen3.8-27B (FP8)",
+                                        "total_steps": _total_sh,
+                                    }
+                                if "[gen] ALL DONE" in full_txt:
+                                    phase_override = "生成完了"
+                                elif rows:
+                                    phase_override = "データ生成中"
+                                else:
+                                    phase_override = "vLLM起動中"
+                            elif "Starting stratified online training" in log_tail:
+                                phase_override = "コンパイル中"
                     elif ll_lines:
                         log_tail = "\n".join(ll_lines[-80:])
                         if not rows:
