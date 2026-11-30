@@ -575,7 +575,8 @@ def train_online(args: argparse.Namespace) -> None:
     # 1. Load Frozen 27B Teacher
     from transformers import AutoModelForImageTextToText, AutoTokenizer
 
-    append_metric(metrics_path, {"phase": "load_teacher", "run_id": run_id, "step": 0, "total_steps": args.steps, "elapsed_sec": 0.0}, None)
+    if args.resume is None and int(args.start_step) == 0:
+        append_metric(metrics_path, {"phase": "load_teacher", "run_id": run_id, "step": 0, "total_steps": args.steps, "elapsed_sec": 0.0}, None)
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
     model = AutoModelForImageTextToText.from_pretrained(
         args.model_id,
@@ -646,15 +647,41 @@ def train_online(args: argparse.Namespace) -> None:
 
     opt = torch.optim.AdamW(raw_drafter.parameters(), lr=args.lr, weight_decay=0.01, fused=(device.type == "cuda"))
 
-    start_step = 0
+    start_step = max(0, int(args.start_step))
     best_tau = -1.0
+    total_teacher_tokens = 0
+    total_draft_tokens = 0
+    elapsed_offset = 0.0
     if args.resume is not None and args.resume.exists():
         state = torch.load(args.resume, map_location=device)
         raw_drafter.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         start_step = int(state.get("step", 0))
         best_tau = float(state.get("best_tau", -1.0))
+        total_teacher_tokens = int(state.get("total_teacher_tokens", 0))
+        total_draft_tokens = int(state.get("total_draft_tokens", 0))
+        elapsed_offset = float(state.get("elapsed_sec", 0.0))
         print(f"[online-v2] Resumed from {args.resume} at step {start_step} (best_tau={best_tau:.3f})", flush=True)
+    if start_step > 0 and metrics_path.exists():
+        try:
+            for _line in metrics_path.read_text(encoding="utf-8").splitlines():
+                if not _line.strip():
+                    continue
+                _d = json.loads(_line)
+                if _d.get("phase") == "eval" and _d.get("mean_tau") is not None:
+                    best_tau = max(best_tau, float(_d["mean_tau"]))
+                if _d.get("phase") == "train" and int(_d.get("step", 0)) <= start_step:
+                    if total_teacher_tokens == 0 and _d.get("total_teacher_m_tok") is not None:
+                        total_teacher_tokens = int(round(float(_d["total_teacher_m_tok"]) * 1e6))
+                    if elapsed_offset == 0.0 and _d.get("elapsed_sec") is not None:
+                        elapsed_offset = float(_d["elapsed_sec"])
+            print(
+                f"[online-v2] Seamless log resume at step {start_step}: best_tau={best_tau:.4f}, "
+                f"seen={total_teacher_tokens/1e6:.3f}M, elapsed_offset={elapsed_offset:.1f}s",
+                flush=True,
+            )
+        except Exception as _e:
+            print(f"[online-v2] warning restoring metrics history: {_e}", flush=True)
 
     # 3. GPU-resident hooks on Teacher QSA layers
     captured_top: dict[int, torch.Tensor] = {}
@@ -846,7 +873,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "domain_tau": dom_val_tau,
                 "slot_acc": mean_vslots,
                 "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
-                "elapsed_sec": round(time.time() - t0, 2),
+                "elapsed_sec": round(elapsed_offset + (time.time() - t0), 2),
             },
             None,
         )
@@ -854,8 +881,6 @@ def train_online(args: argparse.Namespace) -> None:
 
     n_chunks_per_seq = args.anchors_per_seq // args.anchor_batch
     total_micro = len(DOMAINS) * n_chunks_per_seq
-    total_teacher_tokens = 0
-    total_draft_tokens = 0
     completed_step = start_step
     stopped_by_flag = False
     failed = False
@@ -1016,7 +1041,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "vram_gb": round(vram_gb, 2),
                 "peak_vram_gb": round(peak_vram_gb, 2),
                 "reserved_vram_gb": round(reserved_vram_gb, 2),
-                "elapsed_sec": round(time.time() - t0, 2),
+                "elapsed_sec": round(elapsed_offset + (time.time() - t0), 2),
             }
             append_metric(metrics_path, rec, None)
             dstr = " ".join(f"{k}={v:.2f}" for k, v in last_dom_train_tau.items())
@@ -1055,7 +1080,15 @@ def train_online(args: argparse.Namespace) -> None:
 
             if args.save_every > 0 and step % args.save_every == 0:
                 torch.save(
-                    {"model": raw_drafter.state_dict(), "optimizer": opt.state_dict(), "step": step, "best_tau": best_tau},
+                    {
+                        "model": raw_drafter.state_dict(),
+                        "optimizer": opt.state_dict(),
+                        "step": step,
+                        "best_tau": best_tau,
+                        "total_teacher_tokens": total_teacher_tokens,
+                        "total_draft_tokens": total_draft_tokens,
+                        "elapsed_sec": elapsed_offset + (time.time() - t0),
+                    },
                     ckpt_dir / "resume_state.pt",
                 )
     except BaseException:
@@ -1064,6 +1097,19 @@ def train_online(args: argparse.Namespace) -> None:
     finally:
         stream.close()
         final_path = save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors")
+        if stopped_by_flag and completed_step > start_step:
+            torch.save(
+                {
+                    "model": raw_drafter.state_dict(),
+                    "optimizer": opt.state_dict(),
+                    "step": completed_step,
+                    "best_tau": best_tau,
+                    "total_teacher_tokens": total_teacher_tokens,
+                    "total_draft_tokens": total_draft_tokens,
+                    "elapsed_sec": elapsed_offset + (time.time() - t0),
+                },
+                ckpt_dir / "resume_state.pt",
+            )
         # Ensure best.safetensors exists if we completed without beating baseline
         best_path = out_dir / "best.safetensors"
         if not failed and not stopped_by_flag and completed_step >= args.steps and not best_path.exists():
@@ -1108,7 +1154,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "step": completed_step,
                 "total_steps": args.steps,
                 "best_tau": round(best_tau, 4),
-                "elapsed_sec": round(time.time() - t0, 2),
+                "elapsed_sec": round(elapsed_offset + (time.time() - t0), 2),
             },
             None,
         )
@@ -1126,6 +1172,7 @@ def main() -> None:
     p.add_argument("--run-id", type=str, default="", help="Unique run execution ID for manifest & watcher verification")
     p.add_argument("--init-weights", type=Path, default=None)
     p.add_argument("--resume", type=Path, default=None)
+    p.add_argument("--start-step", type=int, default=0, help="Resume step counter seamlessly when warm-resuming from weights")
     p.add_argument("--hf-repo", type=str, default=None)
     p.add_argument("--hf-prefix", type=str, default="")
     p.add_argument("--gdrive-dest", type=str, default="", help="Optional rclone Google Drive destination (e.g. gdrive:qsa-dfly2-archive/dfly2-p3)")
