@@ -229,6 +229,9 @@ if shutil.which("rclone") is None:
     os.remove("/tmp/rc.zip")
 
 subprocess.run("pip install -q flash-linear-attention", shell=True, check=True)
+# Install causal-conv1d only if a prebuilt wheel exists (never stall on source CUDA build)
+r_cc = subprocess.run("pip install -q --only-binary=:all: causal-conv1d", shell=True)
+print("CAUSAL_CONV1D_WHEEL:", "OK" if r_cc.returncode == 0 else "SKIPPED (no prebuilt wheel for this PyTorch/CUDA)")
 subprocess.run(["rclone", "copyto", "${WARM_START_GDRIVE}", "/content/warmstart/best.safetensors"], check=True)
 print("WARM_START_OK:", round(os.path.getsize("/content/warmstart/best.safetensors") / 1e9, 2), "GB")
 PYEOF
