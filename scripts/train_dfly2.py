@@ -87,7 +87,7 @@ def mirror_file(src: Path, mirror_dir: Path | None, rel_name: str | None = None)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
     # Also push durable weights/checkpoints to private HF repo if configured
-    if _HF_REPO_ID and (name.endswith(".safetensors") or name.endswith(".pt") or name == "manifest.json"):
+    if _HF_REPO_ID and name in ("best.safetensors", "manifest.json"):
         tok = os.environ.get("HF_TOKEN")
         if tok:
             try:
@@ -195,7 +195,7 @@ def gather_block_kv(
 
 
 def load_text_samples(
-    data_path: Path | None, num_samples: int, hf_dataset: str, mix_domains: bool = False, skip_offset: int = 0
+    data_path: Path | None, num_samples: int, hf_dataset: str, mix_domains: bool = False, skip_offset: int = 0, mix_v2: bool = False
 ) -> list[str]:
     """Load training texts from local file or ungated HF streaming datasets (web + code + math/reasoning)."""
     texts: list[str] = []
@@ -251,6 +251,60 @@ def load_text_samples(
             print(f"[data] warning: failed to stream {ds_name} ({e}), falling back", flush=True)
         return out
 
+    def _pull_packed(ds_name: str, config: str | None, quota: int, mode: str, target_chars: int = 20000) -> list[str]:
+        out, buf, buf_len = [], [], 0
+        try:
+            ds = load_dataset(ds_name, config, split="train", streaming=True) if config else load_dataset(ds_name, split="train", streaming=True)
+            seen = 0
+            for row in ds:
+                txt = ""
+                if mode == "math_chat" and "problem" in row and "solution" in row:
+                    sol = row.get("solution") or ""
+                    gens = row.get("generations")
+                    if isinstance(gens, list) and gens and isinstance(gens[0], str) and len(gens[0]) > len(sol):
+                        sol = gens[0]
+                    if "<think>" in sol:
+                        txt = f"<|im_start|>user\n{row['problem']}<|im_end|>\n<|im_start|>assistant\n{sol}<|im_end|>"
+                    else:
+                        txt = f"<|im_start|>user\n{row['problem']}<|im_end|>\n<|im_start|>assistant\n<think>\n{sol}\n</think>\n{row.get('answer', '')}<|im_end|>"
+                elif mode == "code_chat" and "instruction" in row and "response" in row:
+                    txt = f"<|im_start|>user\n{row['instruction']}<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n{row['response']}<|im_end|>"
+                elif "text" in row and isinstance(row["text"], str):
+                    txt = row["text"]
+                if len(txt) < 400:
+                    continue
+                if seen < skip_offset:
+                    seen += 1
+                    continue
+                buf.append(txt); buf_len += len(txt)
+                if buf_len >= target_chars:
+                    out.append("\n\n".join(buf)); buf, buf_len = [], 0
+                    if len(out) >= quota:
+                        break
+            if buf and len(out) < quota and buf_len >= 4000:
+                out.append("\n\n".join(buf))
+        except Exception as e:
+            print(f"[data] warning: failed to stream {ds_name} ({e})", flush=True)
+        print(f"[data] packed {len(out)}/{quota} samples from {ds_name} ({mode})", flush=True)
+        return out
+
+    if mix_v2:
+        q_math = max(1, int(num_samples * 0.28))
+        q_code = max(1, int(num_samples * 0.27))
+        q_en = max(1, int(num_samples * 0.23))
+        q_ja = max(1, num_samples - q_math - q_code - q_en)
+        q_ja_web = max(1, q_ja // 2)
+        q_ja_wiki = max(1, q_ja - q_ja_web)
+        texts.extend(_pull_packed("open-r1/OpenR1-Math-220k", "default", q_math, "math_chat", target_chars=24000))
+        texts.extend(_pull_packed("ise-uiuc/Magicoder-Evol-Instruct-110K", None, q_code, "code_chat", target_chars=22000))
+        texts.extend(_pull_packed(hf_dataset, "sample-10BT", q_en, "raw", target_chars=24000))
+        texts.extend(_pull_packed("HuggingFaceFW/fineweb-2", "jpn_Jpan", q_ja_web, "raw", target_chars=14000))
+        texts.extend(_pull_packed("wikimedia/wikipedia", "20231101.ja", q_ja_wiki, "raw", target_chars=14000))
+        import random
+        rng = random.Random(1024 + skip_offset)
+        rng.shuffle(texts)
+        return texts[:num_samples]
+
     if mix_domains:
         q_math = max(1, int(num_samples * 0.35))
         q_code = max(1, int(num_samples * 0.35))
@@ -259,7 +313,6 @@ def load_text_samples(
         texts.extend(_pull("ise-uiuc/Magicoder-Evol-Instruct-110K", None, q_code, min_chars=800))
         if len(texts) < num_samples:
             texts.extend(_pull(hf_dataset, "sample-10BT", num_samples - len(texts), min_chars=2500))
-        # Interleave so every batch sees mixed domains
         import random
         rng = random.Random(42 + skip_offset)
         rng.shuffle(texts)
@@ -474,6 +527,8 @@ def train_from_cache(
     device: torch.device,
     dtype: torch.dtype,
     resume_ckpt: Path | None = None,
+    init_weights: Path | None = None,
+    max_pos_offset: int = 0,
     grad_accum: int = 1,
     warmup_steps: int = 20,
 ) -> None:
@@ -508,6 +563,10 @@ def train_from_cache(
 
     drafter = DFly2Drafter(cfg).to(device=device, dtype=dtype)
     init_drafter_from_bundle(drafter, bundle)
+    if init_weights is not None and init_weights.exists():
+        from safetensors.torch import load_file as st_load
+        drafter.load_state_dict(st_load(str(init_weights), device=str(device)), strict=True)
+        print(f"Warm-started drafter weights from {init_weights}", flush=True)
     opt = torch.optim.AdamW(drafter.parameters(), lr=lr, weight_decay=0.01)
 
     start_step = 0
@@ -565,14 +624,26 @@ def train_from_cache(
         anchor_emb = F.embedding(input_ids[anchors], emb_w)
         h_prev = last_hidden[anchors - 1]
 
+        pos_delta = 0
+        if (not is_eval) and max_pos_offset > seq_len and (torch.rand(1).item() < 0.5):
+            pos_delta = int(torch.randint(0, max_pos_offset - seq_len, (1,)).item())
+        if pos_delta > 0:
+            from qsa_dfly2.model import apply_partial_rope
+            d_pos = torch.tensor([[pos_delta]], device=device, dtype=torch.long)
+            cos_d, sin_d = build_rope_cos_sin(d_pos, cfg.rope_dim)
+            cos_d = cos_d.unsqueeze(1).to(dtype)
+            sin_d = sin_d.unsqueeze(1).to(dtype)
+
         ctx_ks, ctx_vs, ctx_masks = [], [], []
         for i in range(cfg.num_layers):
             ck, cv, cm = gather_block_kv(ks[i], vs[i], tops[i][anchors - 1], anchors=anchors, block_size=4)
+            if pos_delta > 0:
+                ck = apply_partial_rope(ck, cos_d, sin_d, cfg.rope_dim)
             ctx_ks.append(ck)
             ctx_vs.append(cv)
             ctx_masks.append(cm)
 
-        blk_pos = anchors.unsqueeze(1) + torch.arange(0, 1 + cfg.gamma, device=device).unsqueeze(0)
+        blk_pos = anchors.unsqueeze(1) + pos_delta + torch.arange(0, 1 + cfg.gamma, device=device).unsqueeze(0)
         cos_blk, sin_blk = build_rope_cos_sin(blk_pos, cfg.rope_dim)
         cos_blk = cos_blk.unsqueeze(1).to(dtype)
         sin_blk = sin_blk.unsqueeze(1).to(dtype)
@@ -757,6 +828,9 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=25)
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--mix-domains", action="store_true", help="Mix math/reasoning + code + web datasets")
+    parser.add_argument("--mix-v2", action="store_true", help="Phase 2b 4-domain packed mix (Math <think> + Code + EN + JA prose)")
+    parser.add_argument("--init-weights", type=Path, default=None, help="Warm-start drafter weights from .safetensors")
+    parser.add_argument("--max-pos-offset", type=int, default=0, help="Random RoPE position offset augmentation up to N (e.g. 262144)")
     parser.add_argument("--skip-offset", type=int, default=0)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--warmup-steps", type=int, default=20)
@@ -786,6 +860,7 @@ def main() -> None:
             hf_dataset=args.hf_dataset,
             mix_domains=args.mix_domains,
             skip_offset=args.skip_offset,
+            mix_v2=args.mix_v2,
         )
 
     train_from_cache(
@@ -802,6 +877,8 @@ def main() -> None:
         device=device,
         dtype=torch.bfloat16 if device.type == "cuda" else torch.float32,
         resume_ckpt=args.resume,
+        init_weights=args.init_weights,
+        max_pos_offset=args.max_pos_offset,
         grad_accum=args.grad_accum,
         warmup_steps=args.warmup_steps,
     )
