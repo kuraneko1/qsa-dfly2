@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# Phase 4 (1% Paper Scale: ~75M unique tokens) Ready-to-Fire Launcher
+# Usage:
+#   ./colab/launch_phase4_1pct.sh                 # Launch with defaults (2500 steps ~= 75M unique tok)
+#   STEPS=1250 LR=1e-4 ./colab/launch_phase4_1pct.sh  # Override any hyperparameter
+#   ./colab/launch_phase4_1pct.sh --dry-run       # Print resolved config without launching
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+# ===================== Tunable Hyperparameters =====================
+SESSION="${SESSION:-dfly2-p4}"
+STEPS="${STEPS:-2500}"                  # 2500 steps * 4 domains * ~7.5K tok ~= 75M unique tok (~1.0% of DFly2 paper)
+LR="${LR:-8e-5}"                        # Slightly lower LR for Warm Start from Phase 3 best
+WARMUP_STEPS="${WARMUP_STEPS:-80}"
+EVAL_EVERY="${EVAL_EVERY:-100}"
+SAVE_EVERY="${SAVE_EVERY:-250}"
+VAL_SAMPLES="${VAL_SAMPLES:-12}"        # 3 per domain (math/code/en/ja)
+SEQ_LEN="${SEQ_LEN:-8192}"
+MAX_POS_OFFSET="${MAX_POS_OFFSET:-262144}"
+ANCHORS_PER_SEQ="${ANCHORS_PER_SEQ:-512}"
+ANCHOR_BATCH="${ANCHOR_BATCH:-128}"
+CHUNK_BLOCKS="${CHUNK_BLOCKS:-64}"
+LOSS_MODE="${LOSS_MODE:-topk}"          # "topk" (fast) or "exact"
+TOPK="${TOPK:-128}"
+SEED="${SEED:-4096}"                    # Distinct from Phase 3 (2026) so stream order is fresh
+FP8_TEACHER="${FP8_TEACHER:-1}"
+FP8_DRAFTER="${FP8_DRAFTER:-1}"
+USE_COMPILE="${USE_COMPILE:-1}"
+
+# Warm start & backup targets (Google Drive 20TiB primary, Private HF optional)
+WARM_START_GDRIVE="${WARM_START_GDRIVE:-gdrive:qsa-dfly2-archive/dfly2-p3/best.safetensors}"
+GDRIVE_DEST="${GDRIVE_DEST:-gdrive:qsa-dfly2-archive/${SESSION}}"
+HF_REPO="${HF_REPO:-higa2515/qsa-dfly2-checkpoints}"  # Set HF_REPO="" to use Google Drive only
+HF_PREFIX="${HF_PREFIX:-${SESSION}}"
+# ===================================================================
+
+REPO_DIR="$HOME/projects/qsa-dfly2"
+REMOTE_DIR="/content/runs/${SESSION}"
+LOCAL_RUN_DIR="${REPO_DIR}/runs/${SESSION}"
+Z170_HOST="z170-desktop1729"
+Z170_DIR="/mnt/data2/qsa27b/dfly2-runs/${SESSION}"
+LOG="${LOCAL_RUN_DIR}/launch.log"
+
+if [ "${1:-}" = "--dry-run" ]; then
+  cat << SUMMARY
+=== Phase 4 (1% Paper Scale) Dry-Run Config ===
+SESSION           : ${SESSION}
+STEPS             : ${STEPS} (~$((STEPS * 30 / 1000))M unique teacher tok / $((STEPS * 4 * ANCHORS_PER_SEQ * 5 / 1000000))M draft tok)
+LR / WARMUP       : ${LR} / ${WARMUP_STEPS}
+BATCHING          : Stratified 4-domain (math+code+en+ja), ${ANCHORS_PER_SEQ} anchors/seq, anchor_batch=${ANCHOR_BATCH}
+LOSS              : ${LOSS_MODE} (topk=${TOPK}), chunk_blocks=${CHUNK_BLOCKS}
+FP8 / COMPILE     : teacher=${FP8_TEACHER}, drafter=${FP8_DRAFTER}, compile=${USE_COMPILE}
+SEED / ROPE_MAX   : ${SEED} / ${MAX_POS_OFFSET}
+WARM_START_GDRIVE : ${WARM_START_GDRIVE}
+GDRIVE_DEST       : ${GDRIVE_DEST}
+HF_MIRROR         : ${HF_REPO:-DISABLED} (prefix=${HF_PREFIX})
+Z170_PULL_DIR     : ${Z170_HOST}:${Z170_DIR}
+SUMMARY
+  exit 0
+fi
+
+HF_TOKEN=""
+if [ -f "$HOME/.cache/huggingface/token" ]; then
+  HF_TOKEN="$(cat "$HOME/.cache/huggingface/token" | tr -d '\r\n')"
+fi
+
+mkdir -p "${LOCAL_RUN_DIR}"
+exec >> "${LOG}" 2>&1
+
+notify() {
+  python3 "${REPO_DIR}/scripts/webpush.py" --event "$1" --title "$2" --body "$3" >/dev/null 2>&1 || true
+}
+
+echo "[$(date -Is)] === Starting Phase 4 launcher (session=${SESSION}, steps=${STEPS}, lr=${LR}) ==="
+
+# 1. Acquire >= 80GB GPU (G4 -> H100 -> A100 --high-mem)
+ACQUIRED=""
+for ROUND in $(seq 1 30); do
+  for GPU_SPEC in "G4" "H100" "A100 --high-mem"; do
+    if colab sessions 2>/dev/null | grep -q "${SESSION}"; then
+      ACQUIRED="existing"
+      break
+    fi
+    echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: ${GPU_SPEC}..."
+    if timeout 45 colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
+      ACQUIRED="${GPU_SPEC}"
+      break
+    fi
+  done
+  if [ -n "${ACQUIRED}" ]; then
+    VRAM_OK="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << 'PYEOF' 2>/dev/null || echo "FAIL"
+import torch
+gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+name = torch.cuda.get_device_properties(0).name
+print(f"GPU={name} VRAM={gb:.1f}GB OK={int(gb >= 65.0)}")
+PYEOF
+)"
+    echo "[$(date -Is)] GPU check: ${VRAM_OK}"
+    if echo "${VRAM_OK}" | grep -q "OK=1"; then
+      break
+    else
+      echo "[$(date -Is)] VRAM < 65GB, releasing and retrying..."
+      colab stop -s "${SESSION}" || true
+      ACQUIRED=""
+    fi
+  fi
+  sleep 15
+done
+
+if [ -z "${ACQUIRED}" ]; then
+  echo "[$(date -Is)] ERROR: Could not acquire >=80GB GPU."
+  notify "train_error" "DFly2 ${SESSION}" "80GB以上のColab GPUを確保できませんでした"
+  exit 1
+fi
+
+# 2. Create remote dirs & upload code + rclone.conf directly (no private git clone auth issue)
+echo "[$(date -Is)] Uploading code & rclone.conf to Colab..."
+timeout 30 colab exec --session "${SESSION}" --timeout 20 -f /dev/stdin << PYEOF
+import os
+for d in ["/content/qsa-dfly2/src/qsa_dfly2", "/content/qsa-dfly2/scripts", "/root/.config/rclone", "${REMOTE_DIR}", "/content/warmstart"]:
+    os.makedirs(d, exist_ok=True)
+PYEOF
+
+colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/__init__.py" /content/qsa-dfly2/src/qsa_dfly2/__init__.py
+colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/model.py" /content/qsa-dfly2/src/qsa_dfly2/model.py
+colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/fast_ops.py" /content/qsa-dfly2/src/qsa_dfly2/fast_ops.py
+colab upload -s "${SESSION}" "${REPO_DIR}/scripts/train_dfly2.py" /content/qsa-dfly2/scripts/train_dfly2.py
+colab upload -s "${SESSION}" "${REPO_DIR}/scripts/train_dfly2_online.py" /content/qsa-dfly2/scripts/train_dfly2_online.py
+colab upload -s "${SESSION}" "$HOME/.config/rclone/rclone.conf" /root/.config/rclone/rclone.conf
+
+# 3. Install rclone + FLA, persist HF_TOKEN, pull Warm Start weights from Google Drive
+echo "[$(date -Is)] Installing rclone + flash-linear-attention & pulling Warm Start weights..."
+timeout 180 colab exec --session "${SESSION}" --timeout 160 -f /dev/stdin << PYEOF
+import os, subprocess, pathlib, zipfile, shutil
+
+tok = "${HF_TOKEN}"
+if tok:
+    tp = pathlib.Path.home() / ".cache" / "huggingface" / "token"
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    tp.write_text(tok)
+    os.environ["HF_TOKEN"] = tok
+
+if shutil.which("rclone") is None:
+    subprocess.run("curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rc.zip", shell=True, check=True)
+    with zipfile.ZipFile("/tmp/rc.zip") as z:
+        m = [n for n in z.namelist() if n.endswith("/rclone")][0]
+        z.extract(m, "/tmp")
+        shutil.move("/tmp/" + m, "/usr/local/bin/rclone")
+    os.chmod("/usr/local/bin/rclone", 0o755)
+    os.remove("/tmp/rc.zip")
+
+subprocess.run("pip install -q flash-linear-attention", shell=True, check=True)
+subprocess.run(["rclone", "copyto", "${WARM_START_GDRIVE}", "/content/warmstart/best.safetensors"], check=True)
+print("WARM_START_OK:", round(os.path.getsize("/content/warmstart/best.safetensors") / 1e9, 2), "GB")
+PYEOF
+
+# 4. Launch Phase 4 Stratified Online Distillation
+echo "[$(date -Is)] Launching train_dfly2_online.py (${STEPS} steps)..."
+timeout 40 colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
+import os, subprocess, time
+env = os.environ.copy()
+env["PYTHONPATH"] = "/content/qsa-dfly2/src"
+env["PYTHONUNBUFFERED"] = "1"
+if "${HF_TOKEN}":
+    env["HF_TOKEN"] = "${HF_TOKEN}"
+
+cmd = [
+    "python3", "scripts/train_dfly2_online.py",
+    "--model-id", "higa2515/Qwen3.8-27B-QSA-BF16",
+    "--out-dir", "${REMOTE_DIR}",
+    "--init-weights", "/content/warmstart/best.safetensors",
+    "--seq-len", "${SEQ_LEN}",
+    "--max-pos-offset", "${MAX_POS_OFFSET}",
+    "--steps", "${STEPS}",
+    "--anchors-per-seq", "${ANCHORS_PER_SEQ}",
+    "--anchor-batch", "${ANCHOR_BATCH}",
+    "--chunk-blocks", "${CHUNK_BLOCKS}",
+    "--loss-mode", "${LOSS_MODE}",
+    "--topk", "${TOPK}",
+    "--lr", "${LR}",
+    "--warmup-steps", "${WARMUP_STEPS}",
+    "--eval-every", "${EVAL_EVERY}",
+    "--save-every", "${SAVE_EVERY}",
+    "--val-samples", "${VAL_SAMPLES}",
+    "--seed", "${SEED}",
+    "--gdrive-dest", "${GDRIVE_DEST}",
+]
+if "${FP8_TEACHER}" == "1": cmd.append("--fp8-teacher")
+if "${FP8_DRAFTER}" == "1": cmd.append("--fp8-drafter")
+if "${USE_COMPILE}" == "1": cmd.append("--compile")
+if "${HF_REPO}":
+    cmd.extend(["--hf-repo", "${HF_REPO}", "--hf-prefix", "${HF_PREFIX}"])
+
+logf = open("${REMOTE_DIR}/train.log", "wb")
+proc = subprocess.Popen(cmd, cwd="/content/qsa-dfly2", env=env, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+logf.close()
+time.sleep(10)
+print("LAUNCHED_PID:", proc.pid, "ALIVE:", proc.poll() is None)
+if os.path.exists("${REMOTE_DIR}/train.log"):
+    print(open("${REMOTE_DIR}/train.log").read()[:800])
+PYEOF
+
+# 5. Switch WebUI to new session (preserves Cloudflare URL)
+pkill -f "[m]onitor_webui.py" || true
+sleep 1
+nohup python3 "${REPO_DIR}/scripts/monitor_webui.py" \
+  --runs-root "${REPO_DIR}/runs" \
+  --colab-session "${SESSION}" \
+  --remote-dir "${REMOTE_DIR}" \
+  --host 0.0.0.0 --port 8765 --token jlDI34XAi9toybJT \
+  > /tmp/monitor_webui.log 2>&1 < /dev/null &
+notify "train_start" "DFly2 ${SESSION} 開始" "4ドメイン均等オンライン学習 (${STEPS} steps) を開始しました"
+
+# 6. Bulletproof Safe Watcher (pulls from Google Drive to Z170 SATA + verifies SHA256 BEFORE colab stop)
+while true; do
+  STATUS="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << PYEOF 2>/dev/null || echo "EXEC_FAIL"
+import os, json, subprocess
+mpath = "${REMOTE_DIR}/metrics.jsonl"
+done, last_step, last_phase = False, -1, ""
+if os.path.exists(mpath):
+    with open(mpath) as f:
+        for line in f:
+            try:
+                d = json.loads(line)
+                last_phase = d.get("phase", last_phase)
+                if "step" in d: last_step = d["step"]
+                if d.get("phase") == "done": done = True
+            except Exception:
+                pass
+alive = subprocess.run(["pgrep", "-f", "train_dfly2_online.py"], capture_output=True).returncode == 0
+print(f"ALIVE={int(alive)} DONE={int(done)} PHASE={last_phase} STEP={last_step}")
+PYEOF
+)"
+  echo "[$(date -Is)] ${STATUS}"
+  if echo "${STATUS}" | grep -q "DONE=1"; then
+    echo "[$(date -Is)] DONE! Pulling best.safetensors from Google Drive -> Z170 SATA & verifying SHA256..."
+    if ssh -o BatchMode=yes "${Z170_HOST}" "set -euo pipefail
+      export PATH=\"\$HOME/.local/bin:\$PATH\"
+      mkdir -p '${Z170_DIR}'
+      rclone copyto '${GDRIVE_DEST}/manifest.json' '${Z170_DIR}/manifest.json'
+      rclone copyto '${GDRIVE_DEST}/best.safetensors' '${Z170_DIR}/best.safetensors'
+      python3 -c \"
+import json, hashlib, os
+m = json.load(open('${Z170_DIR}/manifest.json'))
+p = '${Z170_DIR}/best.safetensors'
+sz = os.path.getsize(p)
+assert sz > 2_000_000_000, f'too small: {sz}'
+exp = [f['sha256'] for f in m.get('files', []) if f['path'] == 'best.safetensors']
+if exp:
+    h = hashlib.sha256()
+    with open(p, 'rb') as fp:
+        for ch in iter(lambda: fp.read(8*1024*1024), b''): h.update(ch)
+    assert h.hexdigest() == exp[0], f'sha256 mismatch'
+print(f'Z170_VERIFIED_OK size={sz/1e9:.2f}GB')
+\""; then
+      echo "[$(date -Is)] Z170 verification PASSED! Safely stopping Colab session ${SESSION}."
+      colab stop -s "${SESSION}" || true
+      notify "train_done" "DFly2 ${SESSION} 完了" "Google Drive & Z170保存・SHA256検証完了後にGPU停止しました"
+      exit 0
+    else
+      echo "[$(date -Is)] ERROR: Z170 verification FAILED! Keeping Colab session ${SESSION} ALIVE!"
+      notify "train_error" "DFly2 ${SESSION} 回収失敗" "検証に失敗したためColab VMを生かしたまま待機しています"
+      exit 1
+    fi
+  fi
+  sleep 45
+done
