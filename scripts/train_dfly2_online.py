@@ -103,18 +103,19 @@ def verify_gdrive_access(gdrive_dest: str) -> None:
     print(f"[gdrive-preflight] OK: verified write access to {gdrive_dest}", flush=True)
 
 
-def rclone_upload_file(src: Path, gdrive_dest: str) -> None:
+def rclone_upload_file(src: Path, gdrive_dest: str) -> bool:
     import subprocess
     if not src.exists():
-        return
+        return False
     r = subprocess.run(
         ["rclone", "copyto", "--drive-chunk-size=128M", str(src), f"{gdrive_dest}/{src.name}"],
         capture_output=True, text=True,
     )
     if r.returncode == 0:
         print(f"[gdrive] uploaded {src.name} -> {gdrive_dest}/{src.name}", flush=True)
-    else:
-        print(f"[gdrive] warning: failed to upload {src.name}: {r.stderr.strip()[:300]}", flush=True)
+        return True
+    print(f"[gdrive] warning: failed to upload {src.name}: {r.stderr.strip()[:300]}", flush=True)
+    return False
 
 
 def _infinite_packed_stream(
@@ -124,12 +125,11 @@ def _infinite_packed_stream(
     target_chars: int,
     seed: int,
 ) -> Iterator[str]:
-    """Infinite looping packed stream from an ungated HuggingFace dataset."""
+    """Infinite per-document text stream (token-level packing + doc_id handled in worker)."""
     from datasets import load_dataset
 
     epoch = 0
     while True:
-        buf, buf_len = [], 0
         try:
             ds = (
                 load_dataset(ds_name, config, split="train", streaming=True)
@@ -161,11 +161,7 @@ def _infinite_packed_stream(
                     txt = row["text"]
                 if len(txt) < 400:
                     continue
-                buf.append(txt)
-                buf_len += len(txt)
-                if buf_len >= target_chars:
-                    yield "\n\n".join(buf)
-                    buf, buf_len = [], 0
+                yield txt
         except Exception as e:
             print(f"[stream] warning on {ds_name} (epoch={epoch}): {e}", flush=True)
             time.sleep(2.0)
@@ -182,13 +178,15 @@ def _ja_mixed_stream(seed: int) -> Iterator[str]:
         toggle += 1
 
 
-def _infinite_pretokenized_stream(ds_name: str, seq_len: int, seed: int, source_filter: str | None = None) -> Iterator[tuple[list[int], list[bool]]]:
-    """Infinite packed (input_ids, assistant_mask) stream from pre-tokenized Qwen3.8-27B on-policy datasets."""
+def _infinite_pretokenized_stream(ds_name: str, seq_len: int, seed: int, source_filter: str | None = None) -> Iterator[tuple[list[int], list[bool], list[int]]]:
+    """Infinite packed (input_ids, assistant_mask, doc_id) stream from pre-tokenized Qwen3.8-27B on-policy datasets."""
     from datasets import load_dataset
     epoch = 0
+    doc_counter = 0
     while True:
         buf_ids: list[int] = []
         buf_msk: list[bool] = []
+        buf_doc: list[int] = []
         try:
             ds = load_dataset(ds_name, split="train", streaming=True)
             ds = ds.shuffle(seed=seed + epoch * 997, buffer_size=512)
@@ -211,12 +209,15 @@ def _infinite_pretokenized_stream(ds_name: str, seq_len: int, seed: int, source_
                     msk = [i >= astart for i in range(n)]
                 else:
                     msk = [True] * n
+                doc_counter += 1
                 buf_ids.extend(int(x) for x in ids)
                 buf_msk.extend(msk)
+                buf_doc.extend([doc_counter] * n)
                 while len(buf_ids) >= seq_len:
-                    yield (buf_ids[:seq_len], buf_msk[:seq_len])
+                    yield (buf_ids[:seq_len], buf_msk[:seq_len], buf_doc[:seq_len])
                     buf_ids = buf_ids[seq_len:]
                     buf_msk = buf_msk[seq_len:]
+                    buf_doc = buf_doc[seq_len:]
         except Exception as e:
             print(f"[stream] warning on pretokenized {ds_name} (epoch={epoch}): {e}", flush=True)
             time.sleep(2.0)
@@ -249,11 +250,10 @@ def _build_assistant_mask_from_ids(ids: list[int], asst_prefix: list[int], im_en
 
 
 def _infinite_messages_chat_stream(ds_name: str, target_chars: int, seed: int) -> Iterator[str]:
-    """Infinite packed Qwen3.8 chat stream from messages=[{role, content}, ...] on-policy datasets."""
+    """Infinite per-conversation Qwen3.8 chat stream (token-level packing + doc_id in worker)."""
     from datasets import load_dataset
     epoch = 0
     while True:
-        buf, buf_len = [], 0
         try:
             ds = load_dataset(ds_name, split="train", streaming=True)
             ds = ds.shuffle(seed=seed + epoch * 997, buffer_size=512)
@@ -270,11 +270,7 @@ def _infinite_messages_chat_stream(ds_name: str, target_chars: int, seed: int) -
                 txt = "\n".join(parts)
                 if len(txt) < 120:
                     continue
-                buf.append(txt)
-                buf_len += len(txt)
-                if buf_len >= target_chars:
-                    yield "\n\n".join(buf)
-                    buf, buf_len = [], 0
+                yield txt
         except Exception as e:
             print(f"[stream] warning on messages {ds_name} (epoch={epoch}): {e}", flush=True)
             time.sleep(2.0)
@@ -298,7 +294,7 @@ class StratifiedTokenStream:
         self.seed = seed
         self.data_mix = data_mix
         self.stop_event = threading.Event()
-        self.queues: dict[str, "queue.Queue[tuple[torch.Tensor, torch.Tensor]]"] = {
+        self.queues: dict[str, "queue.Queue[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]"] = {
             d: queue.Queue(maxsize=queue_size) for d in DOMAINS
         }
         self._asst_prefix = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
@@ -335,36 +331,82 @@ class StratifiedTokenStream:
 
     def _worker(self, dom: str, it: Iterator) -> None:
         q = self.queues[dom]
+        buf_ids: list[int] = []
+        buf_msk: list[bool] = []
+        buf_doc: list[int] = []
+        doc_counter = 10_000_000  # distinct range from pretokenized doc_ids
+
+        def _emit(ids_c: list[int], msk_c: list[bool], doc_c: list[int]) -> None:
+            t_ids = torch.tensor(ids_c, dtype=torch.long)
+            t_msk = torch.tensor(msk_c, dtype=torch.bool)
+            t_doc = torch.tensor(doc_c, dtype=torch.long)
+            while not self.stop_event.is_set():
+                try:
+                    q.put((t_ids, t_msk, t_doc), timeout=0.5)
+                    return
+                except queue.Full:
+                    continue
+
         while not self.stop_event.is_set():
             try:
                 item = next(it)
             except Exception:
                 continue
-            if isinstance(item, tuple):
+            if isinstance(item, tuple) and len(item) == 3:
+                ids, msk, doc = item
+                if len(ids) == self.seq_len:
+                    _emit(ids, msk, doc)
+                continue
+            elif isinstance(item, tuple) and len(item) == 2:
                 ids, msk = item
+                doc_counter += 1
+                doc = [doc_counter] * len(ids)
             elif isinstance(item, list):
                 ids = item
                 msk = _build_assistant_mask_from_ids(ids, self._asst_prefix, self._im_end_id)
+                doc_counter += 1
+                doc = [doc_counter] * len(ids)
             else:
                 ids = self.tokenizer.encode(item, add_special_tokens=True)
-                msk = _build_assistant_mask_from_ids(ids, self._asst_prefix, self._im_end_id)
-            if len(ids) < max(512, self.seq_len // 2):
-                continue
-            L = min(len(ids), self.seq_len)
-            t_ids = torch.tensor(ids[:L], dtype=torch.long)
-            t_msk = torch.tensor(msk[:L], dtype=torch.bool)
-            while not self.stop_event.is_set():
-                try:
-                    q.put((t_ids, t_msk), timeout=0.5)
-                    break
-                except queue.Full:
+                if len(ids) < 32:
                     continue
+                msk = _build_assistant_mask_from_ids(ids, self._asst_prefix, self._im_end_id)
+                doc_counter += 1
+                doc = [doc_counter] * len(ids)
+            buf_ids.extend(ids)
+            buf_msk.extend(msk)
+            buf_doc.extend(doc)
+            while len(buf_ids) >= self.seq_len and not self.stop_event.is_set():
+                _emit(buf_ids[: self.seq_len], buf_msk[: self.seq_len], buf_doc[: self.seq_len])
+                buf_ids = buf_ids[self.seq_len :]
+                buf_msk = buf_msk[self.seq_len :]
+                buf_doc = buf_doc[self.seq_len :]
 
-    def next_seq(self, domain: str) -> tuple[torch.Tensor, torch.Tensor]:
+    def next_seq(self, domain: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.queues[domain].get()
 
     def close(self) -> None:
         self.stop_event.set()
+
+
+def build_anchor_pools(
+    msk: torch.Tensor, doc_id: torch.Tensor, lo: int, hi: int, gamma: int = 5
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return (valid_asst, valid_any) anchors in [lo, hi) with strict doc & horizon masking (P0-3).
+
+    Guarantees A-1, A, and A+1..A+gamma all belong to the same document.
+    For valid_asst, also requires all gamma labels msk[A+1..A+gamma] to be True.
+    """
+    if hi <= lo:
+        empty = torch.empty(0, dtype=torch.long, device=msk.device)
+        return empty, empty
+    cand = torch.arange(lo, hi, device=msk.device, dtype=torch.long)
+    doc_offsets = torch.arange(-1, gamma + 1, device=msk.device, dtype=torch.long)
+    win_doc = doc_id[cand.unsqueeze(1) + doc_offsets.unsqueeze(0)]
+    same_doc = (win_doc == win_doc[:, 1:2]).all(dim=-1)
+    lbl_offsets = torch.arange(1, gamma + 1, device=msk.device, dtype=torch.long)
+    all_asst = msk[cand.unsqueeze(1) + lbl_offsets.unsqueeze(0)].all(dim=-1)
+    return cand[same_doc & all_asst], cand[same_doc]
 
 
 def train_online(args: argparse.Namespace) -> None:
@@ -377,10 +419,20 @@ def train_online(args: argparse.Namespace) -> None:
     if args.gdrive_dest:
         verify_gdrive_access(args.gdrive_dest)
 
+    if args.anchors_per_seq <= 0 or args.anchor_batch <= 0 or (args.anchors_per_seq % args.anchor_batch != 0):
+        raise ValueError(
+            f"anchors_per_seq ({args.anchors_per_seq}) must be a positive multiple of anchor_batch ({args.anchor_batch})"
+        )
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    run_id = (args.run_id or "").strip() or f"{args.out_dir.name}-{int(time.time())}"
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -402,8 +454,15 @@ def train_online(args: argparse.Namespace) -> None:
         pass
     print(f"[online-v2] device={device} dtype={dtype} fla={fla_ok} stratified=4-domains loss_mode={args.loss_mode} topk={args.topk}", flush=True)
 
+    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
+    gpu_cc = list(torch.cuda.get_device_capability(0)) if device.type == "cuda" else [0, 0]
     meta = {
-        "mode": "online_phase3_v2_stratified",
+        "run_id": run_id,
+        "mode": "online_phase4_stratified",
+        "gpu_name": gpu_name,
+        "gpu_cc": gpu_cc,
+        "torch_version": torch.__version__,
+        "cuda_version": torch.version.cuda,
         "model_id": args.model_id,
         "seq_len": args.seq_len,
         "total_steps": args.steps,
@@ -530,9 +589,11 @@ def train_online(args: argparse.Namespace) -> None:
             nb = scores.shape[-1]
             kb = min(nb, args.top_k_blocks)
             if kb > 0:
-                captured_top[layer_idx] = scores.topk(kb, dim=-1).indices.to(torch.int32)
+                vals, idx = scores.topk(kb, dim=-1)
+                idx = torch.where(torch.isfinite(vals), idx, torch.full_like(idx, -1))
+                captured_top[layer_idx] = idx.to(torch.int32)
             else:
-                captured_top[layer_idx] = torch.zeros(b, l, 1, dtype=torch.int32, device=hidden_states.device)
+                captured_top[layer_idx] = torch.full((b, l, 1), -1, dtype=torch.int32, device=hidden_states.device)
 
         return _hook
 
@@ -589,12 +650,13 @@ def train_online(args: argparse.Namespace) -> None:
     print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs)...", flush=True)
     for dom in DOMAINS:
         for _ in range(val_per_dom):
-            seq_cpu, msk_cpu = stream.next_seq(dom)
+            seq_cpu, msk_cpu, doc_cpu = stream.next_seq(dom)
             sample_gpu = run_teacher_on_gpu(seq_cpu)
             val_cache[dom].append(
                 {
                     "input_ids": sample_gpu["input_ids"].cpu().pin_memory(),
                     "anchor_mask": msk_cpu.pin_memory(),
+                    "doc_id": doc_cpu.pin_memory(),
                     "last_hidden": sample_gpu["last_hidden"].cpu().pin_memory(),
                     "ks": [k.cpu().pin_memory() for k in sample_gpu["ks"]],
                     "vs": [v.cpu().pin_memory() for v in sample_gpu["vs"]],
@@ -647,21 +709,85 @@ def train_online(args: argparse.Namespace) -> None:
         target_ids = input_ids[prev_pos + 1]
         return draft_h, teacher_h, target_ids
 
-    n_chunks_per_seq = max(1, args.anchors_per_seq // args.anchor_batch)
+    def run_validation(eval_step: int) -> tuple[float, dict[str, float], list[float]]:
+        drafter.eval()
+        dom_val_tau: dict[str, float] = {}
+        all_val_taus: list[float] = []
+        all_vslots: list[list[float]] = []
+        with torch.no_grad():
+            for dom in DOMAINS:
+                d_taus = []
+                for vs_cpu in val_cache[dom]:
+                    vs_gpu = {
+                        "input_ids": vs_cpu["input_ids"].to(device, non_blocking=True),
+                        "last_hidden": vs_cpu["last_hidden"].to(device=device, dtype=dtype, non_blocking=True),
+                        "ks": [k.to(device=device, dtype=dtype, non_blocking=True) for k in vs_cpu["ks"]],
+                        "vs": [v.to(device=device, dtype=dtype, non_blocking=True) for v in vs_cpu["vs"]],
+                        "tops": [t.to(device, non_blocking=True) for t in vs_cpu["tops"]],
+                    }
+                    sl = int(vs_gpu["input_ids"].shape[0])
+                    lo_v = min(64, max(8, sl // 8))
+                    hi_v = sl - cfg.gamma - 2
+                    v_asst, v_any = build_anchor_pools(vs_cpu["anchor_mask"], vs_cpu["doc_id"], lo_v, hi_v, cfg.gamma)
+                    v_pool = v_asst if v_asst.numel() >= args.anchor_batch else v_any
+                    if v_pool.numel() >= args.anchor_batch:
+                        pick = torch.linspace(0, v_pool.numel() - 1, steps=args.anchor_batch).long()
+                        v_anchors = v_pool[pick].to(device, non_blocking=True)
+                    else:
+                        v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
+                    dh_v, th_v, _ = forward_anchors(vs_gpu, v_anchors, is_eval=True)
+                    vt, vslots = compute_slot_acceptance_metrics(dh_v, th_v, head_w, target_norm)
+                    d_taus.append(vt)
+                    all_val_taus.append(vt)
+                    all_vslots.append(vslots)
+                    del vs_gpu
+                dom_val_tau[dom] = round(sum(d_taus) / max(1, len(d_taus)), 4)
+        val_tau = sum(all_val_taus) / max(1, len(all_val_taus))
+        mean_vslots = [round(sum(s[i] for s in all_vslots) / max(1, len(all_vslots)), 4) for i in range(cfg.gamma)]
+        append_metric(
+            metrics_path,
+            {
+                "phase": "eval",
+                "run_id": run_id,
+                "step": eval_step,
+                "total_steps": args.steps,
+                "mean_tau": round(val_tau, 4),
+                "domain_tau": dom_val_tau,
+                "slot_acc": mean_vslots,
+                "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
+                "elapsed_sec": round(time.time() - t0, 2),
+            },
+            None,
+        )
+        return val_tau, dom_val_tau, mean_vslots
+
+    n_chunks_per_seq = args.anchors_per_seq // args.anchor_batch
     total_micro = len(DOMAINS) * n_chunks_per_seq
     total_teacher_tokens = 0
     total_draft_tokens = 0
-    last_step = start_step
+    completed_step = start_step
+    stopped_by_flag = False
+    failed = False
     last_loss = float("nan")
     last_tau, last_slots = 1.0, [0.0] * cfg.gamma
     last_dom_train_tau: dict[str, float] = {}
 
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+
     try:
+        # Step 0 baseline validation (warm-start reference)
+        if start_step == 0 and args.eval_every > 0:
+            v0, dom_v0, _ = run_validation(0)
+            best_tau = v0
+            dstr0 = " ".join(f"{k}={v:.3f}" for k, v in dom_v0.items())
+            print(f"[eval 00000] baseline val_tau={v0:.4f} | {dstr0}", flush=True)
+
         for step in range(start_step + 1, args.steps + 1):
             if stop_flag.exists():
+                stopped_by_flag = True
                 print(f"[STOP] Graceful stop requested before step {step}.", flush=True)
                 break
-            last_step = step
             st = time.time()
 
             if args.warmup_steps > 0 and step <= args.warmup_steps:
@@ -674,7 +800,7 @@ def train_online(args: argparse.Namespace) -> None:
 
             drafter.train()
             opt.zero_grad(set_to_none=True)
-            accum_loss = 0.0
+            accum_loss_t = torch.zeros((), device=device, dtype=torch.float32)
             step_teacher_toks = 0
             t_teacher_sum = 0.0
             t_draft_sum = 0.0
@@ -690,6 +816,7 @@ def train_online(args: argparse.Namespace) -> None:
                 pairs_grp = [stream.next_seq(d) for d in dom_grp]
                 seqs_grp = [p[0] for p in pairs_grp]
                 msks_grp = [p[1] for p in pairs_grp]
+                docs_grp = [p[2] for p in pairs_grp]
                 for s in seqs_grp:
                     step_teacher_toks += int(s.shape[0])
 
@@ -712,19 +839,24 @@ def train_online(args: argparse.Namespace) -> None:
                     ev_d0.record()
                 else:
                     _td0 = time.time()
-                for dom, sample_gpu, msk_cpu in zip(dom_grp, samples_grp, msks_grp):
+                for dom, sample_gpu, msk_cpu, doc_cpu in zip(dom_grp, samples_grp, msks_grp, docs_grp):
                     seq_len = int(sample_gpu["input_ids"].shape[0])
                     lo = min(64, max(8, seq_len // 8))
                     hi = seq_len - cfg.gamma - 2
-                    valid_asst = torch.nonzero(msk_cpu[lo:hi], as_tuple=False).squeeze(-1) + lo
-                    valid_asst = valid_asst.to(device, non_blocking=True) if valid_asst.numel() >= 32 else None
+                    v_asst_cpu, v_any_cpu = build_anchor_pools(msk_cpu, doc_cpu, lo, hi, cfg.gamma)
+                    valid_asst = v_asst_cpu.to(device, non_blocking=True) if v_asst_cpu.numel() >= 32 else None
+                    valid_any = v_any_cpu.to(device, non_blocking=True) if v_any_cpu.numel() >= 32 else None
                     dom_dh, dom_th = None, None
                     for c_idx in range(n_chunks_per_seq):
-                        if valid_asst is not None:
+                        if valid_asst is not None and valid_any is not None:
                             n_asst = int(args.anchor_batch * 0.85)
                             n_unif = args.anchor_batch - n_asst
                             a_idx = torch.randint(0, valid_asst.numel(), (n_asst,), device=device)
-                            anchors = torch.cat((valid_asst[a_idx], torch.randint(lo, hi, (n_unif,), device=device)), dim=0)
+                            u_idx = torch.randint(0, valid_any.numel(), (n_unif,), device=device)
+                            anchors = torch.cat((valid_asst[a_idx], valid_any[u_idx]), dim=0)
+                        elif valid_any is not None:
+                            u_idx = torch.randint(0, valid_any.numel(), (args.anchor_batch,), device=device)
+                            anchors = valid_any[u_idx]
                         else:
                             anchors = torch.randint(lo, hi, (args.anchor_batch,), device=device)
                         draft_h, teacher_h, target_ids = forward_anchors(sample_gpu, anchors, is_eval=False)
@@ -740,7 +872,7 @@ def train_online(args: argparse.Namespace) -> None:
                             topk=args.topk,
                         ) / total_micro
                         loss.backward()
-                        accum_loss += loss.item()
+                        accum_loss_t += loss.detach()
                         if is_tau_step and c_idx == n_chunks_per_seq - 1:
                             dom_dh, dom_th = draft_h.detach(), teacher_h
                     if is_tau_step and dom_dh is not None:
@@ -756,6 +888,7 @@ def train_online(args: argparse.Namespace) -> None:
 
             torch.nn.utils.clip_grad_norm_(raw_drafter.parameters(), 1.0)
             opt.step()
+            completed_step = step
             if device.type == "cuda":
                 torch.cuda.synchronize()
                 t_teacher_sum = sum(e0.elapsed_time(e1) for e0, e1 in t_ev_pairs) / 1000.0
@@ -764,7 +897,7 @@ def train_online(args: argparse.Namespace) -> None:
             total_teacher_tokens += step_teacher_toks
             step_draft_toks = total_micro * args.anchor_batch * cfg.gamma
             total_draft_tokens += step_draft_toks
-            last_loss = accum_loss
+            last_loss = float(accum_loss_t.item())
 
             if is_tau_step and step_dom_taus:
                 last_dom_train_tau = step_dom_taus
@@ -773,9 +906,12 @@ def train_online(args: argparse.Namespace) -> None:
 
             dt = max(time.time() - st, 1e-6)
             vram_gb = torch.cuda.memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
+            peak_vram_gb = torch.cuda.max_memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
+            reserved_vram_gb = torch.cuda.max_memory_reserved() / (1024**3) if device.type == "cuda" else 0.0
 
             rec = {
                 "phase": "train",
+                "run_id": run_id,
                 "step": step,
                 "total_steps": args.steps,
                 "loss": round(last_loss, 5),
@@ -787,6 +923,8 @@ def train_online(args: argparse.Namespace) -> None:
                 "teacher_tok_per_sec": round(step_teacher_toks / dt, 1),
                 "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
                 "vram_gb": round(vram_gb, 2),
+                "peak_vram_gb": round(peak_vram_gb, 2),
+                "reserved_vram_gb": round(reserved_vram_gb, 2),
                 "elapsed_sec": round(time.time() - t0, 2),
             }
             append_metric(metrics_path, rec, None)
@@ -794,59 +932,12 @@ def train_online(args: argparse.Namespace) -> None:
             print(
                 f"[step {step:05d}/{args.steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} ({dstr}) "
                 f"draft_tok/s={rec['tok_per_sec']:.0f} (t_T={t_teacher_sum:.1f}s t_D={t_draft_sum:.1f}s) "
-                f"seen={rec['total_teacher_m_tok']:.2f}M vram={vram_gb:.1f}GB",
+                f"seen={rec['total_teacher_m_tok']:.2f}M vram={vram_gb:.1f}/{peak_vram_gb:.1f}GB",
                 flush=True,
             )
 
             if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps):
-                drafter.eval()
-                dom_val_tau: dict[str, float] = {}
-                all_val_taus: list[float] = []
-                all_vslots: list[list[float]] = []
-                with torch.no_grad():
-                    for dom in DOMAINS:
-                        d_taus = []
-                        for vs_cpu in val_cache[dom]:
-                            vs_gpu = {
-                                "input_ids": vs_cpu["input_ids"].to(device, non_blocking=True),
-                                "last_hidden": vs_cpu["last_hidden"].to(device=device, dtype=dtype, non_blocking=True),
-                                "ks": [k.to(device=device, dtype=dtype, non_blocking=True) for k in vs_cpu["ks"]],
-                                "vs": [v.to(device=device, dtype=dtype, non_blocking=True) for v in vs_cpu["vs"]],
-                                "tops": [t.to(device, non_blocking=True) for t in vs_cpu["tops"]],
-                            }
-                            sl = int(vs_gpu["input_ids"].shape[0])
-                            lo_v = min(64, max(8, sl // 8))
-                            hi_v = sl - cfg.gamma - 2
-                            v_msk = vs_cpu.get("anchor_mask")
-                            v_valid = (torch.nonzero(v_msk[lo_v:hi_v], as_tuple=False).squeeze(-1) + lo_v) if v_msk is not None else None
-                            if v_valid is not None and v_valid.numel() >= args.anchor_batch:
-                                pick = torch.linspace(0, v_valid.numel() - 1, steps=args.anchor_batch).long()
-                                v_anchors = v_valid[pick].to(device, non_blocking=True)
-                            else:
-                                v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
-                            dh_v, th_v, _ = forward_anchors(vs_gpu, v_anchors, is_eval=True)
-                            vt, vslots = compute_slot_acceptance_metrics(dh_v[:64], th_v[:64], head_w, target_norm)
-                            d_taus.append(vt)
-                            all_val_taus.append(vt)
-                            all_vslots.append(vslots)
-                            del vs_gpu
-                        dom_val_tau[dom] = round(sum(d_taus) / max(1, len(d_taus)), 4)
-                val_tau = sum(all_val_taus) / max(1, len(all_val_taus))
-                mean_vslots = [round(sum(s[i] for s in all_vslots) / max(1, len(all_vslots)), 4) for i in range(cfg.gamma)]
-                append_metric(
-                    metrics_path,
-                    {
-                        "phase": "eval",
-                        "step": step,
-                        "total_steps": args.steps,
-                        "mean_tau": round(val_tau, 4),
-                        "domain_tau": dom_val_tau,
-                        "slot_acc": mean_vslots,
-                        "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
-                        "elapsed_sec": round(time.time() - t0, 2),
-                    },
-                    None,
-                )
+                val_tau, dom_val_tau, _ = run_validation(step)
                 dstr_v = " ".join(f"{k}={v:.3f}" for k, v in dom_val_tau.items())
                 print(f"[eval {step:05d}] val_tau={val_tau:.4f} (best={best_tau:.4f}) | {dstr_v}", flush=True)
                 if val_tau > best_tau:
@@ -856,7 +947,9 @@ def train_online(args: argparse.Namespace) -> None:
                         out_dir,
                         cfg,
                         {
-                            "last_step": step,
+                            "run_id": run_id,
+                            "completed_step": completed_step,
+                            "last_step": completed_step,
                             "last_loss": last_loss,
                             "best_tau": best_tau,
                             "domain_val_tau": dom_val_tau,
@@ -875,14 +968,32 @@ def train_online(args: argparse.Namespace) -> None:
                     {"model": raw_drafter.state_dict(), "optimizer": opt.state_dict(), "step": step, "best_tau": best_tau},
                     ckpt_dir / "resume_state.pt",
                 )
+    except BaseException:
+        failed = True
+        raise
     finally:
         stream.close()
-        save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors")
+        final_path = save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors")
+        # Ensure best.safetensors exists if we completed without beating baseline
+        best_path = out_dir / "best.safetensors"
+        if not failed and not stopped_by_flag and completed_step >= args.steps and not best_path.exists():
+            best_path = save_weights(raw_drafter.state_dict(), best_path)
+
+        if failed:
+            final_phase = "failed"
+        elif stopped_by_flag or completed_step < args.steps:
+            final_phase = "stopped"
+        else:
+            final_phase = "done"
+
         write_manifest(
             out_dir,
             cfg,
             {
-                "last_step": last_step,
+                "run_id": run_id,
+                "status": final_phase,
+                "completed_step": completed_step,
+                "last_step": completed_step,
                 "last_loss": last_loss,
                 "best_tau": best_tau,
                 "total_teacher_tokens": total_teacher_tokens,
@@ -890,18 +1001,37 @@ def train_online(args: argparse.Namespace) -> None:
             },
             None,
         )
+        if args.gdrive_dest and final_phase == "done":
+            ok_b = rclone_upload_file(best_path, args.gdrive_dest)
+            ok_m = rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest)
+            if not (ok_b and ok_m):
+                final_phase = "upload_failed"
+                print("[online-v2] ERROR: final Google Drive upload failed; refusing to emit phase=done!", flush=True)
+
         append_metric(
             metrics_path,
-            {"phase": "done", "step": last_step, "total_steps": args.steps, "best_tau": round(best_tau, 4), "elapsed_sec": round(time.time() - t0, 2)},
+            {
+                "phase": final_phase,
+                "run_id": run_id,
+                "step": completed_step,
+                "total_steps": args.steps,
+                "best_tau": round(best_tau, 4),
+                "elapsed_sec": round(time.time() - t0, 2),
+            },
             None,
         )
-        print(f"[online-v2] DONE at step {last_step} (best_tau={best_tau:.4f}, seen={total_teacher_tokens/1e6:.2f}M tok)", flush=True)
+        print(
+            f"[online-v2] {final_phase.upper()} at step {completed_step}/{args.steps} "
+            f"(run_id={run_id}, best_tau={best_tau:.4f}, seen={total_teacher_tokens/1e6:.2f}M tok)",
+            flush=True,
+        )
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Phase 3 v2 Stratified Online Distillation Trainer")
     p.add_argument("--model-id", type=str, default="higa2515/Qwen3.8-27B-QSA-BF16")
-    p.add_argument("--out-dir", type=Path, default=Path("runs/dfly2-p3"))
+    p.add_argument("--out-dir", type=Path, default=Path("runs/dfly2-p4"))
+    p.add_argument("--run-id", type=str, default="", help="Unique run execution ID for manifest & watcher verification")
     p.add_argument("--init-weights", type=Path, default=None)
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--hf-repo", type=str, default=None)
@@ -909,7 +1039,7 @@ def main() -> None:
     p.add_argument("--gdrive-dest", type=str, default="", help="Optional rclone Google Drive destination (e.g. gdrive:qsa-dfly2-archive/dfly2-p3)")
     p.add_argument("--seq-len", type=int, default=8192)
     p.add_argument("--top-k-blocks", type=int, default=512)
-    p.add_argument("--max-pos-offset", type=int, default=262144)
+    p.add_argument("--max-pos-offset", type=int, default=0)
     p.add_argument("--steps", type=int, default=650)
     p.add_argument("--anchors-per-seq", type=int, default=512)
     p.add_argument("--anchor-batch", type=int, default=128)

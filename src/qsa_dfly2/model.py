@@ -420,10 +420,11 @@ class DFly2Drafter(nn.Module):
         """Full compiled entry point: forward_block + parallel hidden correction."""
         h_blk = self.forward_block(anchor_emb, last_hidden, ctx_ks, ctx_vs, cos_blk, sin_blk, ctx_valid_masks)
         if prev_embs is not None and self.correction is not None:
-            last_vmask = None if ctx_valid_masks is None else ctx_valid_masks[-1]
+            ci = min(self.cfg.context_corr_layer_idx, len(ctx_ks) - 1)
+            corr_vmask = None if ctx_valid_masks is None else ctx_valid_masks[ci]
             return self.correction.forward_parallel(
                 h_blk, prev_embs, cos_blk, sin_blk,
-                ctx_k=ctx_ks[-1], ctx_v=ctx_vs[-1], ctx_valid_mask=last_vmask,
+                ctx_k=ctx_ks[ci], ctx_v=ctx_vs[ci], ctx_valid_mask=corr_vmask,
             )
         return h_blk[:, 1:]
 
@@ -431,9 +432,9 @@ class DFly2Drafter(nn.Module):
 def dpace_position_weights(
     slot_probs: torch.Tensor, alpha: float = 0.5
 ) -> torch.Tensor:
-    """D-PACE adaptive per-position weights with asymmetric smoothing floor alpha (arXiv:2605.18810)."""
+    """D-PACE adaptive per-position weights (arXiv:2605.18810 §3.3): q_tilde = alpha + (1 - alpha) * q."""
     with torch.no_grad():
-        q_tilde = slot_probs.float().clamp(min=alpha, max=1.0)
+        q_tilde = alpha + (1.0 - alpha) * slot_probs.float().clamp(0.0, 1.0)
         cum = torch.cumprod(q_tilde, dim=-1)
         rev_sum = torch.cumsum(cum.flip(dims=[-1]), dim=-1).flip(dims=[-1])
         w = rev_sum / rev_sum.sum(dim=-1, keepdim=True).clamp_min(1e-6)
@@ -456,10 +457,10 @@ def lk_dpace_loss(
     tv = 1.0 - overlap
     kl = (p * (log_p - log_q)).sum(dim=-1)
 
-    lam = overlap.detach().clamp(0.0, 1.0)
-    # Keep a minimum KL weight floor (0.25) so early steps (overlap ~ 0) get strong log-prob gradients
-    kl_w = lam.clamp(min=0.25)
-    slot_loss = kl_w * kl + (1.0 - lam) * tv
+    # DFly2 Eq. (12) / LK §4.2 / AngelSpec: heavy KL at low overlap, smooth shift to TV at high overlap
+    accept = overlap.detach().float().clamp(0.0, 1.0)
+    kl_w = torch.exp(-3.0 * accept)
+    slot_loss = kl_w * kl + (1.0 - kl_w) * tv
 
     if target_ids is not None:
         ce = F.cross_entropy(

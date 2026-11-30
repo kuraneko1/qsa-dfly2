@@ -149,7 +149,7 @@ nohup python3 "${REPO_DIR}/scripts/monitor_webui.py" \
   --runs-root "${REPO_DIR}/runs" \
   --colab-session "${SESSION}" \
   --remote-dir "${REMOTE_DIR}" \
-  --host 0.0.0.0 --port 8765 --token jlDI34XAi9toybJT \
+  --host 127.0.0.1 --port 8765 --token "${WEBUI_TOKEN:-$(tr -d '\r\n' < "$HOME/.config/qsa-dfly2/webui_token")}" \
   > /tmp/monitor_webui.log 2>&1 < /dev/null &
 echo "[$(date -Is)] WebUI restarted for session=${SESSION} (with domain switcher pills)"
 notify "train_start" "DFly2 Phase 3 v2 開始" "4ドメイン均等オンライン学習 (650 steps / ~20M tok) 開始しました"

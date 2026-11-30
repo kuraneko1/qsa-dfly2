@@ -10,14 +10,15 @@ export PATH="$HOME/.local/bin:$PATH"
 # ===================== Tunable Hyperparameters =====================
 SESSION="${SESSION:-dfly2-p4}"
 RUN_ID="${RUN_ID:-dfly2-p4}"
-STEPS="${STEPS:-2500}"                  # 2500 steps * 4 domains * ~7.5K tok ~= 75M unique tok (~1.0% of DFly2 paper)
+RUN_EXEC_ID="${RUN_EXEC_ID:-${RUN_ID}-$(date +%Y%m%d-%H%M%S)}"
+STEPS="${STEPS:-1500}"                  # 1500 steps * 4 domains * 8192 tok = 49.2M unique teacher tok (~30.7M draft tok)
 LR="${LR:-8e-5}"                        # Slightly lower LR for Warm Start from Phase 3 best
 WARMUP_STEPS="${WARMUP_STEPS:-80}"
 EVAL_EVERY="${EVAL_EVERY:-100}"
 SAVE_EVERY="${SAVE_EVERY:-250}"
 VAL_SAMPLES="${VAL_SAMPLES:-12}"        # 3 per domain (math/code/en/ja)
 SEQ_LEN="${SEQ_LEN:-8192}"
-MAX_POS_OFFSET="${MAX_POS_OFFSET:-262144}"
+MAX_POS_OFFSET="${MAX_POS_OFFSET:-0}"   # Fixed-freq RoPE cancels common shift; 0 avoids redundant K re-rotation
 ANCHORS_PER_SEQ="${ANCHORS_PER_SEQ:-1024}"
 ANCHOR_BATCH="${ANCHOR_BATCH:-128}"
 TEACHER_BATCH="${TEACHER_BATCH:-2}"
@@ -46,11 +47,12 @@ LOG="${LOCAL_RUN_DIR}/launch.log"
 
 if [ "${1:-}" = "--dry-run" ]; then
   cat << SUMMARY
-=== Phase 4 (1% Paper Scale) Dry-Run Config ===
-SESSION           : ${SESSION}
-STEPS             : ${STEPS} (~$((STEPS * 30 / 1000))M unique teacher tok / $((STEPS * 4 * ANCHORS_PER_SEQ * 5 / 1000000))M draft tok)
+=== Phase 4 G4 Dry-Run Config ===
+SESSION / RUN_ID  : ${SESSION} / ${RUN_EXEC_ID}
+STEPS             : ${STEPS} (~$((STEPS * 4 * SEQ_LEN / 1000000))M unique teacher tok / $((STEPS * 4 * ANCHORS_PER_SEQ * 5 / 1000000))M draft tok)
 LR / WARMUP       : ${LR} / ${WARMUP_STEPS}
-BATCHING          : Stratified 4-domain (math+code+en+ja), ${ANCHORS_PER_SEQ} anchors/seq, anchor_batch=${ANCHOR_BATCH}
+DATA_MIX          : ${DATA_MIX} (4-domain stratified: math+code+en+ja)
+BATCHING          : teacher_batch=${TEACHER_BATCH}, ${ANCHORS_PER_SEQ} anchors/seq, anchor_batch=${ANCHOR_BATCH}
 LOSS              : ${LOSS_MODE} (topk=${TOPK}), chunk_blocks=${CHUNK_BLOCKS}
 FP8 / COMPILE     : teacher=${FP8_TEACHER}, drafter=${FP8_DRAFTER}, compile=${USE_COMPILE}
 SEED / ROPE_MAX   : ${SEED} / ${MAX_POS_OFFSET}
@@ -238,6 +240,7 @@ cmd = [
     "python3", "scripts/train_dfly2_online.py",
     "--model-id", "higa2515/Qwen3.8-27B-QSA-BF16",
     "--out-dir", "${REMOTE_DIR}",
+    "--run-id", "${RUN_EXEC_ID}",
     "--init-weights", "/content/warmstart/best.safetensors",
     "--seq-len", "${SEQ_LEN}",
     "--max-pos-offset", "${MAX_POS_OFFSET}",
@@ -270,31 +273,47 @@ if os.path.exists("${REMOTE_DIR}/train.log"):
     print(open("${REMOTE_DIR}/train.log").read()[:800])
 PYEOF
 
-# 5. Switch WebUI to new session (preserves Cloudflare URL)
+# 5. Switch WebUI to new session (preserves Cloudflare URL; token loaded from env/file, never hardcoded)
+WEBUI_TOKEN_FILE="$HOME/.config/qsa-dfly2/webui_token"
+if [ -z "${WEBUI_TOKEN:-}" ]; then
+  if [ -f "${WEBUI_TOKEN_FILE}" ]; then
+    WEBUI_TOKEN="$(tr -d '\r\n' < "${WEBUI_TOKEN_FILE}")"
+  else
+    mkdir -p "$(dirname "${WEBUI_TOKEN_FILE}")"
+    WEBUI_TOKEN="$(openssl rand -hex 12)"
+    umask 077 && printf '%s\n' "${WEBUI_TOKEN}" > "${WEBUI_TOKEN_FILE}"
+  fi
+fi
 pkill -f "[m]onitor_webui.py" || true
 sleep 1
 nohup python3 "${REPO_DIR}/scripts/monitor_webui.py" \
   --runs-root "${REPO_DIR}/runs" \
   --colab-session "${SESSION}" \
   --remote-dir "${REMOTE_DIR}" \
-  --host 0.0.0.0 --port 8765 --token jlDI34XAi9toybJT \
+  --host 127.0.0.1 --port 8765 --token "${WEBUI_TOKEN}" \
   > /tmp/monitor_webui.log 2>&1 < /dev/null &
 notify "gpu_ready" "DFly2 ${RUN_ID} 学習起動" "4ドメイン均等オンライン学習 (${STEPS} steps) を開始しました"
 
-# 6. Bulletproof Safe Watcher (pulls from Google Drive to Z170 SATA + verifies SHA256 BEFORE colab stop)
+# 6. Bulletproof Safe Watcher (verifies RUN_EXEC_ID + step >= STEPS + mandatory SHA256 BEFORE colab stop)
+EXEC_FAILS=0
 while true; do
   STATUS="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << PYEOF 2>/dev/null || echo "EXEC_FAIL"
 import os, json, subprocess
 mpath = "${REMOTE_DIR}/metrics.jsonl"
+expected_run = "${RUN_EXEC_ID}"
+target_steps = int("${STEPS}")
 done, last_step, last_phase = False, -1, ""
 if os.path.exists(mpath):
     with open(mpath) as f:
         for line in f:
             try:
                 d = json.loads(line)
+                if d.get("run_id") != expected_run:
+                    continue
                 last_phase = d.get("phase", last_phase)
-                if "step" in d: last_step = d["step"]
-                if d.get("phase") == "done": done = True
+                if "step" in d: last_step = int(d["step"])
+                if d.get("phase") == "done" and last_step >= target_steps:
+                    done = True
             except Exception:
                 pass
 alive = subprocess.run(["pgrep", "-f", "train_dfly2_online.py"], capture_output=True).returncode == 0
@@ -302,14 +321,23 @@ print(f"ALIVE={int(alive)} DONE={int(done)} PHASE={last_phase} STEP={last_step}"
 PYEOF
 )"
   echo "[$(date -Is)] ${STATUS}"
+  if [ "${STATUS}" = "EXEC_FAIL" ]; then
+    EXEC_FAILS=$((EXEC_FAILS + 1))
+    if [ "${EXEC_FAILS}" -eq 5 ]; then
+      notify "train_error" "DFly2 ${RUN_ID} 監視通信エラー" "Colab監視が5回連続失敗しました (${SESSION})。状態を確認してください。"
+    fi
+    sleep 45
+    continue
+  fi
+  EXEC_FAILS=0
   if echo "${STATUS}" | grep -q "ALIVE=0 DONE=0"; then
-    echo "[$(date -Is)] ERROR: train_dfly2_online.py exited before DONE=1!"
-    notify "train_error" "DFly2 ${RUN_ID} 学習プロセス異常停止" "train_dfly2_online.py が完了前に終了しました。Colab VMは保護のため生かしたままです。"
+    echo "[$(date -Is)] ERROR: train_dfly2_online.py exited before DONE=1 (${STATUS})!"
+    notify "train_error" "DFly2 ${RUN_ID} 学習プロセス異常停止" "完了前に終了しました (${STATUS})。Colab VMは保護のため生かしたままです。"
     exit 1
   fi
   if echo "${STATUS}" | grep -q "DONE=1"; then
     notify "train_done" "DFly2 ${RUN_ID} 学習完了・回収開始" "Z170 SATA へのモデル回収とSHA256検証を開始します"
-    echo "[$(date -Is)] DONE! Pulling best.safetensors from Google Drive -> Z170 SATA & verifying SHA256..."
+    echo "[$(date -Is)] DONE! Pulling best.safetensors from Google Drive -> Z170 SATA & verifying SHA256 + run_id..."
     if ssh -o BatchMode=yes "${Z170_HOST}" "set -euo pipefail
       export PATH=\"\$HOME/.local/bin:\$PATH\"
       mkdir -p '${Z170_DIR}'
@@ -318,16 +346,18 @@ PYEOF
       python3 -c \"
 import json, hashlib, os
 m = json.load(open('${Z170_DIR}/manifest.json'))
+assert m.get('run_id') == '${RUN_EXEC_ID}', f'run_id mismatch: {m.get(\"run_id\")} != ${RUN_EXEC_ID}'
+assert int(m.get('completed_step', -1)) >= int('${STEPS}'), f'incomplete step: {m.get(\"completed_step\")}'
 p = '${Z170_DIR}/best.safetensors'
 sz = os.path.getsize(p)
 assert sz > 2_000_000_000, f'too small: {sz}'
 exp = [f['sha256'] for f in m.get('files', []) if f['path'] == 'best.safetensors']
-if exp:
-    h = hashlib.sha256()
-    with open(p, 'rb') as fp:
-        for ch in iter(lambda: fp.read(8*1024*1024), b''): h.update(ch)
-    assert h.hexdigest() == exp[0], f'sha256 mismatch'
-print(f'Z170_VERIFIED_OK size={sz/1e9:.2f}GB')
+assert exp and len(exp[0]) == 64, f'missing mandatory sha256 in manifest.json: {exp}'
+h = hashlib.sha256()
+with open(p, 'rb') as fp:
+    for ch in iter(lambda: fp.read(8*1024*1024), b''): h.update(ch)
+assert h.hexdigest() == exp[0], f'sha256 mismatch: {h.hexdigest()} != {exp[0]}'
+print(f'Z170_VERIFIED_OK run_id={m.get(\"run_id\")} step={m.get(\"completed_step\")} size={sz/1e9:.2f}GB')
 \""; then
       echo "[$(date -Is)] Z170 verification PASSED! Safely stopping Colab session ${SESSION}."
       colab stop -s "${SESSION}" || true
