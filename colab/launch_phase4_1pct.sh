@@ -83,22 +83,76 @@ _on_unexpected_err() {
 trap '_on_unexpected_err' ERR
 echo "[$(date -Is)] === Starting Phase 4 launcher (session=${SESSION}, steps=${STEPS}, lr=${LR}) ==="
 
-# 1. Acquire >= 80GB GPU (G4 -> H100 -> A100 --high-mem)
-ACQUIRED=""
+# 1. Acquire >= 80GB GPU via Guarded 3s Staggered Parallel Attack (G4 -> 3s -> H100 -> 3s -> A100 --high-mem)
+export COLAB_CLI_ASSIGN_RETRIES=0
+export COLAB_CLI_RETRY_BACKOFF=0
 REQ_TIMEOUT="${REQ_TIMEOUT:-25}"
-for ROUND in $(seq 1 200); do
-  for GPU_SPEC in "G4" "H100" "A100 --high-mem"; do
-    if colab sessions 2>/dev/null | grep -q "${SESSION}"; then
-      ACQUIRED="existing"
-      break
+STAGGER_SEC="${STAGGER_SEC:-3}"
+ACQUIRED=""
+BASE_SESSION="${SESSION}"
+WINNER_FILE="${LOCAL_RUN_DIR}/.winner_session"
+
+cleanup_extra_sessions() {
+  local keep="$1"
+  local active
+  active="$(colab sessions 2>/dev/null | grep -oE "\[${BASE_SESSION}(-[a-z0-9]+)?\]" | tr -d '[]' || true)"
+  for s in $active; do
+    if [ "$s" != "$keep" ]; then
+      echo "[$(date -Is)] [guard] Stopping extra session '$s' to prevent duplicate CCU burn..."
+      colab stop -s "$s" >/dev/null 2>&1 || true
     fi
-    echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: ${GPU_SPEC}..."
-    if timeout "${REQ_TIMEOUT}" colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
-      ACQUIRED="${GPU_SPEC}"
-      break
-    fi
-    sleep 3
   done
+}
+
+for ROUND in $(seq 1 200); do
+  # Reuse if already active
+  EXISTING="$(colab sessions 2>/dev/null | grep -oE "\[${BASE_SESSION}(-[a-z0-9]+)?\]" | tr -d '[]' | head -n 1 || true)"
+  if [ -n "${EXISTING}" ]; then
+    SESSION="${EXISTING}"
+    ACQUIRED="existing"
+  else
+    rm -f "${WINNER_FILE}"
+    PIDS=()
+    SPECS=("G4:g4" "H100:h100" "A100 --high-mem:a100")
+    for ENTRY in "${SPECS[@]}"; do
+      [ -s "${WINNER_FILE}" ] && break
+      GPU_SPEC="${ENTRY%%:*}"
+      TAG="${ENTRY##*:}"
+      SNAME="${BASE_SESSION}-${TAG}"
+      echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: ${GPU_SPEC}..."
+      (
+        if timeout "${REQ_TIMEOUT}" colab new --session "${SNAME}" --gpu ${GPU_SPEC} < /dev/null; then
+          if [ ! -s "${WINNER_FILE}" ]; then
+            echo "${SNAME}:${GPU_SPEC}" > "${WINNER_FILE}"
+          fi
+        fi
+      ) &
+      PIDS+=($!)
+      sleep "${STAGGER_SEC}"
+    done
+    # Wait up to REQ_TIMEOUT for first winner; immediately kill remaining probes on win
+    while true; do
+      if [ -s "${WINNER_FILE}" ]; then
+        for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+        wait "${PIDS[@]}" 2>/dev/null || true
+        break
+      fi
+      ANY_ALIVE=0
+      for pid in "${PIDS[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then ANY_ALIVE=1; break; fi
+      done
+      [ "$ANY_ALIVE" -eq 0 ] && break
+      sleep 1
+    done
+    if [ -s "${WINNER_FILE}" ]; then
+      WIN_LINE="$(cat "${WINNER_FILE}")"
+      SESSION="${WIN_LINE%%:*}"
+      ACQUIRED="${WIN_LINE#*:}"
+      sleep 1
+      cleanup_extra_sessions "${SESSION}"
+    fi
+  fi
+
   if [ -n "${ACQUIRED}" ]; then
     VRAM_OK="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << 'PYEOF' 2>/dev/null || echo "FAIL"
 import torch
@@ -107,22 +161,25 @@ name = torch.cuda.get_device_properties(0).name
 print(f"GPU={name} VRAM={gb:.1f}GB OK={int(gb >= 65.0)}")
 PYEOF
 )"
-    echo "[$(date -Is)] GPU check: ${VRAM_OK}"
+    echo "[$(date -Is)] GPU check (${SESSION}): ${VRAM_OK}"
     if echo "${VRAM_OK}" | grep -q "OK=1"; then
-      notify "train_start" "DFly2 ${RUN_ID} GPU確保完了" "${VRAM_OK} — コード転送＆セットアップを開始します"
+      echo "${SESSION}" > "${LOCAL_RUN_DIR}/active_session.txt"
+      notify "train_start" "DFly2 ${RUN_ID} GPU確保完了" "${VRAM_OK} (${SESSION}) — コード転送＆セットアップを開始します"
       break
     else
       echo "[$(date -Is)] VRAM < 65GB, releasing and retrying..."
       colab stop -s "${SESSION}" || true
+      cleanup_extra_sessions ""
+      SESSION="${BASE_SESSION}"
       ACQUIRED=""
     fi
   fi
-  sleep 3
+  sleep "${STAGGER_SEC}"
 done
 
 if [ -z "${ACQUIRED}" ]; then
   echo "[$(date -Is)] ERROR: Could not acquire >=80GB GPU."
-  notify "train_error" "DFly2 ${SESSION}" "80GB以上のColab GPUを確保できませんでした"
+  notify "train_error" "DFly2 ${RUN_ID}" "80GB以上のColab GPUを確保できませんでした"
   exit 1
 fi
 

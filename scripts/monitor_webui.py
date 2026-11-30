@@ -356,7 +356,7 @@ def render_html(token: str) -> str:
             <strong id="queueElapsed">キュー経過: 00:00:00</strong>
             <span id="queueDetail">GPU問い合わせ待機中...</span>
           </div>
-          <div class="ring-wrap" title="GPU問い合わせサイクル (25s + 3s待機)">
+          <div class="ring-wrap" title="3秒スタッガード並列GPUアタック周期">
             <svg viewBox="0 0 36 36">
               <circle class="ring-bg" cx="18" cy="18" r="15"></circle>
               <circle class="ring-fg" id="pollRing" cx="18" cy="18" r="15" stroke-dasharray="94.25" stroke-dashoffset="0"></circle>
@@ -547,7 +547,7 @@ const TOKEN = urlToken || localStorage.getItem('dfly2_token') || '{token}';
 let selectedRun = new URLSearchParams(location.search).get('run') || '';
 let swReg = null;
 let qStartTs = 0, qLastReqTs = 0, qRound = 0, qLastGpu = '', qActive = false;
-const REQ_CYCLE_SEC = 28; // 25s timeout + 3s interval
+const REQ_CYCLE_SEC = 3; // 3s staggered GPU attack cycle
 function fmtHMS(sec) {{
   sec = Math.max(0, Math.floor(sec));
   const h = String(Math.floor(sec / 3600)).padStart(2, '0');
@@ -976,10 +976,16 @@ def start_colab_poller(session: str, remote_dir: str, local_dir: Path, poll_sec:
     def _loop() -> None:
         local_dir.mkdir(parents=True, exist_ok=True)
         while True:
+            cur_sess = session
+            as_file = local_dir / "active_session.txt"
+            if as_file.exists():
+                s_txt = as_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if s_txt:
+                    cur_sess = s_txt
             for fname in ("run_meta.json", "metrics.jsonl", "train.log"):
                 try:
                     subprocess.run(
-                        ["colab", "download", "-s", session, f"{remote_dir.rstrip('/')}/{fname}", str(local_dir / fname)],
+                        ["colab", "download", "-s", cur_sess, f"{remote_dir.rstrip('/')}/{fname}", str(local_dir / fname)],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=15,
@@ -1079,7 +1085,7 @@ def get_colab_info(session: str) -> dict:
         sout = subprocess.check_output(["colab", "sessions"], stderr=subprocess.STDOUT, timeout=10).decode("utf-8", errors="ignore")
         gpu_hw = "確保待ち"
         for line in sout.splitlines():
-            if (f"[{session}]" in line) or (not session and "Hardware:" in line):
+            if (f"[{session}" in line) or (not session and "Hardware:" in line):
                 if "Hardware:" in line:
                     hw = line.split("Hardware:", 1)[1].split("|")[0].strip()
                     gpu_hw = hw
