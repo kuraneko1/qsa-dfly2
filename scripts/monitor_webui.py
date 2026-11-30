@@ -789,13 +789,21 @@ async function refresh() {{
     document.getElementById('progFill').style.width = `${{pct}}%`;
     let eta = '-';
     if (step > 0 && total > step && trains.length >= 2) {{
-      const ref = trains[Math.max(0, trains.length - 21)];
-      const ds = cur.step - ref.step;
-      const dt = (cur.elapsed_sec ?? 0) - (ref.elapsed_sec ?? 0);
-      if (ds > 0 && dt > 0) {{
-        eta = fmtSec((dt / ds) * (total - step));
-      }} else if (cur.elapsed_sec > 0) {{
-        eta = fmtSec((cur.elapsed_sec / step) * (total - step));
+      const startIdx = Math.max(1, trains.length - 40);
+      const stepDts = [];
+      for (let i = startIdx; i < trains.length; i++) {{
+        const ds1 = (trains[i].step ?? 0) - (trains[i - 1].step ?? 0);
+        const dt1 = (trains[i].elapsed_sec ?? 0) - (trains[i - 1].elapsed_sec ?? 0);
+        if (ds1 > 0 && dt1 > 0) stepDts.push(dt1 / ds1);
+      }}
+      if (stepDts.length > 0) {{
+        stepDts.sort((a, b) => a - b);
+        const medDt = stepDts[Math.floor(stepDts.length / 2)];
+        const remSec = medDt * (total - step);
+        const fin = new Date(Date.now() + remSec * 1000);
+        const hh = String(fin.getHours()).padStart(2, '0');
+        const mm = String(fin.getMinutes()).padStart(2, '0');
+        eta = `${{fmtSec(remSec)}} (${{hh}}:${{mm}}頃)`;
       }}
     }}
     document.getElementById('etaText').textContent = `残り目安: ${{eta}}`;
