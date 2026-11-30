@@ -1018,7 +1018,38 @@ _COLAB_INFO_CACHE: dict = {"ts": 0.0, "ccu_balance": "", "ccu_rate": "", "active
 from datetime import datetime
 import re
 
-_NOTIFIED_STATE: dict = {"best_step": -1, "err_sig": "", "compile_run": "", "first_step_run": ""}
+_NOTIFIED_FILE = Path.home() / ".cache" / "qsa-dfly2-webui" / "notified_runs.json"
+
+
+def _load_notified() -> dict:
+    if _NOTIFIED_FILE.exists():
+        try:
+            d = json.loads(_NOTIFIED_FILE.read_text(encoding="utf-8"))
+            return {
+                "best_step": dict(d.get("best_step", {})),
+                "err_sigs": set(d.get("err_sigs", [])),
+                "compile_runs": set(d.get("compile_runs", [])),
+                "first_step_runs": set(d.get("first_step_runs", [])),
+            }
+        except Exception:
+            pass
+    return {"best_step": {}, "err_sigs": set(), "compile_runs": set(), "first_step_runs": set()}
+
+
+def _save_notified(st: dict) -> None:
+    try:
+        _NOTIFIED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _NOTIFIED_FILE.write_text(json.dumps({
+            "best_step": st["best_step"],
+            "err_sigs": sorted(st["err_sigs"]),
+            "compile_runs": sorted(st["compile_runs"]),
+            "first_step_runs": sorted(st["first_step_runs"]),
+        }, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+_NOTIFIED_STATE: dict = _load_notified()
 
 
 def parse_launch_log_queue(lines: list[str]) -> dict:
@@ -1049,33 +1080,40 @@ def parse_launch_log_queue(lines: list[str]) -> dict:
 
 def check_and_notify_events(run_name: str, rows: list[dict], log_tail: str, token: str) -> None:
     try:
-        # 0a. First-time torch.compile start notification
+        changed = False
+        # Only notify for the active run currently being monitored (avoid firing on historical runs!)
         if "Starting stratified online training" in log_tail and not rows:
-            if _NOTIFIED_STATE["compile_run"] != run_name:
-                _NOTIFIED_STATE["compile_run"] = run_name
+            if run_name not in _NOTIFIED_STATE["compile_runs"]:
+                _NOTIFIED_STATE["compile_runs"].add(run_name)
+                changed = True
                 webpush.broadcast_push(
                     title=f"{run_name}: コンパイル開始（初回）",
                     body="torch.compile(drafter) の初回カーネル生成を開始しました。",
                     event="compile_start",
                     url=f"/?token={token}",
                 )
-        # 0b. First training step completed notification
         trains = [r for r in rows if r.get("phase") == "train" and r.get("step", 0) >= 1]
-        if trains and _NOTIFIED_STATE["first_step_run"] != run_name:
-            _NOTIFIED_STATE["first_step_run"] = run_name
-            r0 = trains[0]
-            webpush.broadcast_push(
-                title=f"{run_name}: 学習開始（Step {r0.get('step')} 到達）",
-                body=f"初回コンパイル完了！loss={r0.get('loss', 0):.3f} tau={r0.get('mean_tau', 0):.3f}",
-                event="first_step",
-                url=f"/?token={token}",
-            )
+        if trains and run_name not in _NOTIFIED_STATE["first_step_runs"]:
+            _NOTIFIED_STATE["first_step_runs"].add(run_name)
+            changed = True
+            # Only push if this run is fresh (step <= 5), never for old completed runs!
+            if int(trains[-1].get("step", 0)) <= 5:
+                r0 = trains[0]
+                webpush.broadcast_push(
+                    title=f"{run_name}: 学習開始（Step {r0.get('step')} 到達）",
+                    body=f"初回コンパイル完了！loss={r0.get('loss', 0):.3f} tau={r0.get('mean_tau', 0):.3f}",
+                    event="first_step",
+                    url=f"/?token={token}",
+                )
         evals = [r for r in rows if r.get("phase") == "eval" and r.get("step", 0) > 0]
         if evals:
             ev = evals[-1]
             st = int(ev.get("step", 0))
-            if st > _NOTIFIED_STATE["best_step"]:
-                if _NOTIFIED_STATE["best_step"] >= 0:
+            prev_st = int(_NOTIFIED_STATE["best_step"].get(run_name, -1))
+            if st > prev_st:
+                _NOTIFIED_STATE["best_step"][run_name] = st
+                changed = True
+                if prev_st >= 0:
                     tau = ev.get("mean_tau", ev.get("val_tau", 0.0))
                     dt = ev.get("domain_tau") or ev.get("domain_val_tau") or {}
                     dom_s = " ".join(f"{k}={v:.2f}" for k, v in dt.items()) if dt else ""
@@ -1085,12 +1123,12 @@ def check_and_notify_events(run_name: str, rows: list[dict], log_tail: str, toke
                         event="checkpoint",
                         url=f"/?token={token}",
                     )
-                _NOTIFIED_STATE["best_step"] = st
         for pat in ("Traceback (most recent call last)", "CUDA out of memory", "FATAL:", "ERROR:"):
             if pat in log_tail:
-                sig = f"{run_name}:{pat}:{len(log_tail) // 200}"
-                if _NOTIFIED_STATE["err_sig"] != sig:
-                    _NOTIFIED_STATE["err_sig"] = sig
+                sig = f"{run_name}:{pat}"
+                if sig not in _NOTIFIED_STATE["err_sigs"]:
+                    _NOTIFIED_STATE["err_sigs"].add(sig)
+                    changed = True
                     webpush.broadcast_push(
                         title=f"{run_name}: エラー/例外を検知",
                         body=f"ログに '{pat}' を検出しました。WebUIで詳細を確認してください。",
@@ -1098,6 +1136,8 @@ def check_and_notify_events(run_name: str, rows: list[dict], log_tail: str, toke
                         url=f"/?token={token}",
                     )
                 break
+        if changed:
+            _save_notified(_NOTIFIED_STATE)
     except Exception:
         pass
 

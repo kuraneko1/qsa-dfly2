@@ -18,7 +18,7 @@ SAVE_EVERY="${SAVE_EVERY:-250}"
 VAL_SAMPLES="${VAL_SAMPLES:-12}"        # 3 per domain (math/code/en/ja)
 SEQ_LEN="${SEQ_LEN:-8192}"
 MAX_POS_OFFSET="${MAX_POS_OFFSET:-262144}"
-ANCHORS_PER_SEQ="${ANCHORS_PER_SEQ:-512}"
+ANCHORS_PER_SEQ="${ANCHORS_PER_SEQ:-1024}"
 ANCHOR_BATCH="${ANCHOR_BATCH:-128}"
 TEACHER_BATCH="${TEACHER_BATCH:-2}"
 CHUNK_BLOCKS="${CHUNK_BLOCKS:-64}"
@@ -74,7 +74,7 @@ notify() {
   python3 "${REPO_DIR}/scripts/webpush.py" --event "$1" --title "$2" --body "$3" >/dev/null 2>&1 || true
 }
 
-notify "task_queued" "DFly2 ${RUN_ID} GPU確保キュー開始" "G4→H100→A100 で80GB+ GPUの確保を開始しました"
+notify "task_queued" "DFly2 ${RUN_ID} GPU確保キュー開始" "G4 専用 3秒スタッガードアタックを開始しました"
 _on_unexpected_err() {
   local rc=$?
   echo "[$(date -Is)] ERROR: launch_phase4_1pct.sh exited unexpectedly (rc=${rc})"
@@ -113,7 +113,7 @@ for ROUND in $(seq 1 200); do
   else
     rm -f "${WINNER_FILE}"
     PIDS=()
-    SPECS=("G4:g4" "H100:h100" "A100 --high-mem:a100")
+    SPECS=("G4:g4a" "G4:g4b" "G4:g4c")  # G4-only 3s staggered attack
     for ENTRY in "${SPECS[@]}"; do
       [ -s "${WINNER_FILE}" ] && break
       GPU_SPEC="${ENTRY%%:*}"
