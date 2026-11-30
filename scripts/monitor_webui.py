@@ -418,6 +418,10 @@ def render_html(token: str) -> str:
             <svg class="ico" viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
             <span>テスト送信</span>
           </button>
+          <button class="btn" onclick="clearAllPush()">
+            <svg class="ico" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+            <span>全端末解除</span>
+          </button>
         </div>
         <div class="toast" id="pushMsg"></div>
       </div>
@@ -680,6 +684,32 @@ async function enablePush() {{
   }} catch (e) {{
     msg.className = 'toast err';
     msg.textContent = 'エラー: ' + e;
+  }}
+}}
+
+async function clearAllPush() {{
+  if (!confirm('登録されている全端末のプッシュ通知を解除しますか？')) return;
+  const msg = document.getElementById('pushMsg');
+  msg.className = 'toast';
+  msg.textContent = '全端末の通知登録を解除しています...';
+  try {{
+    if (swReg && swReg.pushManager) {{
+      const sub = await swReg.pushManager.getSubscription();
+      if (sub) await sub.unsubscribe().catch(() => {{}});
+    }}
+    const res = await fetch(apiUrl('/api/push/clear-all'), {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: '{{}}',
+    }});
+    const j = await res.json();
+    document.getElementById('subCount').textContent = '登録端末: 0';
+    msg.className = 'toast ok';
+    msg.textContent = `全端末（${{j.cleared || 0}} 件）の通知登録を解除しました`;
+    updatePwaDiagnostics();
+  }} catch (e) {{
+    msg.className = 'toast err';
+    msg.textContent = '解除エラー: ' + e;
   }}
 }}
 
@@ -1037,6 +1067,11 @@ def main() -> None:
             if parsed.path == "/api/push/prefs":
                 saved = webpush.save_prefs(body)
                 self._send_json(200, {"ok": True, "prefs": saved})
+                return
+
+            if parsed.path == "/api/push/clear-all":
+                cleared = webpush.clear_all_subscriptions()
+                self._send_json(200, {"ok": True, "cleared": cleared, "count": 0})
                 return
 
             if parsed.path == "/api/push/test":

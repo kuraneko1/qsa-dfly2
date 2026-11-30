@@ -128,6 +128,14 @@ def remove_subscription(endpoint: str, path: Path = SUBS_PATH) -> int:
     return len(subs)
 
 
+def clear_all_subscriptions(path: Path = SUBS_PATH) -> int:
+    subs = load_subscriptions(path)
+    n = len(subs)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[]\n")
+    return n
+
+
 def _build_vapid_header(endpoint: str, vapid: dict[str, str]) -> str:
     parsed = urllib.parse.urlparse(endpoint)
     aud = f"{parsed.scheme}://{parsed.netloc}"
