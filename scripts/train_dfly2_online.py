@@ -94,6 +94,29 @@ def verify_hf_write_access(repo_id: str, prefix: str) -> None:
             pass
 
 
+def verify_gdrive_access(gdrive_dest: str) -> None:
+    """Verify rclone + gdrive remote works BEFORE loading 27B model."""
+    import subprocess
+    r = subprocess.run(["rclone", "mkdir", gdrive_dest], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"FATAL: --gdrive-dest '{gdrive_dest}' failed preflight: {r.stderr.strip()}")
+    print(f"[gdrive-preflight] OK: verified write access to {gdrive_dest}", flush=True)
+
+
+def rclone_upload_file(src: Path, gdrive_dest: str) -> None:
+    import subprocess
+    if not src.exists():
+        return
+    r = subprocess.run(
+        ["rclone", "copyto", "--drive-chunk-size=128M", str(src), f"{gdrive_dest}/{src.name}"],
+        capture_output=True, text=True,
+    )
+    if r.returncode == 0:
+        print(f"[gdrive] uploaded {src.name} -> {gdrive_dest}/{src.name}", flush=True)
+    else:
+        print(f"[gdrive] warning: failed to upload {src.name}: {r.stderr.strip()[:300]}", flush=True)
+
+
 def _infinite_packed_stream(
     ds_name: str,
     config: str | None,
@@ -214,6 +237,8 @@ def train_online(args: argparse.Namespace) -> None:
         verify_hf_write_access(args.hf_repo, prefix)
         _td._HF_REPO_ID = args.hf_repo
         _td._HF_PREFIX = prefix
+    if args.gdrive_dest:
+        verify_gdrive_access(args.gdrive_dest)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -647,6 +672,9 @@ def train_online(args: argparse.Namespace) -> None:
                         None,
                     )
                     mirror_file(best_path, None)
+                    if args.gdrive_dest:
+                        rclone_upload_file(best_path, args.gdrive_dest)
+                        rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest)
 
             if args.save_every > 0 and step % args.save_every == 0:
                 torch.save(
@@ -684,6 +712,7 @@ def main() -> None:
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--hf-repo", type=str, default=None)
     p.add_argument("--hf-prefix", type=str, default="")
+    p.add_argument("--gdrive-dest", type=str, default="", help="Optional rclone Google Drive destination (e.g. gdrive:qsa-dfly2-archive/dfly2-p3)")
     p.add_argument("--seq-len", type=int, default=8192)
     p.add_argument("--top-k-blocks", type=int, default=512)
     p.add_argument("--max-pos-offset", type=int, default=262144)
