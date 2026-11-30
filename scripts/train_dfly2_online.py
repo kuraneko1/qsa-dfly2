@@ -182,12 +182,13 @@ def _ja_mixed_stream(seed: int) -> Iterator[str]:
         toggle += 1
 
 
-def _infinite_pretokenized_stream(ds_name: str, seq_len: int, seed: int, source_filter: str | None = None) -> Iterator[list[int]]:
-    """Infinite packed token-ID stream from pre-tokenized Qwen3.8-27B on-policy datasets."""
+def _infinite_pretokenized_stream(ds_name: str, seq_len: int, seed: int, source_filter: str | None = None) -> Iterator[tuple[list[int], list[bool]]]:
+    """Infinite packed (input_ids, assistant_mask) stream from pre-tokenized Qwen3.8-27B on-policy datasets."""
     from datasets import load_dataset
     epoch = 0
     while True:
-        buf: list[int] = []
+        buf_ids: list[int] = []
+        buf_msk: list[bool] = []
         try:
             ds = load_dataset(ds_name, split="train", streaming=True)
             ds = ds.shuffle(seed=seed + epoch * 997, buffer_size=512)
@@ -201,14 +202,50 @@ def _infinite_pretokenized_stream(ds_name: str, seq_len: int, seed: int, source_
                 ids = row.get("input_ids")
                 if not isinstance(ids, list) or len(ids) < 64:
                     continue
-                buf.extend(int(x) for x in ids)
-                while len(buf) >= seq_len:
-                    yield buf[:seq_len]
-                    buf = buf[seq_len:]
+                n = len(ids)
+                lm = row.get("loss_mask")
+                if isinstance(lm, list) and len(lm) == n:
+                    msk = [bool(x) for x in lm]
+                elif row.get("answer_start") is not None:
+                    astart = int(row["answer_start"])
+                    msk = [i >= astart for i in range(n)]
+                else:
+                    msk = [True] * n
+                buf_ids.extend(int(x) for x in ids)
+                buf_msk.extend(msk)
+                while len(buf_ids) >= seq_len:
+                    yield (buf_ids[:seq_len], buf_msk[:seq_len])
+                    buf_ids = buf_ids[seq_len:]
+                    buf_msk = buf_msk[seq_len:]
         except Exception as e:
             print(f"[stream] warning on pretokenized {ds_name} (epoch={epoch}): {e}", flush=True)
             time.sleep(2.0)
         epoch += 1
+
+
+def _build_assistant_mask_from_ids(ids: list[int], asst_prefix: list[int], im_end_id: int) -> list[bool]:
+    """Mark tokens strictly inside <|im_start|>assistant\n ... <|im_end|> spans."""
+    n = len(ids)
+    plen = len(asst_prefix)
+    if plen == 0 or im_end_id < 0:
+        return [True] * n
+    msk = [False] * n
+    in_asst = False
+    i = 0
+    found_any = False
+    while i < n:
+        if not in_asst and i + plen <= n and ids[i : i + plen] == asst_prefix:
+            in_asst = True
+            found_any = True
+            i += plen
+            continue
+        if in_asst:
+            if ids[i] == im_end_id:
+                in_asst = False
+            else:
+                msk[i] = True
+        i += 1
+    return msk if found_any else [True] * n
 
 
 def _infinite_messages_chat_stream(ds_name: str, target_chars: int, seed: int) -> Iterator[str]:
@@ -261,9 +298,12 @@ class StratifiedTokenStream:
         self.seed = seed
         self.data_mix = data_mix
         self.stop_event = threading.Event()
-        self.queues: dict[str, "queue.Queue[torch.Tensor]"] = {
+        self.queues: dict[str, "queue.Queue[tuple[torch.Tensor, torch.Tensor]]"] = {
             d: queue.Queue(maxsize=queue_size) for d in DOMAINS
         }
+        self._asst_prefix = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
+        _end_ids = tokenizer.encode("<|im_end|>", add_special_tokens=False)
+        self._im_end_id = _end_ids[0] if _end_ids else -1
         if data_mix == "onpolicy":
             # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus
             dao_en = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 11)
@@ -300,21 +340,27 @@ class StratifiedTokenStream:
                 item = next(it)
             except Exception:
                 continue
-            if isinstance(item, list):
+            if isinstance(item, tuple):
+                ids, msk = item
+            elif isinstance(item, list):
                 ids = item
+                msk = _build_assistant_mask_from_ids(ids, self._asst_prefix, self._im_end_id)
             else:
                 ids = self.tokenizer.encode(item, add_special_tokens=True)
+                msk = _build_assistant_mask_from_ids(ids, self._asst_prefix, self._im_end_id)
             if len(ids) < max(512, self.seq_len // 2):
                 continue
-            t_ids = torch.tensor(ids[: self.seq_len], dtype=torch.long)
+            L = min(len(ids), self.seq_len)
+            t_ids = torch.tensor(ids[:L], dtype=torch.long)
+            t_msk = torch.tensor(msk[:L], dtype=torch.bool)
             while not self.stop_event.is_set():
                 try:
-                    q.put(t_ids, timeout=0.5)
+                    q.put((t_ids, t_msk), timeout=0.5)
                     break
                 except queue.Full:
                     continue
 
-    def next_seq(self, domain: str) -> torch.Tensor:
+    def next_seq(self, domain: str) -> tuple[torch.Tensor, torch.Tensor]:
         return self.queues[domain].get()
 
     def close(self) -> None:
@@ -543,11 +589,12 @@ def train_online(args: argparse.Namespace) -> None:
     print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs)...", flush=True)
     for dom in DOMAINS:
         for _ in range(val_per_dom):
-            seq_cpu = stream.next_seq(dom)
+            seq_cpu, msk_cpu = stream.next_seq(dom)
             sample_gpu = run_teacher_on_gpu(seq_cpu)
             val_cache[dom].append(
                 {
                     "input_ids": sample_gpu["input_ids"].cpu().pin_memory(),
+                    "anchor_mask": msk_cpu.pin_memory(),
                     "last_hidden": sample_gpu["last_hidden"].cpu().pin_memory(),
                     "ks": [k.cpu().pin_memory() for k in sample_gpu["ks"]],
                     "vs": [v.cpu().pin_memory() for v in sample_gpu["vs"]],
@@ -640,7 +687,9 @@ def train_online(args: argparse.Namespace) -> None:
             d_ev_pairs: list[tuple] = []
             for gi in range(0, len(DOMAINS), tb):
                 dom_grp = DOMAINS[gi : gi + tb]
-                seqs_grp = [stream.next_seq(d) for d in dom_grp]
+                pairs_grp = [stream.next_seq(d) for d in dom_grp]
+                seqs_grp = [p[0] for p in pairs_grp]
+                msks_grp = [p[1] for p in pairs_grp]
                 for s in seqs_grp:
                     step_teacher_toks += int(s.shape[0])
 
@@ -663,13 +712,21 @@ def train_online(args: argparse.Namespace) -> None:
                     ev_d0.record()
                 else:
                     _td0 = time.time()
-                for dom, sample_gpu in zip(dom_grp, samples_grp):
+                for dom, sample_gpu, msk_cpu in zip(dom_grp, samples_grp, msks_grp):
                     seq_len = int(sample_gpu["input_ids"].shape[0])
                     lo = min(64, max(8, seq_len // 8))
                     hi = seq_len - cfg.gamma - 2
+                    valid_asst = torch.nonzero(msk_cpu[lo:hi], as_tuple=False).squeeze(-1) + lo
+                    valid_asst = valid_asst.to(device, non_blocking=True) if valid_asst.numel() >= 32 else None
                     dom_dh, dom_th = None, None
                     for c_idx in range(n_chunks_per_seq):
-                        anchors = torch.randint(lo, hi, (args.anchor_batch,), device=device)
+                        if valid_asst is not None:
+                            n_asst = int(args.anchor_batch * 0.85)
+                            n_unif = args.anchor_batch - n_asst
+                            a_idx = torch.randint(0, valid_asst.numel(), (n_asst,), device=device)
+                            anchors = torch.cat((valid_asst[a_idx], torch.randint(lo, hi, (n_unif,), device=device)), dim=0)
+                        else:
+                            anchors = torch.randint(lo, hi, (args.anchor_batch,), device=device)
                         draft_h, teacher_h, target_ids = forward_anchors(sample_gpu, anchors, is_eval=False)
                         loss = fast_chunked_lk_dpace_loss(
                             draft_h,
@@ -760,7 +817,13 @@ def train_online(args: argparse.Namespace) -> None:
                             sl = int(vs_gpu["input_ids"].shape[0])
                             lo_v = min(64, max(8, sl // 8))
                             hi_v = sl - cfg.gamma - 2
-                            v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
+                            v_msk = vs_cpu.get("anchor_mask")
+                            v_valid = (torch.nonzero(v_msk[lo_v:hi_v], as_tuple=False).squeeze(-1) + lo_v) if v_msk is not None else None
+                            if v_valid is not None and v_valid.numel() >= args.anchor_batch:
+                                pick = torch.linspace(0, v_valid.numel() - 1, steps=args.anchor_batch).long()
+                                v_anchors = v_valid[pick].to(device, non_blocking=True)
+                            else:
+                                v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
                             dh_v, th_v, _ = forward_anchors(vs_gpu, v_anchors, is_eval=True)
                             vt, vslots = compute_slot_acceptance_metrics(dh_v[:64], th_v[:64], head_w, target_norm)
                             d_taus.append(vt)
