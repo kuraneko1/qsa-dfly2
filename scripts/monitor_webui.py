@@ -356,7 +356,7 @@ def render_html(token: str) -> str:
             <strong id="queueElapsed">キュー経過: 00:00:00</strong>
             <span id="queueDetail">GPU問い合わせ待機中...</span>
           </div>
-          <div class="ring-wrap" title="3秒ポーリング周期">
+          <div class="ring-wrap" title="GPU問い合わせサイクル (25s + 3s待機)">
             <svg viewBox="0 0 36 36">
               <circle class="ring-bg" cx="18" cy="18" r="15"></circle>
               <circle class="ring-fg" id="pollRing" cx="18" cy="18" r="15" stroke-dasharray="94.25" stroke-dashoffset="0"></circle>
@@ -547,8 +547,7 @@ const TOKEN = urlToken || localStorage.getItem('dfly2_token') || '{token}';
 let selectedRun = new URLSearchParams(location.search).get('run') || '';
 let swReg = null;
 let qStartTs = 0, qLastReqTs = 0, qRound = 0, qLastGpu = '', qActive = false;
-let lastPollMs = Date.now();
-const POLL_MS = 3000;
+const REQ_CYCLE_SEC = 28; // 25s timeout + 3s interval
 function fmtHMS(sec) {{
   sec = Math.max(0, Math.floor(sec));
   const h = String(Math.floor(sec / 3600)).padStart(2, '0');
@@ -557,15 +556,8 @@ function fmtHMS(sec) {{
   return `${{h}}:${{m}}:${{s}}`;
 }}
 setInterval(() => {{
-  const nowMs = Date.now();
-  const frac = Math.min(1, ((nowMs - lastPollMs) % POLL_MS) / POLL_MS);
-  const rem = Math.max(0, (POLL_MS - ((nowMs - lastPollMs) % POLL_MS)) / 1000);
-  const ring = document.getElementById('pollRing');
-  const rtxt = document.getElementById('pollRingTxt');
-  if (ring) ring.style.strokeDashoffset = (94.25 * (1 - frac)).toFixed(2);
-  if (rtxt) rtxt.textContent = rem.toFixed(1) + 's';
+  const nowS = Date.now() / 1000;
   if (qActive && qStartTs > 0) {{
-    const nowS = nowMs / 1000;
     const el = fmtHMS(nowS - qStartTs);
     const qEl = document.getElementById('queueElapsed');
     if (qEl) qEl.textContent = `キュー経過: ${{el}}`;
@@ -574,10 +566,17 @@ setInterval(() => {{
       elKpi.textContent = el;
       elKpi.dataset.mode = 'queue';
     }}
+    const ring = document.getElementById('pollRing');
+    const rtxt = document.getElementById('pollRingTxt');
     const det = document.getElementById('queueDetail');
-    if (det && qLastReqTs > 0) {{
-      const ago = Math.max(0, Math.floor(nowS - qLastReqTs));
-      det.textContent = `Round ${{qRound}} · ${{qLastGpu}} 問い合わせ中 (${{ago}}秒前に送信)`;
+    if (qLastReqTs > 0) {{
+      const ago = Math.max(0, nowS - qLastReqTs);
+      const rem = Math.max(0, REQ_CYCLE_SEC - ago);
+      const fracRem = Math.max(0, Math.min(1, rem / REQ_CYCLE_SEC));
+      // Circle smoothly shrinks from 100% -> 0% over real request cycle
+      if (ring) ring.style.strokeDashoffset = (94.25 * (1 - fracRem)).toFixed(2);
+      if (rtxt) rtxt.textContent = rem > 0 ? `${{Math.ceil(rem)}}s` : '切替';
+      if (det) det.textContent = `Round ${{qRound}} · ${{qLastGpu}} 問い合わせ中 (${{Math.floor(ago)}}s / ${{REQ_CYCLE_SEC}}s)`;
     }}
   }}
 }}, 200);
@@ -878,7 +877,6 @@ async function refresh() {{
     const gpuStr = ci.gpu_hw ? `GPU: ${{ci.gpu_hw}}` : '';
     const ccuStr = ci.ccu_balance ? `CCU: ${{ci.ccu_balance}} (${{ci.ccu_rate || '0/hr'}})` : '';
     const hostStr = data.colab_session ? `Colab: ${{data.colab_session}}` : (meta.pid ? `PID: ${{meta.pid}}` : 'local');
-    lastPollMs = Date.now();
     const qi = data.queue_info || {{}};
     qActive = (ph === 'GPU確保中' || ph === '起動準備中');
     qStartTs = qi.start_ts || 0;

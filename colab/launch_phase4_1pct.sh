@@ -85,17 +85,19 @@ echo "[$(date -Is)] === Starting Phase 4 launcher (session=${SESSION}, steps=${S
 
 # 1. Acquire >= 80GB GPU (G4 -> H100 -> A100 --high-mem)
 ACQUIRED=""
-for ROUND in $(seq 1 30); do
+REQ_TIMEOUT="${REQ_TIMEOUT:-25}"
+for ROUND in $(seq 1 200); do
   for GPU_SPEC in "G4" "H100" "A100 --high-mem"; do
     if colab sessions 2>/dev/null | grep -q "${SESSION}"; then
       ACQUIRED="existing"
       break
     fi
     echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: ${GPU_SPEC}..."
-    if timeout 45 colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
+    if timeout "${REQ_TIMEOUT}" colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
       ACQUIRED="${GPU_SPEC}"
       break
     fi
+    sleep 3
   done
   if [ -n "${ACQUIRED}" ]; then
     VRAM_OK="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << 'PYEOF' 2>/dev/null || echo "FAIL"
@@ -115,7 +117,7 @@ PYEOF
       ACQUIRED=""
     fi
   fi
-  sleep 15
+  sleep 3
 done
 
 if [ -z "${ACQUIRED}" ]; then
