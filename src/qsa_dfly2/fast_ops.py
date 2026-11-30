@@ -167,13 +167,13 @@ def fast_chunked_lk_dpace_loss(
 
 
 def maybe_enable_fp8_teacher(model: nn.Module) -> bool:
-    """Optionally quantize frozen 27B Teacher linear weights to FP8 via torchao (Blackwell/Hopper)."""
+    """Quantize frozen 27B Teacher to true W8A8 FP8 (Float8DynamicActivationFloat8WeightConfig) for Blackwell sm_120."""
     try:
-        from torchao.quantization import float8_weight_only, quantize_
-        quantize_(model, float8_weight_only())
+        from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, quantize_
+        quantize_(model, Float8DynamicActivationFloat8WeightConfig())
         return True
     except Exception as e:
-        print(f"[fp8] teacher FP8 skipped ({e})", flush=True)
+        print(f"[fp8] teacher W8A8 FP8 skipped ({e})", flush=True)
         return False
 
 
