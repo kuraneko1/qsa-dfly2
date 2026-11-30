@@ -129,36 +129,25 @@ import subprocess, sys
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", "transformers", "safetensors", "datasets", "accelerate", "huggingface_hub"])
 PYEOF
 
-# 4. Mount & VERIFY Google Drive (up to 3 attempts, never silent!) + auto-detect resume_state.pt
+# 4. Durable storage via Private HF Hub (verified headless; colab drivemount requires interactive browser OAuth)
 MIRROR_ARG=""
 RESUME_ARG=""
-for attempt in 1 2 3; do
-  echo "[$(date -Is)] Mounting Google Drive (attempt ${attempt}/3)..."
-  colab drivemount --session "${SESSION}" || true
-  DRIVE_OK="$(colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
-import os
-ok = os.path.isdir("/content/drive/MyDrive")
-if ok:
-    os.makedirs("${DRIVE_DIR}", exist_ok=True)
-print("OK" if ok else "FAIL")
+if [ -n "${HF_TOKEN_VAL}" ] && [ -n "${HF_MIRROR_REPO}" ]; then
+  HAS_HF_RESUME="$(colab exec --session "${SESSION}" --timeout 60 -f /dev/stdin << PYEOF
+from huggingface_hub import hf_hub_download
+try:
+    p = hf_hub_download(repo_id="${HF_MIRROR_REPO}", filename="${SESSION}/checkpoints/resume_state.pt", token="${HF_TOKEN_VAL}", local_dir="/content/hf_resume")
+    print("HF_RESUME:" + p)
+except Exception:
+    print("NO_RESUME")
 PYEOF
 )"
-  if echo "${DRIVE_OK}" | grep -q "OK"; then
-    echo "[$(date -Is)] Google Drive verified writable: ${DRIVE_DIR}"
-    MIRROR_ARG="--mirror-dir ${DRIVE_DIR}"
-    HAS_RESUME="$(colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
-import os
-print("YES" if os.path.isfile("${DRIVE_DIR}/checkpoints/resume_state.pt") else "NO")
-PYEOF
-)"
-    if echo "${HAS_RESUME}" | grep -q "YES"; then
-      RESUME_ARG="--resume ${DRIVE_DIR}/checkpoints/resume_state.pt"
-      echo "[$(date -Is)] Auto-resume checkpoint detected on Drive!"
-    fi
-    break
+  if echo "${HAS_HF_RESUME}" | grep -q "^HF_RESUME:"; then
+    RPATH="$(echo "${HAS_HF_RESUME}" | grep "^HF_RESUME:" | tail -n 1 | cut -d: -f2-)"
+    RESUME_ARG="--resume ${RPATH}"
+    echo "[$(date -Is)] Auto-resume checkpoint downloaded from Private HF: ${RPATH}"
   fi
-  sleep 5
-done
+fi
 
 HF_ARGS=""
 if [ -n "${HF_TOKEN_VAL}" ] && [ -n "${HF_MIRROR_REPO}" ]; then
@@ -263,6 +252,20 @@ for fname in manifest.json config.json metrics.jsonl run_meta.json train.log; do
   colab download --session "${SESSION}" "${REMOTE_DIR}/${fname}" "${LOCAL_RUN_DIR}/${fname}" 2>/dev/null || true
   [ -f "${LOCAL_RUN_DIR}/${fname}" ] && scp -q "${LOCAL_RUN_DIR}/${fname}" "${Z170_HOST}:${Z170_DIR}/${fname}" || true
 done
+# Pull best.safetensors directly from Private HF -> Z170 SATA (zero Ubuntu SSD usage)
+ssh -o BatchMode=yes "${Z170_HOST}" "python3 -c '
+import urllib.request, os
+tok = open(os.path.expanduser("~/.cache/huggingface/token")).read().strip()
+url = "https://huggingface.co/${HF_MIRROR_REPO}/resolve/main/${SESSION}/best.safetensors"
+req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+out = "${Z170_DIR}/best.safetensors"
+with urllib.request.urlopen(req) as r, open(out, "wb") as f:
+    while True:
+        b = r.read(4*1024*1024)
+        if not b: break
+        f.write(b)
+print("Z170 pulled", out, os.path.getsize(out))
+'" || true
 
 # 8. Stop Colab session immediately to save compute units
 if [ "${AUTO_STOP}" = "1" ]; then
