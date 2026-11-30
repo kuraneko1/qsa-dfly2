@@ -876,6 +876,7 @@ async function refresh() {{
     const ci = data.colab_info || {{}};
     const gpuStr = ci.gpu_hw ? `GPU: ${{ci.gpu_hw}}` : '';
     const ccuStr = ci.ccu_balance ? `CCU: ${{ci.ccu_balance}} (${{ci.ccu_rate || '0/hr'}})` : '';
+    const actStr = (ci.active_sessions !== undefined && ci.active_sessions !== '') ? `Active: ${{ci.active_sessions}}` : '';
     const hostStr = data.colab_session ? `Colab: ${{data.colab_session}}` : (meta.pid ? `PID: ${{meta.pid}}` : 'local');
     const qi = data.queue_info || {{}};
     qActive = (ph === 'GPU確保中' || ph === '起動準備中');
@@ -889,7 +890,7 @@ async function refresh() {{
       const elKpi = document.getElementById('elapsed');
       if (elKpi) elKpi.dataset.mode = 'train';
     }}
-    document.getElementById('runSub').textContent = [hostStr, gpuStr, ccuStr, `lr=${{meta.lr ?? cur.lr ?? '-'}}`].filter(Boolean).join(' · ');
+    document.getElementById('runSub').textContent = [hostStr, gpuStr, actStr, ccuStr, `lr=${{meta.lr ?? cur.lr ?? '-'}}`].filter(Boolean).join(' · ');
 
     const step = cur.step ?? 0, total = cur.total_steps ?? meta.steps ?? 0;
     const pct = total > 0 ? Math.min(100, (step / total) * 100) : 0;
@@ -997,7 +998,7 @@ def start_colab_poller(session: str, remote_dir: str, local_dir: Path, poll_sec:
     threading.Thread(target=_loop, daemon=True).start()
 
 
-_COLAB_INFO_CACHE: dict = {"ts": 0.0, "ccu_balance": "", "ccu_rate": "", "gpu_hw": "確保待ち"}
+_COLAB_INFO_CACHE: dict = {"ts": 0.0, "ccu_balance": "", "ccu_rate": "", "active_sessions": "0", "gpu_hw": "確保待ち"}
 
 
 from datetime import datetime
@@ -1079,6 +1080,8 @@ def get_colab_info(session: str) -> dict:
                 info["ccu_balance"] = line.split("Current balance:", 1)[1].strip()
             elif "Usage rate:" in line:
                 info["ccu_rate"] = line.split("Usage rate:", 1)[1].strip()
+            elif "Active assignments:" in line:
+                info["active_sessions"] = line.split("Active assignments:", 1)[1].strip()
     except Exception:
         pass
     try:
