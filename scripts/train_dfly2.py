@@ -500,6 +500,25 @@ def train_from_cache(
         start_step = int(state.get("step", 0))
         best_tau = float(state.get("best_tau", -1.0))
         print(f"Resumed from {resume_ckpt} at step {start_step} (best_tau={best_tau:.3f})", flush=True)
+        # Seed metrics.jsonl from Drive mirror (steps <= start_step) so charts stay continuous from Step 1
+        if mirror_dir is not None and (mirror_dir / "metrics.jsonl").exists():
+            kept_lines = []
+            for raw_line in (mirror_dir / "metrics.jsonl").read_text(encoding="utf-8", errors="ignore").splitlines():
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    rec = json.loads(raw_line)
+                except Exception:
+                    continue
+                if rec.get("phase") in ("done", "preempted", "error", "stopping"):
+                    continue
+                if int(rec.get("step", 0)) <= start_step:
+                    kept_lines.append(raw_line)
+            if kept_lines:
+                txt = "\n".join(kept_lines) + "\n"
+                metrics_path.write_text(txt, encoding="utf-8")
+                mirror_file(metrics_path, mirror_dir)
 
     sample_files = sorted(cache_dir.glob("sample_*.pt"))
     if len(sample_files) < 2:

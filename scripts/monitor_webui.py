@@ -717,7 +717,9 @@ async function refresh() {{
 
     const meta = data.meta || {{}};
     const rows = data.rows || [];
-    const trains = rows.filter(r => r.phase === 'train');
+    const trainMap = new Map();
+    for (const r of rows) {{ if (r.phase === 'train' && r.step > 0) trainMap.set(r.step, r); }}
+    const trains = [...trainMap.values()].sort((a, b) => a.step - b.step);
     const evals = rows.filter(r => r.phase === 'eval');
     const last = rows.length ? rows[rows.length - 1] : {{}};
     const cur = trains.length ? trains[trains.length - 1] : last;
@@ -739,8 +741,15 @@ async function refresh() {{
     document.getElementById('stepText').textContent = `Step ${{step}} / ${{total || '?'}} (${{pct.toFixed(1)}}%)`;
     document.getElementById('progFill').style.width = `${{pct}}%`;
     let eta = '-';
-    if (step > 0 && total > step && cur.elapsed_sec > 0) {{
-      eta = fmtSec((cur.elapsed_sec / step) * (total - step));
+    if (step > 0 && total > step && trains.length >= 2) {{
+      const ref = trains[Math.max(0, trains.length - 21)];
+      const ds = cur.step - ref.step;
+      const dt = (cur.elapsed_sec ?? 0) - (ref.elapsed_sec ?? 0);
+      if (ds > 0 && dt > 0) {{
+        eta = fmtSec((dt / ds) * (total - step));
+      }} else if (cur.elapsed_sec > 0) {{
+        eta = fmtSec((cur.elapsed_sec / step) * (total - step));
+      }}
     }}
     document.getElementById('etaText').textContent = `残り目安: ${{eta}}`;
 
