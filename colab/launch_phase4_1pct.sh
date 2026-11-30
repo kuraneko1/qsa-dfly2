@@ -70,6 +70,13 @@ if [ -f "$HOME/.cache/huggingface/token" ]; then
 fi
 
 mkdir -p "${LOCAL_RUN_DIR}"
+# Archive stale local logs/metrics from previous attempts so WebUI immediately shows live queue state
+if [ -f "${LOCAL_RUN_DIR}/train.log" ] || [ -f "${LOCAL_RUN_DIR}/metrics.jsonl" ] || [ -f "${LOCAL_RUN_DIR}/run_meta.json" ] || [ -f "${LOG}" ]; then
+  _ARCH_DIR="${LOCAL_RUN_DIR}/prev-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "${_ARCH_DIR}"
+  mv -f "${LOCAL_RUN_DIR}/train.log" "${LOCAL_RUN_DIR}/metrics.jsonl" "${LOCAL_RUN_DIR}/run_meta.json" "${LOG}" "${_ARCH_DIR}/" 2>/dev/null || true
+fi
+rm -f "${LOCAL_RUN_DIR}/.winner_session" "${LOCAL_RUN_DIR}/active_session.txt"
 exec >> "${LOG}" 2>&1
 
 notify() {
