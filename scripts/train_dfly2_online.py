@@ -540,36 +540,35 @@ def train_online(args: argparse.Namespace) -> None:
             total_draft_tokens += step_draft_toks
             last_loss = accum_loss
 
-            is_log_step = (step == 1 or step % 5 == 0 or step == args.steps)
-            if is_log_step and last_dh is not None:
-                # Measure acceptance on 64 anchors slice for fast logging
+            is_tau_step = (step == 1 or step % 5 == 0 or step == args.steps)
+            if is_tau_step and last_dh is not None:
+                # Heavy 248K lm_head acceptance metric every 5 steps; loss/tok_s logged EVERY step!
                 last_tau, last_slots = compute_slot_acceptance_metrics(last_dh[:64], last_th[:64], head_w, target_norm)
             dt = max(time.time() - st, 1e-6)
             vram_gb = torch.cuda.memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
 
-            if is_log_step:
-                rec = {
-                    "phase": "train",
-                    "step": step,
-                    "total_steps": args.steps,
-                    "loss": round(last_loss, 5),
-                    "mean_tau": round(last_tau, 4),
-                    "slot_acc": last_slots,
-                    "lr": round(cur_lr, 7),
-                    "tok_per_sec": round(step_draft_toks / dt, 1),
-                    "teacher_tok_per_sec": round(step_teacher_toks / dt, 1),
-                    "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
-                    "vram_gb": round(vram_gb, 2),
-                    "elapsed_sec": round(time.time() - t0, 2),
-                }
-                append_metric(metrics_path, rec, None)
-                print(
-                    f"[step {step:05d}/{args.steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} "
-                    f"slots={rec['slot_acc']} draft_tok/s={rec['tok_per_sec']:.0f} "
-                    f"teacher_tok/s={rec['teacher_tok_per_sec']:.0f} seen={rec['total_teacher_m_tok']:.2f}M "
-                    f"vram={vram_gb:.1f}GB",
-                    flush=True,
-                )
+            rec = {
+                "phase": "train",
+                "step": step,
+                "total_steps": args.steps,
+                "loss": round(last_loss, 5),
+                "mean_tau": round(last_tau, 4),
+                "slot_acc": last_slots,
+                "lr": round(cur_lr, 7),
+                "tok_per_sec": round(step_draft_toks / dt, 1),
+                "teacher_tok_per_sec": round(step_teacher_toks / dt, 1),
+                "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
+                "vram_gb": round(vram_gb, 2),
+                "elapsed_sec": round(time.time() - t0, 2),
+            }
+            append_metric(metrics_path, rec, None)
+            print(
+                f"[step {step:05d}/{args.steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} "
+                f"slots={rec['slot_acc']} draft_tok/s={rec['tok_per_sec']:.0f} "
+                f"teacher_tok/s={rec['teacher_tok_per_sec']:.0f} seen={rec['total_teacher_m_tok']:.2f}M "
+                f"vram={vram_gb:.1f}GB",
+                flush=True,
+            )
 
             if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps):
                 drafter.eval()
