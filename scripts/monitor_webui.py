@@ -229,6 +229,10 @@ def render_html(token: str) -> str:
   .bar-lbl {{ font-size: 10.5px; color: var(--muted); margin-top: 5px; font-weight: 500; }}
 
   svg.chart {{ width: 100%; height: 180px; display: block; }}
+  .dom-pills {{ display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 10px; }}
+  .dom-pill {{ background: transparent; color: #a1a1aa; border: 1px solid #27272a; border-radius: 999px; padding: 3px 10px; font-size: 11px; cursor: pointer; }}
+  .dom-pill.active {{ background: #f4f4f5; color: #09090b; border-color: #f4f4f5; font-weight: 600; }}
+  .dom-summary {{ display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: #a1a1aa; margin-top: 6px; }}
 
   pre.logbox {{
     margin: 0; background: #060608; border: 1px solid var(--border); border-radius: 10px;
@@ -355,7 +359,16 @@ def render_html(token: str) -> str:
       </div>
       <div class="card">
         <div class="card-head"><span>Mean Accepted Length (τ)</span><span id="tauRange">-</span></div>
+        <div class="dom-pills" id="domPills">
+          <button class="dom-pill active" onclick="setTauView('train', this)">Train</button>
+          <button class="dom-pill" onclick="setTauView('eval', this)">Val All</button>
+          <button class="dom-pill" onclick="setTauView('math', this)">Math</button>
+          <button class="dom-pill" onclick="setTauView('code', this)">Code</button>
+          <button class="dom-pill" onclick="setTauView('en', this)">EN</button>
+          <button class="dom-pill" onclick="setTauView('ja', this)">JA</button>
+        </div>
         <svg id="tauChart" class="chart" viewBox="0 0 500 180"></svg>
+        <div class="dom-summary" id="domSummary"></div>
       </div>
       <div class="card">
         <div class="card-head"><span>Recent Steps</span></div>
@@ -523,6 +536,40 @@ function fmtSec(s) {{
   s = Math.max(0, Math.round(s));
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
   return h > 0 ? `${{h}}h${{m}}m` : (m > 0 ? `${{m}}m${{sec}}s` : `${{sec}}s`);
+}}
+
+window._tauView = 'train';
+function setTauView(mode, btn) {{
+  window._tauView = mode;
+  document.querySelectorAll('#domPills .dom-pill').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderTauChart();
+}}
+function renderTauChart() {{
+  const trains = window._lastTrains || [];
+  const evals = window._lastEvals || [];
+  const mode = window._tauView || 'train';
+  let pts = [];
+  let color = '#34d399';
+  if (mode === 'train') {{
+    pts = trains.map(r => [r.step, r.mean_tau]);
+  }} else if (mode === 'eval') {{
+    pts = evals.map(r => [r.step, r.mean_tau]);
+    color = '#f4f4f5';
+  }} else {{
+    const src = evals.some(r => r.domain_tau && r.domain_tau[mode] !== undefined) ? evals : trains;
+    pts = src.filter(r => r.domain_tau && r.domain_tau[mode] !== undefined).map(r => [r.step, r.domain_tau[mode]]);
+    color = '#d4d4d8';
+  }}
+  drawAreaChart('tauChart', 'tauRange', pts, color);
+  const latestEv = evals.length ? evals[evals.length - 1] : null;
+  const latestTr = trains.length ? trains[trains.length - 1] : null;
+  const dt = (latestEv && latestEv.domain_tau) ? latestEv.domain_tau : (latestTr && latestTr.domain_tau ? latestTr.domain_tau : null);
+  const lbl = (latestEv && latestEv.domain_tau) ? 'Val' : 'Train';
+  const sumEl = document.getElementById('domSummary');
+  if (sumEl) {{
+    sumEl.textContent = dt ? `${{lbl}} τ — ` + Object.entries(dt).map(([k,v]) => `${{k.toUpperCase()}}: ${{Number(v).toFixed(3)}}`).join('  ·  ') : '';
+  }}
 }}
 
 function drawAreaChart(svgId, rangeId, pts, color) {{
@@ -763,7 +810,9 @@ async function refresh() {{
     document.getElementById('lastUpd').textContent = new Date().toLocaleTimeString();
 
     drawAreaChart('lossChart', 'lossRange', trains.map(r => [r.step, r.loss]), '#e4e4e7');
-    drawAreaChart('tauChart', 'tauRange', trains.map(r => [r.step, r.mean_tau]), '#34d399');
+    window._lastTrains = trains;
+    window._lastEvals = evals;
+    renderTauChart();
 
     if (cur.slot_acc) {{
       document.getElementById('slotBars').innerHTML = cur.slot_acc.map((v, i) =>
