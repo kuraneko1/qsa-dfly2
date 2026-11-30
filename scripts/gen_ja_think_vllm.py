@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Generate On-Policy Japanese <think> corpus from official Qwen/Qwen3.8-27B via vLLM FP8 on Colab G4.
+"""Generate On-Policy Japanese <think> corpus from official Qwen/Qwen3.8-27B via vLLM V1 Continuous Streaming.
 
-Outputs pre-tokenized + text shards (same input_ids + loss_mask contract as DaoCloud/Qwen3.8-27B-Drafter-SFT)
-so the corpus can be directly reused across:
-  1. QSA v2 Indexer retraining
-  2. DFly2 Phase 5 online training
-  3. Hybrid SpecZip offline cache generation
-
-Each shard is uploaded to Google Drive immediately upon completion (full resume support).
+Design principles (max throughput on RTX PRO 6000 Blackwell 96GB, zero real-time data loss):
+  1. ZERO real-time filtering/dropping: every generated completion is saved verbatim with full
+     metadata (finish_reason, has_think_close, n_prompt_tokens, n_comp_tokens, temperature).
+     Any quality/length filtering is deferred to offline post-processing.
+  2. Long-thinking native: default max_tokens=24576, max_model_len=32768, kv_cache_dtype=fp8
+     so multi-10k-token reasoning traces run without artificial truncation.
+  3. Zero tail-latency continuous streaming via vLLM LLMEngine: keeps up to max_num_seqs=256
+     (queue depth 512) saturated continuously across the entire 30,000-prompt pool instead of
+     draining batch-by-batch.
+  4. Async background Google Drive upload per completed shard (zero GPU idle stalls) +
+     60-second real-time telemetry ([progress] tok/s, VRAM GB, active seqs, stop/trunc rates).
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -71,7 +76,6 @@ def collect_ja_prompts(num_prompts: int, seed: int) -> list[dict]:
                 txt = _extract_user_prompt(row)
                 if not txt:
                     continue
-                # Require at least some Japanese characters (Hiragana/Katakana/Kanji)
                 if not any("\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9fff" for ch in txt):
                     continue
                 h = hashlib.sha1(txt.encode("utf-8")).hexdigest()
@@ -92,41 +96,99 @@ def collect_ja_prompts(num_prompts: int, seed: int) -> list[dict]:
     return pool
 
 
-def rclone_copy(src: Path, gdrive_dest: str) -> bool:
+def query_gpu_vram_gb() -> float:
+    """Query actual GPU VRAM usage in GiB via nvidia-smi (includes vLLM EngineCore child)."""
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        ).strip()
+        first = out.splitlines()[0].strip()
+        return round(float(first) / 1024.0, 2)
+    except Exception:
+        return 0.0
+
+
+def rclone_copy(src: Path, gdrive_dest: str, unlink_after: bool = False) -> bool:
     if not gdrive_dest:
         return True
     r = subprocess.run(
         ["rclone", "copyto", "--drive-chunk-size=128M", str(src), f"{gdrive_dest}/{src.name}"],
-        capture_output=True, text=True,
+        capture_output=True,
+        text=True,
     )
     if r.returncode == 0:
         print(f"[gdrive] uploaded {src.name} -> {gdrive_dest}/{src.name}", flush=True)
+        if unlink_after:
+            src.unlink(missing_ok=True)
         return True
     print(f"[gdrive] ERROR uploading {src.name}: {r.stderr.strip()[:300]}", flush=True)
     return False
 
 
-def list_remote_shards(gdrive_dest: str) -> set[str]:
+def list_remote_shards(gdrive_dest: str) -> list[str]:
     if not gdrive_dest:
-        return set()
+        return []
     r = subprocess.run(["rclone", "lsf", gdrive_dest], capture_output=True, text=True)
     if r.returncode != 0:
-        return set()
-    return {line.strip() for line in r.stdout.splitlines() if line.strip()}
+        return []
+    return sorted(
+        line.strip()
+        for line in r.stdout.splitlines()
+        if line.strip().startswith("shard_") and line.strip().endswith(".jsonl")
+    )
+
+
+def load_completed_ids_from_gdrive(gdrive_dest: str, shard_names: list[str], tmp_dir: Path) -> set[str]:
+    """Scan existing remote shards to skip already-generated prompt IDs on resume."""
+    done_ids: set[str] = set()
+    if not gdrive_dest or not shard_names:
+        return done_ids
+    scan_dir = tmp_dir / "_resume_scan"
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    for sname in shard_names:
+        local_p = scan_dir / sname
+        r = subprocess.run(
+            ["rclone", "copyto", f"{gdrive_dest}/{sname}", str(local_p)],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0 or not local_p.exists():
+            continue
+        with local_p.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if "id" in rec:
+                        done_ids.add(rec["id"])
+                except json.JSONDecodeError:
+                    pass
+        local_p.unlink(missing_ok=True)
+    return done_ids
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Generate Qwen3.8-27B Japanese <think> On-policy corpus via vLLM FP8")
+    p = argparse.ArgumentParser(
+        description="Generate Qwen3.8-27B Japanese <think> On-policy corpus via vLLM V1 continuous streaming"
+    )
     p.add_argument("--model-id", type=str, default="Qwen/Qwen3.8-27B")
     p.add_argument("--out-dir", type=Path, default=Path("/content/ja_think_out"))
     p.add_argument("--gdrive-dest", type=str, default="gdrive:qsa-dfly2-archive/ja-think-qwen38-27b")
-    p.add_argument("--num-prompts", type=int, default=10000)
+    p.add_argument("--num-prompts", type=int, default=30000)
     p.add_argument("--shard-size", type=int, default=500)
-    p.add_argument("--max-tokens", type=int, default=3072)
-    p.add_argument("--max-model-len", type=int, default=8192)
-    p.add_argument("--greedy-ratio", type=float, default=0.30, help="Fraction generated with temperature=0.0 (matches greedy serving)")
+    p.add_argument("--max-tokens", type=int, default=24576)
+    p.add_argument("--max-model-len", type=int, default=32768)
+    p.add_argument("--max-num-seqs", type=int, default=256)
+    p.add_argument("--queue-depth", type=int, default=512)
+    p.add_argument("--kv-cache-dtype", type=str, default="fp8", choices=["fp8", "auto"])
+    p.add_argument("--greedy-ratio", type=float, default=0.30)
     p.add_argument("--quantization", type=str, default="fp8", choices=["fp8", "none"])
-    p.add_argument("--gpu-mem-util", type=float, default=0.90)
+    p.add_argument("--gpu-mem-util", type=float, default=0.93)
+    p.add_argument("--log-interval-sec", type=float, default=60.0)
     p.add_argument("--seed", type=int, default=202612)
     args = p.parse_args()
 
@@ -147,61 +209,100 @@ def main() -> None:
         pool_path.write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
         rclone_copy(pool_path, args.gdrive_dest)
 
-    remote_files = list_remote_shards(args.gdrive_dest)
-    n_shards = (len(pool) + args.shard_size - 1) // args.shard_size
-    print(f"[gen] model={args.model_id} quant={args.quantization} prompts={len(pool)} shards={n_shards} existing_remote={len(remote_files)}", flush=True)
+    # 2. Check existing remote shards for exact ID-level resume
+    remote_shards = list_remote_shards(args.gdrive_dest)
+    done_ids = load_completed_ids_from_gdrive(args.gdrive_dest, remote_shards, args.out_dir)
+    next_shard_idx = 0
+    if remote_shards:
+        nums = []
+        for s in remote_shards:
+            try:
+                nums.append(int(s.replace("shard_", "").replace(".jsonl", "")))
+            except ValueError:
+                pass
+        if nums:
+            next_shard_idx = max(nums) + 1
 
-    # 2. Initialize vLLM Engine + Tokenizer
+    remaining_pool = [item for item in pool if item["id"] not in done_ids]
+    total_prompts = len(pool)
+    already_done = total_prompts - len(remaining_pool)
+    n_shards_est = (total_prompts + args.shard_size - 1) // args.shard_size
+    print(
+        f"[gen] model={args.model_id} quant={args.quantization} kv={args.kv_cache_dtype} "
+        f"prompts={total_prompts} remaining={len(remaining_pool)} already_done={already_done} "
+        f"shards={n_shards_est} max_tokens={args.max_tokens} max_model_len={args.max_model_len} "
+        f"max_num_seqs={args.max_num_seqs} filter=NONE(save_all)",
+        flush=True,
+    )
+    if not remaining_pool:
+        print("[gen] ALL DONE: 0 remaining prompts.", flush=True)
+        return
+
+    # 3. Initialize vLLM V1 Continuous Streaming Engine
     from transformers import AutoTokenizer
-    from vllm import LLM, SamplingParams
+    from vllm import EngineArgs, LLMEngine, SamplingParams
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
-    llm_kwargs = dict(
+    ea_kwargs = dict(
         model=args.model_id,
         trust_remote_code=True,
         dtype="bfloat16",
         max_model_len=args.max_model_len,
         gpu_memory_utilization=args.gpu_mem_util,
         enable_chunked_prefill=True,
-        max_num_seqs=128,
+        enable_prefix_caching=True,
+        max_num_seqs=args.max_num_seqs,
+        kv_cache_dtype=args.kv_cache_dtype,
     )
     if args.quantization == "fp8":
-        llm_kwargs["quantization"] = "fp8"
+        ea_kwargs["quantization"] = "fp8"
 
     t_load = time.time()
-    llm = LLM(**llm_kwargs)
-    print(f"[vllm] loaded {args.model_id} in {time.time() - t_load:.1f}s", flush=True)
+    engine = LLMEngine.from_engine_args(EngineArgs(**ea_kwargs))
+    vram_gb = query_gpu_vram_gb()
+    print(f"[vllm] loaded {args.model_id} in {time.time() - t_load:.1f}s vram={vram_gb:.1f}GB", flush=True)
 
+    stop_ids = [tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else None
     sp_sample = SamplingParams(
         temperature=0.6,
         top_p=0.95,
         top_k=20,
         max_tokens=args.max_tokens,
-        stop_token_ids=[tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else None,
+        stop_token_ids=stop_ids,
     )
     sp_greedy = SamplingParams(
         temperature=0.0,
         max_tokens=args.max_tokens,
-        stop_token_ids=[tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else None,
+        stop_token_ids=stop_ids,
     )
 
-    total_rows = 0
+    # 4. Continuous streaming loop (zero tail-latency!)
+    rng_s = random.Random(args.seed + 7919)
+    upload_pool = ThreadPoolExecutor(max_workers=2)
+    upload_futures: list[Future] = []
+
+    pending_idx = 0
+    in_flight: dict[str, tuple[dict, float]] = {}  # req_id -> (item, temp)
+    prev_tok_len: dict[str, int] = {}
+
+    shard_buf: list[dict] = []
+    shard_gen_toks = 0
+    shard_stop_cnt = 0
+    shard_t0 = time.time()
+
+    total_saved = already_done
+    total_stop = 0
+    total_trunc = 0
     total_gen_tokens = 0
+    window_gen_tokens = 0
     t_start = time.time()
+    t_last_log = t_start
 
-    for si in range(n_shards):
-        shard_name = f"shard_{si:04d}.jsonl"
-        shard_path = args.out_dir / shard_name
-        if shard_name in remote_files:
-            print(f"[shard {si:04d}/{n_shards}] already on Google Drive, skipping.", flush=True)
-            continue
-
-        batch_items = pool[si * args.shard_size : (si + 1) * args.shard_size]
-        formatted_prompts: list[str] = []
-        sampling_list: list[SamplingParams] = []
-        rng_s = random.Random(args.seed + si * 131)
-
-        for item in batch_items:
+    def _enqueue_up_to_depth() -> None:
+        nonlocal pending_idx
+        while pending_idx < len(remaining_pool) and len(in_flight) < args.queue_depth:
+            item = remaining_pool[pending_idx]
+            pending_idx += 1
             msgs = [{"role": "user", "content": item["prompt"]}]
             try:
                 p_str = tokenizer.apply_chat_template(
@@ -209,41 +310,98 @@ def main() -> None:
                 )
             except TypeError:
                 p_str = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
-            formatted_prompts.append(p_str)
             is_greedy = rng_s.random() < args.greedy_ratio
-            sampling_list.append(sp_greedy if is_greedy else sp_sample)
+            sp = sp_greedy if is_greedy else sp_sample
+            req_id = f"req_{pending_idx}_{item['id']}"
+            engine.add_request(req_id, p_str, sp)
+            in_flight[req_id] = (item, sp.temperature)
+            prev_tok_len[req_id] = 0
 
-        t0 = time.time()
-        outputs = llm.generate(formatted_prompts, sampling_list, use_tqdm=False)
-        dt = max(time.time() - t0, 1e-6)
+    def _flush_shard(force: bool = False) -> None:
+        nonlocal next_shard_idx, shard_buf, shard_gen_toks, shard_stop_cnt, shard_t0
+        if not shard_buf or (not force and len(shard_buf) < args.shard_size):
+            return
+        # Check previous upload futures for errors
+        still_running: list[Future] = []
+        for fut in upload_futures:
+            if fut.done():
+                ok = fut.result()
+                if not ok:
+                    raise RuntimeError("Background Google Drive upload failed!")
+            else:
+                still_running.append(fut)
+        upload_futures[:] = still_running
 
+        sname = f"shard_{next_shard_idx:04d}.jsonl"
+        spath = args.out_dir / sname
+        n_buf = len(shard_buf)
+        with spath.open("w", encoding="utf-8") as f:
+            for rec in shard_buf:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        dt = max(time.time() - shard_t0, 1e-6)
+        tps = shard_gen_toks / dt
+        vram_now = query_gpu_vram_gb()
+        print(
+            f"[shard {next_shard_idx:04d}/{n_shards_est}] saved={n_buf}/{n_buf} stop={shard_stop_cnt}/{n_buf} "
+            f"gen_tok={shard_gen_toks/1e3:.1f}K in {dt:.1f}s ({tps:.0f} tok/s) vram={vram_now:.1f}GB "
+            f"| total={total_saved}/{total_prompts} rows, {total_gen_tokens/1e6:.2f}M gen tok",
+            flush=True,
+        )
+        upload_futures.append(upload_pool.submit(rclone_copy, spath, args.gdrive_dest, True))
+        next_shard_idx += 1
+        shard_buf = []
         shard_gen_toks = 0
-        kept = 0
-        with shard_path.open("w", encoding="utf-8") as f:
-            for item, p_str, out, sp in zip(batch_items, formatted_prompts, outputs, sampling_list):
-                if not out.outputs:
-                    continue
-                comp = out.outputs[0]
-                # Keep only complete generations that finished cleanly (not truncated at max_tokens)
-                if comp.finish_reason != "stop":
-                    continue
+        shard_stop_cnt = 0
+        shard_t0 = time.time()
+
+    _enqueue_up_to_depth()
+
+    while engine.has_unfinished_requests() or pending_idx < len(remaining_pool):
+        _enqueue_up_to_depth()
+        step_outputs = engine.step()
+        for out in step_outputs:
+            rid = out.request_id
+            if not out.outputs:
+                continue
+            comp = out.outputs[0]
+            cur_len = len(comp.token_ids)
+            delta = max(0, cur_len - prev_tok_len.get(rid, 0))
+            if delta:
+                prev_tok_len[rid] = cur_len
+                total_gen_tokens += delta
+                window_gen_tokens += delta
+
+            if out.finished:
+                item, temp = in_flight.pop(rid)
+                prev_tok_len.pop(rid, None)
                 prompt_ids = list(out.prompt_token_ids)
                 comp_ids = list(comp.token_ids)
-                if len(comp_ids) < 32:
-                    continue
                 input_ids = prompt_ids + comp_ids
                 loss_mask = [False] * len(prompt_ids) + [True] * len(comp_ids)
                 text = comp.text
+                has_think_close = "</think>" in text
                 thinking, answer = "", text
-                if "</think>" in text:
+                if has_think_close:
                     parts = text.split("</think>", 1)
                     thinking = parts[0].replace("<think>", "").strip()
                     answer = parts[1].strip()
+                else:
+                    thinking = text.replace("<think>", "").strip()
+                    answer = ""
+                finish_reason = str(comp.finish_reason or "unknown")
+                if finish_reason == "stop":
+                    total_stop += 1
+                    shard_stop_cnt += 1
+                else:
+                    total_trunc += 1
+
                 rec = {
                     "id": item["id"],
                     "source": item["source"],
                     "model": args.model_id,
-                    "temperature": sp.temperature,
+                    "temperature": temp,
+                    "finish_reason": finish_reason,
+                    "has_think_close": has_think_close,
                     "prompt": item["prompt"],
                     "thinking": thinking,
                     "answer": answer,
@@ -252,32 +410,49 @@ def main() -> None:
                     "n_prompt_tokens": len(prompt_ids),
                     "n_comp_tokens": len(comp_ids),
                 }
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                shard_buf.append(rec)
                 shard_gen_toks += len(comp_ids)
-                kept += 1
+                total_saved += 1
+                if len(shard_buf) >= args.shard_size:
+                    _flush_shard(force=False)
 
-        total_rows += kept
-        total_gen_tokens += shard_gen_toks
-        tps = shard_gen_toks / dt
-        print(
-            f"[shard {si:04d}/{n_shards}] kept={kept}/{len(batch_items)} "
-            f"gen_tok={shard_gen_toks/1e3:.1f}K in {dt:.1f}s ({tps:.0f} tok/s) "
-            f"| total={total_rows} rows, {total_gen_tokens/1e6:.2f}M gen tok",
-            flush=True,
-        )
-        ok = rclone_copy(shard_path, args.gdrive_dest)
-        if not ok:
-            raise RuntimeError(f"Failed to upload {shard_name} to {args.gdrive_dest}")
-        # Free local Colab SSD after verified Drive upload
-        shard_path.unlink(missing_ok=True)
+        now = time.time()
+        if now - t_last_log >= args.log_interval_sec:
+            w_dt = max(now - t_last_log, 1e-6)
+            w_tps = window_gen_tokens / w_dt
+            avg_tps = total_gen_tokens / max(now - t_start, 1e-6)
+            vram_now = query_gpu_vram_gb()
+            fin_this_run = total_stop + total_trunc
+            stop_pct = (100.0 * total_stop / fin_this_run) if fin_this_run else 100.0
+            print(
+                f"[progress] done={total_saved}/{total_prompts} active={len(in_flight)} "
+                f"gen_tok={total_gen_tokens/1e6:.2f}M (+{window_gen_tokens/1e3:.1f}K/{w_dt:.0f}s, "
+                f"{w_tps:.0f} tok/s, avg={avg_tps:.0f} tok/s) vram={vram_now:.1f}GB "
+                f"stop={stop_pct:.1f}% ({total_stop}/{fin_this_run}) elapsed={now - t_start:.0f}s",
+                flush=True,
+            )
+            window_gen_tokens = 0
+            t_last_log = now
+
+    _flush_shard(force=True)
+    for fut in upload_futures:
+        if not fut.result():
+            raise RuntimeError("Final Google Drive upload failed!")
+    upload_pool.shutdown(wait=True)
 
     manifest = {
         "status": "done",
         "model": args.model_id,
         "quantization": args.quantization,
-        "num_prompts_requested": len(pool),
-        "n_shards": n_shards,
-        "total_rows_this_run": total_rows,
+        "kv_cache_dtype": args.kv_cache_dtype,
+        "max_tokens": args.max_tokens,
+        "max_model_len": args.max_model_len,
+        "max_num_seqs": args.max_num_seqs,
+        "filter": "none_save_all",
+        "num_prompts_requested": total_prompts,
+        "total_saved": total_saved,
+        "total_stop_this_run": total_stop,
+        "total_trunc_this_run": total_trunc,
         "total_gen_tokens_this_run": total_gen_tokens,
         "elapsed_sec": round(time.time() - t_start, 1),
         "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

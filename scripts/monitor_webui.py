@@ -367,12 +367,12 @@ def render_html(token: str) -> str:
       </div>
 
       <div class="kpi-grid">
-        <div class="kpi"><div class="kpi-label">Loss (LK+D-PACE)</div><div class="kpi-val" id="loss">-</div></div>
-        <div class="kpi"><div class="kpi-label">平均受理長 τ</div><div class="kpi-val ok" id="tau">-</div></div>
-        <div class="kpi"><div class="kpi-label">Best Val τ</div><div class="kpi-val" id="bestTau">-</div></div>
-        <div class="kpi"><div class="kpi-label">速度 (tok/s)</div><div class="kpi-val" id="tps">-</div></div>
-        <div class="kpi"><div class="kpi-label">VRAM (GB)</div><div class="kpi-val" id="vram">-</div></div>
-        <div class="kpi"><div class="kpi-label">経過時間</div><div class="kpi-val" id="elapsed">-</div></div>
+        <div class="kpi"><div class="kpi-label" id="lblLoss">Loss (LK+D-PACE)</div><div class="kpi-val" id="loss">-</div></div>
+        <div class="kpi"><div class="kpi-label" id="lblTau">平均受理長 τ</div><div class="kpi-val ok" id="tau">-</div></div>
+        <div class="kpi"><div class="kpi-label" id="lblBestTau">Best Val τ</div><div class="kpi-val" id="bestTau">-</div></div>
+        <div class="kpi"><div class="kpi-label" id="lblTps">速度 (tok/s)</div><div class="kpi-val" id="tps">-</div></div>
+        <div class="kpi"><div class="kpi-label" id="lblVram">VRAM (GB)</div><div class="kpi-val" id="vram">-</div></div>
+        <div class="kpi"><div class="kpi-label" id="lblElapsed">経過時間</div><div class="kpi-val" id="elapsed">-</div></div>
       </div>
 
       <div class="card">
@@ -931,10 +931,21 @@ async function refresh() {{
     }}
     document.getElementById('etaText').textContent = `残り目安: ${{eta}}`;
 
-    document.getElementById('loss').textContent = cur.loss !== undefined ? cur.loss.toFixed(4) : '-';
-    document.getElementById('tau').textContent = cur.mean_tau !== undefined ? cur.mean_tau.toFixed(3) : '-';
-    const bestEval = evals.length ? Math.max(...evals.map(e => e.mean_tau || 0)) : (last.best_tau ?? null);
-    document.getElementById('bestTau').textContent = bestEval ? bestEval.toFixed(3) : '-';
+    const isGenMode = (data.meta && data.meta.mode === 'ja_think_vllm_gen');
+    document.getElementById('lblLoss').textContent = isGenMode ? '上限到達率 (%)' : 'Loss (LK+D-PACE)';
+    document.getElementById('lblTau').textContent = isGenMode ? '自然終了率 (%)' : '平均受理長 τ';
+    document.getElementById('lblBestTau').textContent = isGenMode ? '累計生成 (M tok)' : 'Best Val τ';
+    document.getElementById('lblTps').textContent = isGenMode ? '生成速度 (tok/s)' : '速度 (tok/s)';
+    if (isGenMode) {{
+      document.getElementById('loss').textContent = cur.loss !== undefined ? (cur.loss * 100).toFixed(1) + '%' : '-';
+      document.getElementById('tau').textContent = cur.mean_tau !== undefined ? (cur.mean_tau * 100).toFixed(1) + '%' : '-';
+      document.getElementById('bestTau').textContent = cur.total_teacher_m_tok !== undefined ? cur.total_teacher_m_tok.toFixed(2) + 'M' : '-';
+    }} else {{
+      document.getElementById('loss').textContent = cur.loss !== undefined ? cur.loss.toFixed(4) : '-';
+      document.getElementById('tau').textContent = cur.mean_tau !== undefined ? cur.mean_tau.toFixed(3) : '-';
+      const bestEval = evals.length ? Math.max(...evals.map(e => e.mean_tau || 0)) : (last.best_tau ?? null);
+      document.getElementById('bestTau').textContent = bestEval ? bestEval.toFixed(3) : '-';
+    }}
     document.getElementById('tps').textContent = cur.tok_per_sec !== undefined ? cur.tok_per_sec.toFixed(0) : '-';
     document.getElementById('vram').textContent = cur.vram_gb !== undefined ? cur.vram_gb.toFixed(1) : '-';
     document.getElementById('elapsed').textContent = fmtSec(last.elapsed_sec ?? cur.elapsed_sec);
@@ -980,8 +991,16 @@ def discover_runs(runs_root: Path, extra_run: Path | None) -> dict[str, Path]:
     found: dict[str, Path] = {}
     if extra_run is not None:
         found[extra_run.name] = extra_run
+    def _run_mtime(d: Path) -> float:
+        mt = d.stat().st_mtime
+        for fn in ("train.log", "metrics.jsonl", "launch.log", "run_meta.json"):
+            fp = d / fn
+            if fp.exists():
+                mt = max(mt, fp.stat().st_mtime)
+        return mt
+
     if runs_root.exists():
-        for d in sorted(runs_root.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+        for d in sorted(runs_root.iterdir(), key=_run_mtime, reverse=True):
             if d.is_dir() and ((d / "metrics.jsonl").exists() or (d / "run_meta.json").exists() or (d / "train.log").exists()):
                 found[d.name] = d
     return found
@@ -1299,12 +1318,64 @@ def main() -> None:
                         log_tail = "\n".join(lines[-120:])
                         if not rows:
                             full_txt = "\n".join(lines)
-                            if "[prompts]" in full_txt or "[vllm]" in full_txt or "[shard " in full_txt:
+                            if "[prompts]" in full_txt or "[vllm]" in full_txt or "[shard " in full_txt or "[progress]" in full_txt:
                                 import re as _re
-                                _m_gen = _re.search(r"\[gen\] model=(\S+) quant=(\S+) prompts=(\d+) shards=(\d+)", full_txt)
-                                _total_sh = int(_m_gen.group(4)) if _m_gen else 60
+                                _m_gen = _re.search(r"\[gen\] model=(\S+) quant=(\S+)(?: kv=(\S+))? prompts=(\d+)", full_txt)
+                                _total_prompts = int(_m_gen.group(4)) if _m_gen else 30000
+                                _m_vload = _re.search(r"\[vllm\] loaded .+ vram=([0-9.]+)GB", full_txt)
+                                _last_vram = float(_m_vload.group(1)) if _m_vload else None
                                 _cum_sec = 0.0
                                 for _ln in lines:
+                                    _mp = _re.search(
+                                        r"\[progress\] done=(\d+)/(\d+) active=(\d+) gen_tok=([0-9.]+)M \([^,]+, ([0-9.]+) tok/s, avg=([0-9.]+) tok/s\) vram=([0-9.]+)GB stop=([0-9.]+)% \(\d+/\d+\) elapsed=([0-9.]+)s",
+                                        _ln,
+                                    )
+                                    if _mp:
+                                        _done, _totp = int(_mp.group(1)), int(_mp.group(2))
+                                        _tot_m = float(_mp.group(4))
+                                        _tps = float(_mp.group(5))
+                                        _vram = float(_mp.group(7))
+                                        _stop_r = float(_mp.group(8)) / 100.0
+                                        _el = float(_mp.group(9))
+                                        _last_vram = _vram
+                                        rows.append({
+                                            "phase": "train",
+                                            "step": _done,
+                                            "total_steps": _totp,
+                                            "tok_per_sec": round(_tps, 1),
+                                            "teacher_tok_per_sec": round(_tps, 1),
+                                            "total_teacher_m_tok": _tot_m,
+                                            "mean_tau": round(_stop_r, 4),
+                                            "loss": round(1.0 - _stop_r, 4),
+                                            "vram_gb": round(_vram, 1),
+                                            "elapsed_sec": round(_el, 1),
+                                        })
+                                        continue
+                                    _ms_new = _re.search(
+                                        r"\[shard (\d+)/(\d+)\] saved=(\d+)/(\d+) stop=(\d+)/(\d+) gen_tok=([0-9.]+)K in ([0-9.]+)s \(([0-9.]+) tok/s\) vram=([0-9.]+)GB \| total=(\d+)/(\d+) rows, ([0-9.]+)M gen tok",
+                                        _ln,
+                                    )
+                                    if _ms_new:
+                                        _stop_c, _bsz = int(_ms_new.group(5)), int(_ms_new.group(6))
+                                        _dt, _tps = float(_ms_new.group(8)), float(_ms_new.group(9))
+                                        _vram = float(_ms_new.group(10))
+                                        _done, _totp = int(_ms_new.group(11)), int(_ms_new.group(12))
+                                        _tot_m = float(_ms_new.group(13))
+                                        _last_vram = _vram
+                                        _cum_sec += _dt
+                                        rows.append({
+                                            "phase": "train",
+                                            "step": _done,
+                                            "total_steps": _totp,
+                                            "tok_per_sec": round(_tps, 1),
+                                            "teacher_tok_per_sec": round(_tps, 1),
+                                            "total_teacher_m_tok": _tot_m,
+                                            "mean_tau": round(_stop_c / max(1, _bsz), 4),
+                                            "loss": round(1.0 - _stop_c / max(1, _bsz), 4),
+                                            "vram_gb": round(_vram, 1),
+                                            "elapsed_sec": round(_cum_sec, 1),
+                                        })
+                                        continue
                                     _ms = _re.search(
                                         r"\[shard (\d+)/(\d+)\] kept=(\d+)/(\d+) gen_tok=([0-9.]+)K in ([0-9.]+)s \(([0-9.]+) tok/s\) \| total=(\d+) rows, ([0-9.]+)M gen tok",
                                         _ln,
@@ -1326,15 +1397,24 @@ def main() -> None:
                                             "loss": round(1.0 - _kept / max(1, _bsz), 4),
                                             "elapsed_sec": round(_cum_sec, 1),
                                         })
+                                if not rows and _last_vram is not None:
+                                    rows.append({
+                                        "phase": "train",
+                                        "step": 0,
+                                        "total_steps": _total_prompts,
+                                        "vram_gb": round(_last_vram, 1),
+                                        "elapsed_sec": 0.0,
+                                    })
                                 if not meta:
+                                    _qtag = f"{_m_gen.group(2).upper()}" + (f"/{_m_gen.group(3).upper()}-KV" if (_m_gen and _m_gen.group(3)) else "") if _m_gen else "FP8/FP8-KV"
                                     meta = {
                                         "mode": "ja_think_vllm_gen",
-                                        "model_id": f"{_m_gen.group(1)} ({_m_gen.group(2).upper()})" if _m_gen else "Qwen/Qwen3.8-27B (FP8)",
-                                        "total_steps": _total_sh,
+                                        "model_id": f"{_m_gen.group(1)} ({_qtag})" if _m_gen else "Qwen/Qwen3.8-27B (FP8/FP8-KV)",
+                                        "total_steps": _total_prompts,
                                     }
                                 if "[gen] ALL DONE" in full_txt:
                                     phase_override = "生成完了"
-                                elif rows:
+                                elif rows or "[vllm] loaded " in full_txt:
                                     phase_override = "データ生成中"
                                 else:
                                     phase_override = "vLLM起動中"
