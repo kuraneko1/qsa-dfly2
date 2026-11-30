@@ -503,12 +503,19 @@ def train_online(args: argparse.Namespace) -> None:
             opt.zero_grad(set_to_none=True)
             accum_loss = 0.0
             step_teacher_toks = 0
+            t_teacher_sum = 0.0
+            t_draft_sum = 0.0
             last_dh, last_th = None, None
 
             for _ in range(args.seqs_per_step):
                 seq_cpu = stream.next_seq()
                 step_teacher_toks += int(seq_cpu.shape[0])
+                _tt0 = time.time()
                 sample_gpu = run_teacher_on_gpu(seq_cpu)
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                t_teacher_sum += time.time() - _tt0
+                _td0 = time.time()
                 seq_len = int(sample_gpu["input_ids"].shape[0])
                 lo = min(64, max(8, seq_len // 8))
                 hi = seq_len - cfg.gamma - 2
@@ -531,6 +538,9 @@ def train_online(args: argparse.Namespace) -> None:
                     accum_loss += loss.item()
                     if c_idx == n_chunks_per_seq - 1:
                         last_dh, last_th = draft_h.detach(), teacher_h
+                if device.type == "cuda":
+                    torch.cuda.synchronize()
+                t_draft_sum += time.time() - _td0
                 del sample_gpu
 
             torch.nn.utils.clip_grad_norm_(raw_drafter.parameters(), 1.0)
@@ -566,7 +576,7 @@ def train_online(args: argparse.Namespace) -> None:
             print(
                 f"[step {step:05d}/{args.steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} "
                 f"slots={rec['slot_acc']} draft_tok/s={rec['tok_per_sec']:.0f} "
-                f"teacher_tok/s={rec['teacher_tok_per_sec']:.0f} seen={rec['total_teacher_m_tok']:.2f}M "
+                f"teacher_tok/s={rec['teacher_tok_per_sec']:.0f} (t_T={t_teacher_sum:.2f}s t_D={t_draft_sum:.2f}s) seen={rec['total_teacher_m_tok']:.2f}M "
                 f"vram={vram_gb:.1f}GB",
                 flush=True,
             )
