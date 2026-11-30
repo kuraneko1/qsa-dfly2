@@ -410,6 +410,27 @@ class DFly2Drafter(nn.Module):
             h = layer(h, ctx_ks[i], ctx_vs[i], cos_blk, sin_blk, vmask)
         return h
 
+    def forward(
+        self,
+        anchor_emb: torch.Tensor,
+        last_hidden: torch.Tensor | None,
+        ctx_ks: Sequence[torch.Tensor],
+        ctx_vs: Sequence[torch.Tensor],
+        cos_blk: torch.Tensor,
+        sin_blk: torch.Tensor,
+        ctx_valid_masks: Sequence[torch.Tensor | None] | None = None,
+        prev_embs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Full compiled entry point: forward_block + parallel hidden correction."""
+        h_blk = self.forward_block(anchor_emb, last_hidden, ctx_ks, ctx_vs, cos_blk, sin_blk, ctx_valid_masks)
+        if prev_embs is not None and self.correction is not None:
+            last_vmask = None if ctx_valid_masks is None else ctx_valid_masks[-1]
+            return self.correction.forward_parallel(
+                h_blk, prev_embs, cos_blk, sin_blk,
+                ctx_k=ctx_ks[-1], ctx_v=ctx_vs[-1], ctx_valid_mask=last_vmask,
+            )
+        return h_blk[:, 1:]
+
 
 def dpace_position_weights(
     slot_probs: torch.Tensor, alpha: float = 0.5

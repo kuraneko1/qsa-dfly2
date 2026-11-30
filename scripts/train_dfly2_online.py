@@ -385,43 +385,62 @@ def train_online(args: argparse.Namespace) -> None:
             v = module.v_proj(hidden_states).view(b, l, -1, module.head_dim).transpose(1, 2)
             rope_d = min(cfg.rope_dim, cos.shape[-1])
             k = apply_partial_rope(k, cos[:, None, :, :rope_d].to(k.dtype), sin[:, None, :, :rope_d].to(k.dtype), rope_d)
-            captured_k[layer_idx] = k[0].detach().to(dtype)
-            captured_v[layer_idx] = v[0].detach().to(dtype)
+            captured_k[layer_idx] = k.detach().to(dtype)
+            captured_v[layer_idx] = v.detach().to(dtype)
 
             indexer = module._qsa_indexer
             scores, _ = indexer(hidden_states.float(), cos[0].float(), sin[0].float())
             nb = scores.shape[-1]
             kb = min(nb, args.top_k_blocks)
             if kb > 0:
-                captured_top[layer_idx] = scores.topk(kb, dim=-1).indices[0].to(torch.int32)
+                captured_top[layer_idx] = scores.topk(kb, dim=-1).indices.to(torch.int32)
             else:
-                captured_top[layer_idx] = torch.zeros(l, 1, dtype=torch.int32, device=hidden_states.device)
+                captured_top[layer_idx] = torch.zeros(b, l, 1, dtype=torch.int32, device=hidden_states.device)
 
         return _hook
 
     def last_layer_hook(module, hook_args, output):
         h = output[0] if isinstance(output, tuple) else output
-        captured_last_h.append(h[0].detach().to(dtype))
+        captured_last_h.append(h.detach().to(dtype))
 
     for il in cfg.paired_layers:
         lm.layers[il].self_attn.register_forward_pre_hook(make_qsa_pre_hook(il), with_kwargs=True)
     lm.layers[-1].register_forward_hook(last_layer_hook)
 
     @torch.no_grad()
+    def run_teacher_batch_on_gpu(seqs_cpu: list[torch.Tensor]) -> list[dict]:
+        """Run 27B Teacher on a batch of equal-length sequences (B=2 halves weight HBM reads!)."""
+        if len(seqs_cpu) == 1 or len({int(s.shape[0]) for s in seqs_cpu}) > 1:
+            out_list = []
+            for s in seqs_cpu:
+                inp = s.to(device, non_blocking=True)
+                captured_top.clear(); captured_k.clear(); captured_v.clear(); captured_last_h.clear()
+                _ = model(input_ids=inp.unsqueeze(0), use_cache=False, logits_to_keep=1)
+                out_list.append({
+                    "input_ids": inp,
+                    "last_hidden": captured_last_h[0][0],
+                    "ks": [captured_k[il][0] for il in cfg.paired_layers],
+                    "vs": [captured_v[il][0] for il in cfg.paired_layers],
+                    "tops": [captured_top[il][0] for il in cfg.paired_layers],
+                })
+            return out_list
+        batch_ids = torch.stack(seqs_cpu, dim=0).to(device, non_blocking=True)
+        captured_top.clear(); captured_k.clear(); captured_v.clear(); captured_last_h.clear()
+        _ = model(input_ids=batch_ids, use_cache=False, logits_to_keep=1)
+        out_list = []
+        for bi in range(len(seqs_cpu)):
+            out_list.append({
+                "input_ids": batch_ids[bi],
+                "last_hidden": captured_last_h[0][bi],
+                "ks": [captured_k[il][bi] for il in cfg.paired_layers],
+                "vs": [captured_v[il][bi] for il in cfg.paired_layers],
+                "tops": [captured_top[il][bi] for il in cfg.paired_layers],
+            })
+        return out_list
+
+    @torch.no_grad()
     def run_teacher_on_gpu(seq_ids_cpu: torch.Tensor) -> dict:
-        input_ids = seq_ids_cpu.to(device, non_blocking=True)
-        captured_top.clear()
-        captured_k.clear()
-        captured_v.clear()
-        captured_last_h.clear()
-        _ = model(input_ids=input_ids.unsqueeze(0), use_cache=False, logits_to_keep=1)
-        return {
-            "input_ids": input_ids,
-            "last_hidden": captured_last_h[0],
-            "ks": [captured_k[il] for il in cfg.paired_layers],
-            "vs": [captured_v[il] for il in cfg.paired_layers],
-            "tops": [captured_top[il] for il in cfg.paired_layers],
-        }
+        return run_teacher_batch_on_gpu([seq_ids_cpu])[0]
 
     # 4. Stratified 4-Domain Token Stream + Balanced Fixed Val Set (val_per_domain each)
     stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6)
@@ -479,16 +498,9 @@ def train_online(args: argparse.Namespace) -> None:
         cos_blk = cos_blk.unsqueeze(1).to(dtype)
         sin_blk = sin_blk.unsqueeze(1).to(dtype)
 
-        h_blk = drafter.forward_block(anchor_emb, h_prev, ctx_ks, ctx_vs, cos_blk, sin_blk, ctx_masks)
-
         prev_pos = anchors.unsqueeze(1) + torch.arange(0, cfg.gamma, device=device).unsqueeze(0)
         prev_embs = F.embedding(input_ids[prev_pos], emb_w)
-        if raw_drafter.correction is not None:
-            draft_h = drafter.correction.forward_parallel(
-                h_blk, prev_embs, cos_blk, sin_blk, ctx_k=ctx_ks[-1], ctx_v=ctx_vs[-1], ctx_valid_mask=ctx_masks[-1]
-            )
-        else:
-            draft_h = h_blk[:, 1:]
+        draft_h = drafter(anchor_emb, h_prev, ctx_ks, ctx_vs, cos_blk, sin_blk, ctx_masks, prev_embs)
 
         teacher_h = last_hidden[prev_pos]
         target_ids = input_ids[prev_pos + 1]
@@ -529,49 +541,74 @@ def train_online(args: argparse.Namespace) -> None:
             step_dom_taus: dict[str, float] = {}
             step_slots_list: list[list[float]] = []
 
-            for dom in DOMAINS:
-                seq_cpu = stream.next_seq(dom)
-                step_teacher_toks += int(seq_cpu.shape[0])
-                _tt0 = time.time()
-                sample_gpu = run_teacher_on_gpu(seq_cpu)
-                if device.type == "cuda":
-                    torch.cuda.synchronize()
-                t_teacher_sum += time.time() - _tt0
+            tb = max(1, min(len(DOMAINS), args.teacher_batch))
+            t_ev_pairs: list[tuple] = []
+            d_ev_pairs: list[tuple] = []
+            for gi in range(0, len(DOMAINS), tb):
+                dom_grp = DOMAINS[gi : gi + tb]
+                seqs_grp = [stream.next_seq(d) for d in dom_grp]
+                for s in seqs_grp:
+                    step_teacher_toks += int(s.shape[0])
 
-                _td0 = time.time()
-                seq_len = int(sample_gpu["input_ids"].shape[0])
-                lo = min(64, max(8, seq_len // 8))
-                hi = seq_len - cfg.gamma - 2
-                dom_dh, dom_th = None, None
-                for c_idx in range(n_chunks_per_seq):
-                    anchors = torch.randint(lo, hi, (args.anchor_batch,), device=device)
-                    draft_h, teacher_h, target_ids = forward_anchors(sample_gpu, anchors, is_eval=False)
-                    loss = fast_chunked_lk_dpace_loss(
-                        draft_h,
-                        teacher_h,
-                        head_w,
-                        target_norm=target_norm,
-                        target_ids=target_ids,
-                        chunk_blocks=args.chunk_blocks,
-                        dpace_alpha=0.5,
-                        loss_mode=args.loss_mode,
-                        topk=args.topk,
-                    ) / total_micro
-                    loss.backward()
-                    accum_loss += loss.item()
-                    if is_tau_step and c_idx == n_chunks_per_seq - 1:
-                        dom_dh, dom_th = draft_h.detach(), teacher_h
-                if is_tau_step and dom_dh is not None:
-                    dtau, dslots = compute_slot_acceptance_metrics(dom_dh[:32], dom_th[:32], head_w, target_norm)
-                    step_dom_taus[dom] = round(dtau, 4)
-                    step_slots_list.append(dslots)
                 if device.type == "cuda":
-                    torch.cuda.synchronize()
-                t_draft_sum += time.time() - _td0
-                del sample_gpu
+                    ev_t0 = torch.cuda.Event(enable_timing=True)
+                    ev_t1 = torch.cuda.Event(enable_timing=True)
+                    ev_t0.record()
+                else:
+                    _tt0 = time.time()
+                samples_grp = run_teacher_batch_on_gpu(seqs_grp)
+                if device.type == "cuda":
+                    ev_t1.record()
+                    t_ev_pairs.append((ev_t0, ev_t1))
+                else:
+                    t_teacher_sum += time.time() - _tt0
+
+                if device.type == "cuda":
+                    ev_d0 = torch.cuda.Event(enable_timing=True)
+                    ev_d1 = torch.cuda.Event(enable_timing=True)
+                    ev_d0.record()
+                else:
+                    _td0 = time.time()
+                for dom, sample_gpu in zip(dom_grp, samples_grp):
+                    seq_len = int(sample_gpu["input_ids"].shape[0])
+                    lo = min(64, max(8, seq_len // 8))
+                    hi = seq_len - cfg.gamma - 2
+                    dom_dh, dom_th = None, None
+                    for c_idx in range(n_chunks_per_seq):
+                        anchors = torch.randint(lo, hi, (args.anchor_batch,), device=device)
+                        draft_h, teacher_h, target_ids = forward_anchors(sample_gpu, anchors, is_eval=False)
+                        loss = fast_chunked_lk_dpace_loss(
+                            draft_h,
+                            teacher_h,
+                            head_w,
+                            target_norm=target_norm,
+                            target_ids=target_ids,
+                            chunk_blocks=args.chunk_blocks,
+                            dpace_alpha=0.5,
+                            loss_mode=args.loss_mode,
+                            topk=args.topk,
+                        ) / total_micro
+                        loss.backward()
+                        accum_loss += loss.item()
+                        if is_tau_step and c_idx == n_chunks_per_seq - 1:
+                            dom_dh, dom_th = draft_h.detach(), teacher_h
+                    if is_tau_step and dom_dh is not None:
+                        dtau, dslots = compute_slot_acceptance_metrics(dom_dh[:32], dom_th[:32], head_w, target_norm)
+                        step_dom_taus[dom] = round(dtau, 4)
+                        step_slots_list.append(dslots)
+                if device.type == "cuda":
+                    ev_d1.record()
+                    d_ev_pairs.append((ev_d0, ev_d1))
+                else:
+                    t_draft_sum += time.time() - _td0
+                del samples_grp
 
             torch.nn.utils.clip_grad_norm_(raw_drafter.parameters(), 1.0)
             opt.step()
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+                t_teacher_sum = sum(e0.elapsed_time(e1) for e0, e1 in t_ev_pairs) / 1000.0
+                t_draft_sum = sum(e0.elapsed_time(e1) for e0, e1 in d_ev_pairs) / 1000.0
 
             total_teacher_tokens += step_teacher_toks
             step_draft_toks = total_micro * args.anchor_batch * cfg.gamma
@@ -719,6 +756,7 @@ def main() -> None:
     p.add_argument("--steps", type=int, default=650)
     p.add_argument("--anchors-per-seq", type=int, default=512)
     p.add_argument("--anchor-batch", type=int, default=128)
+    p.add_argument("--teacher-batch", type=int, default=2, help="Teacher batch size per forward (2 halves 27B weight HBM reads)")
     p.add_argument("--chunk-blocks", type=int, default=64)
     p.add_argument("--loss-mode", choices=["exact", "topk"], default="topk")
     p.add_argument("--topk", type=int, default=128)

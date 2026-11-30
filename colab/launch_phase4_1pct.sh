@@ -19,6 +19,7 @@ SEQ_LEN="${SEQ_LEN:-8192}"
 MAX_POS_OFFSET="${MAX_POS_OFFSET:-262144}"
 ANCHORS_PER_SEQ="${ANCHORS_PER_SEQ:-512}"
 ANCHOR_BATCH="${ANCHOR_BATCH:-128}"
+TEACHER_BATCH="${TEACHER_BATCH:-2}"
 CHUNK_BLOCKS="${CHUNK_BLOCKS:-64}"
 LOSS_MODE="${LOSS_MODE:-topk}"          # "topk" (fast) or "exact"
 TOPK="${TOPK:-128}"
@@ -173,7 +174,7 @@ cmd = [
     "--max-pos-offset", "${MAX_POS_OFFSET}",
     "--steps", "${STEPS}",
     "--anchors-per-seq", "${ANCHORS_PER_SEQ}",
-    "--anchor-batch", "${ANCHOR_BATCH}",
+    "--anchor-batch", "${ANCHOR_BATCH}", "--teacher-batch", "${TEACHER_BATCH}",
     "--chunk-blocks", "${CHUNK_BLOCKS}",
     "--loss-mode", "${LOSS_MODE}",
     "--topk", "${TOPK}",
