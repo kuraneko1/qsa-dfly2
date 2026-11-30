@@ -169,6 +169,22 @@ def render_html(token: str) -> str:
     letter-spacing: 0.02em; text-transform: uppercase;
   }}
   .phase-pill.train {{ color: var(--ok); border-color: rgba(52,211,153,0.28); background: rgba(52,211,153,0.08); }}
+  .queue-bar {{
+    display: none; align-items: center; justify-content: space-between; gap: 12px;
+    margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+    background: var(--surface-2); border: 1px solid var(--border);
+  }}
+  .queue-bar.show {{ display: flex; }}
+  .queue-left {{ display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--text-2); }}
+  .queue-left strong {{ color: var(--text-1); font-size: 13px; font-variant-numeric: tabular-nums; }}
+  .ring-wrap {{ position: relative; width: 38px; height: 38px; flex: 0 0 38px; }}
+  .ring-wrap svg {{ width: 38px; height: 38px; transform: rotate(-90deg); }}
+  .ring-bg {{ fill: none; stroke: rgba(255,255,255,0.12); stroke-width: 3; }}
+  .ring-fg {{ fill: none; stroke: var(--text-1); stroke-width: 3; stroke-linecap: round; transition: stroke-dashoffset 0.15s linear; }}
+  .ring-txt {{
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 10px; font-weight: 600; color: var(--text-1); font-variant-numeric: tabular-nums;
+  }}
   .phase-pill.stopping, .phase-pill.stop_requested {{ color: var(--warn); border-color: rgba(245,158,11,0.3); background: rgba(245,158,11,0.08); }}
 
   main {{
@@ -335,6 +351,19 @@ def render_html(token: str) -> str:
           <span id="etaText">残り目安: -</span>
         </div>
         <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
+        <div class="queue-bar" id="queueBar">
+          <div class="queue-left">
+            <strong id="queueElapsed">キュー経過: 00:00:00</strong>
+            <span id="queueDetail">GPU問い合わせ待機中...</span>
+          </div>
+          <div class="ring-wrap" title="3秒ポーリング周期">
+            <svg viewBox="0 0 36 36">
+              <circle class="ring-bg" cx="18" cy="18" r="15"></circle>
+              <circle class="ring-fg" id="pollRing" cx="18" cy="18" r="15" stroke-dasharray="94.25" stroke-dashoffset="0"></circle>
+            </svg>
+            <div class="ring-txt" id="pollRingTxt">3.0s</div>
+          </div>
+        </div>
       </div>
 
       <div class="kpi-grid">
@@ -517,6 +546,41 @@ if (urlToken) localStorage.setItem('dfly2_token', urlToken);
 const TOKEN = urlToken || localStorage.getItem('dfly2_token') || '{token}';
 let selectedRun = new URLSearchParams(location.search).get('run') || '';
 let swReg = null;
+let qStartTs = 0, qLastReqTs = 0, qRound = 0, qLastGpu = '', qActive = false;
+let lastPollMs = Date.now();
+const POLL_MS = 3000;
+function fmtHMS(sec) {{
+  sec = Math.max(0, Math.floor(sec));
+  const h = String(Math.floor(sec / 3600)).padStart(2, '0');
+  const m = String(Math.floor((sec % 3600) / 60)).padStart(2, '0');
+  const s = String(sec % 60).padStart(2, '0');
+  return `${{h}}:${{m}}:${{s}}`;
+}}
+setInterval(() => {{
+  const nowMs = Date.now();
+  const frac = Math.min(1, ((nowMs - lastPollMs) % POLL_MS) / POLL_MS);
+  const rem = Math.max(0, (POLL_MS - ((nowMs - lastPollMs) % POLL_MS)) / 1000);
+  const ring = document.getElementById('pollRing');
+  const rtxt = document.getElementById('pollRingTxt');
+  if (ring) ring.style.strokeDashoffset = (94.25 * (1 - frac)).toFixed(2);
+  if (rtxt) rtxt.textContent = rem.toFixed(1) + 's';
+  if (qActive && qStartTs > 0) {{
+    const nowS = nowMs / 1000;
+    const el = fmtHMS(nowS - qStartTs);
+    const qEl = document.getElementById('queueElapsed');
+    if (qEl) qEl.textContent = `キュー経過: ${{el}}`;
+    const elKpi = document.getElementById('elapsed');
+    if (elKpi && (elKpi.textContent === '-' || elKpi.dataset.mode === 'queue')) {{
+      elKpi.textContent = el;
+      elKpi.dataset.mode = 'queue';
+    }}
+    const det = document.getElementById('queueDetail');
+    if (det && qLastReqTs > 0) {{
+      const ago = Math.max(0, Math.floor(nowS - qLastReqTs));
+      det.textContent = `Round ${{qRound}} · ${{qLastGpu}} 問い合わせ中 (${{ago}}秒前に送信)`;
+    }}
+  }}
+}}, 200);
 
 function apiUrl(path) {{
   const sep = path.includes('?') ? '&' : '?';
@@ -814,6 +878,19 @@ async function refresh() {{
     const gpuStr = ci.gpu_hw ? `GPU: ${{ci.gpu_hw}}` : '';
     const ccuStr = ci.ccu_balance ? `CCU: ${{ci.ccu_balance}} (${{ci.ccu_rate || '0/hr'}})` : '';
     const hostStr = data.colab_session ? `Colab: ${{data.colab_session}}` : (meta.pid ? `PID: ${{meta.pid}}` : 'local');
+    lastPollMs = Date.now();
+    const qi = data.queue_info || {{}};
+    qActive = (ph === 'GPU確保中' || ph === '起動準備中');
+    qStartTs = qi.start_ts || 0;
+    qLastReqTs = qi.last_req_ts || 0;
+    qRound = qi.round || 0;
+    qLastGpu = qi.last_gpu || '';
+    const qb = document.getElementById('queueBar');
+    if (qb) qb.className = 'queue-bar' + (qActive ? ' show' : '');
+    if (!qActive) {{
+      const elKpi = document.getElementById('elapsed');
+      if (elKpi) elKpi.dataset.mode = 'train';
+    }}
     document.getElementById('runSub').textContent = [hostStr, gpuStr, ccuStr, `lr=${{meta.lr ?? cur.lr ?? '-'}}`].filter(Boolean).join(' · ');
 
     const step = cur.step ?? 0, total = cur.total_steps ?? meta.steps ?? 0;
@@ -917,6 +994,72 @@ def start_colab_poller(session: str, remote_dir: str, local_dir: Path, poll_sec:
 
 
 _COLAB_INFO_CACHE: dict = {"ts": 0.0, "ccu_balance": "", "ccu_rate": "", "gpu_hw": "確保待ち"}
+
+
+from datetime import datetime
+import re
+
+_NOTIFIED_STATE: dict = {"best_step": -1, "err_sig": ""}
+
+
+def parse_launch_log_queue(lines: list[str]) -> dict:
+    start_ts = 0.0
+    last_req_ts = 0.0
+    rnd = 0
+    last_gpu = ""
+    ts_re = re.compile(r"^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2})\]")
+    req_re = re.compile(r"\[Round (\d+)\] Requesting Colab GPU: ([^.]+)")
+    for ln in lines:
+        m_ts = ts_re.search(ln)
+        t_val = 0.0
+        if m_ts:
+            try:
+                t_val = datetime.fromisoformat(m_ts.group(1)).timestamp()
+            except Exception:
+                t_val = 0.0
+        if t_val > 0 and start_ts == 0.0:
+            start_ts = t_val
+        m_req = req_re.search(ln)
+        if m_req:
+            rnd = int(m_req.group(1))
+            last_gpu = m_req.group(2).strip()
+            if t_val > 0:
+                last_req_ts = t_val
+    return {"start_ts": start_ts, "last_req_ts": last_req_ts, "round": rnd, "last_gpu": last_gpu}
+
+
+def check_and_notify_events(run_name: str, rows: list[dict], log_tail: str, token: str) -> None:
+    try:
+        evals = [r for r in rows if r.get("phase") == "eval" and r.get("step", 0) > 0]
+        if evals:
+            ev = evals[-1]
+            st = int(ev.get("step", 0))
+            if st > _NOTIFIED_STATE["best_step"]:
+                if _NOTIFIED_STATE["best_step"] >= 0:
+                    tau = ev.get("mean_tau", ev.get("val_tau", 0.0))
+                    dt = ev.get("domain_tau") or ev.get("domain_val_tau") or {}
+                    dom_s = " ".join(f"{k}={v:.2f}" for k, v in dt.items()) if dt else ""
+                    webpush.broadcast_push(
+                        title=f"{run_name}: Eval Step {st} (チェックポイント更新)",
+                        body=f"val_tau={tau:.3f} {dom_s}".strip(),
+                        event="eval_best",
+                        url=f"/?token={token}",
+                    )
+                _NOTIFIED_STATE["best_step"] = st
+        for pat in ("Traceback (most recent call last)", "CUDA out of memory", "FATAL:", "ERROR:"):
+            if pat in log_tail:
+                sig = f"{run_name}:{pat}:{len(log_tail) // 200}"
+                if _NOTIFIED_STATE["err_sig"] != sig:
+                    _NOTIFIED_STATE["err_sig"] = sig
+                    webpush.broadcast_push(
+                        title=f"{run_name}: エラー/例外を検知",
+                        body=f"ログに '{pat}' を検出しました。WebUIで詳細を確認してください。",
+                        event="train_error",
+                        url=f"/?token={token}",
+                    )
+                break
+    except Exception:
+        pass
 
 
 def get_colab_info(session: str) -> dict:
@@ -1063,25 +1206,37 @@ def main() -> None:
                     lp = rdir / "train.log"
                     llp = rdir / "launch.log"
                     phase_override = ""
+                    queue_info = {}
+                    if llp.exists():
+                        ll_lines = llp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                        queue_info = parse_launch_log_queue(ll_lines)
+                    else:
+                        ll_lines = []
                     if lp.exists() and lp.stat().st_size > 0:
                         lines = lp.read_text(encoding="utf-8", errors="ignore").splitlines()
                         log_tail = "\n".join(lines[-120:])
-                    elif llp.exists():
-                        lines = llp.read_text(encoding="utf-8", errors="ignore").splitlines()
-                        log_tail = "\n".join(lines[-80:])
+                    elif ll_lines:
+                        log_tail = "\n".join(ll_lines[-80:])
                         if not rows:
-                            recent = "\n".join(lines[-10:])
+                            recent = "\n".join(ll_lines[-10:])
                             if "Requesting Colab GPU" in recent or "Creating session" in recent or "retrying" in recent:
                                 phase_override = "GPU確保中"
                             elif "Starting Phase" in recent or "Downloading" in recent or "Setting up" in recent:
                                 phase_override = "起動準備中"
                     stop_req = (rdir / "STOP").exists()
+                    if run_name:
+                        check_and_notify_events(run_name, rows, log_tail, token)
+                else:
+                    phase_override = ""
+                    queue_info = {}
 
                 colab_info = get_colab_info(args.colab_session) if args.colab_session else {}
                 self._send_json(
                     200,
                     {
                         "phase_override": phase_override,
+                        "queue_info": queue_info,
+                        "server_now": time.time(),
                         "colab_info": colab_info,
                         "runs": list(runs.keys()),
                         "run": run_name,

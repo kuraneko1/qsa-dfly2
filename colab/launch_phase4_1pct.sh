@@ -75,6 +75,12 @@ notify() {
 }
 
 notify "train_start" "DFly2 ${RUN_ID} GPU確保キュー開始" "G4→H100→A100 で80GB+ GPUの確保を開始しました"
+_on_unexpected_err() {
+  local rc=$?
+  echo "[$(date -Is)] ERROR: launch_phase4_1pct.sh exited unexpectedly (rc=${rc})"
+  notify "train_error" "DFly2 ${RUN_ID} 異常終了" "ランチャーが終了コード ${rc} で停止しました。ログを確認してください。"
+}
+trap '_on_unexpected_err' ERR
 echo "[$(date -Is)] === Starting Phase 4 launcher (session=${SESSION}, steps=${STEPS}, lr=${LR}) ==="
 
 # 1. Acquire >= 80GB GPU (G4 -> H100 -> A100 --high-mem)
@@ -101,6 +107,7 @@ PYEOF
 )"
     echo "[$(date -Is)] GPU check: ${VRAM_OK}"
     if echo "${VRAM_OK}" | grep -q "OK=1"; then
+      notify "train_start" "DFly2 ${RUN_ID} GPU確保完了" "${VRAM_OK} — コード転送＆セットアップを開始します"
       break
     else
       echo "[$(date -Is)] VRAM < 65GB, releasing and retrying..."
@@ -236,7 +243,13 @@ print(f"ALIVE={int(alive)} DONE={int(done)} PHASE={last_phase} STEP={last_step}"
 PYEOF
 )"
   echo "[$(date -Is)] ${STATUS}"
+  if echo "${STATUS}" | grep -q "ALIVE=0 DONE=0"; then
+    echo "[$(date -Is)] ERROR: train_dfly2_online.py exited before DONE=1!"
+    notify "train_error" "DFly2 ${RUN_ID} 学習プロセス異常停止" "train_dfly2_online.py が完了前に終了しました。Colab VMは保護のため生かしたままです。"
+    exit 1
+  fi
   if echo "${STATUS}" | grep -q "DONE=1"; then
+    notify "train_done" "DFly2 ${RUN_ID} 学習完了・回収開始" "Z170 SATA へのモデル回収とSHA256検証を開始します"
     echo "[$(date -Is)] DONE! Pulling best.safetensors from Google Drive -> Z170 SATA & verifying SHA256..."
     if ssh -o BatchMode=yes "${Z170_HOST}" "set -euo pipefail
       export PATH=\"\$HOME/.local/bin:\$PATH\"
