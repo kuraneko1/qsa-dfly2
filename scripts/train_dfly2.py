@@ -446,6 +446,12 @@ def extract_real_qsa_cache(
         ids = tokenizer.encode(txt, add_special_tokens=True)
         if len(ids) < max(256, seq_len // 2):
             continue
+        out_pt = cache_dir / f"sample_{saved:04d}.pt"
+        if out_pt.exists() and out_pt.stat().st_size > 1_000_000:
+            saved += 1
+            if saved % 50 == 0:
+                print(f"[extract {saved:03d}/{num_samples}] skipped existing cache", flush=True)
+            continue
         ids = ids[:seq_len]
         input_ids = torch.tensor([ids], dtype=torch.long, device="cuda")
 
@@ -533,6 +539,7 @@ def train_from_cache(
     max_pos_offset: int = 0,
     grad_accum: int = 1,
     warmup_steps: int = 20,
+    use_compile: bool = False,
 ) -> None:
     """Stage B: Train DFly2Drafter from SSD cache with checkpoints, best tracking, and manifest."""
     metrics_path = out_dir / "metrics.jsonl"
@@ -569,13 +576,17 @@ def train_from_cache(
         from safetensors.torch import load_file as st_load
         drafter.load_state_dict(st_load(str(init_weights), device=str(device)), strict=True)
         print(f"Warm-started drafter weights from {init_weights}", flush=True)
-    opt = torch.optim.AdamW(drafter.parameters(), lr=lr, weight_decay=0.01)
+    raw_drafter = drafter
+    if use_compile and device.type == "cuda":
+        drafter = torch.compile(drafter, dynamic=True)
+        print("Enabled torch.compile(drafter, dynamic=True)", flush=True)
+    opt = torch.optim.AdamW(raw_drafter.parameters(), lr=lr, weight_decay=0.01, fused=(device.type == "cuda"))
 
     start_step = 0
     best_tau = -1.0
     if resume_ckpt is not None and resume_ckpt.exists():
         state = torch.load(resume_ckpt, map_location=device)
-        drafter.load_state_dict(state["model"])
+        raw_drafter.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         start_step = int(state.get("step", 0))
         best_tau = float(state.get("best_tau", -1.0))
@@ -607,13 +618,51 @@ def train_from_cache(
         n_val = max(1, len(sample_files) // 10)
         val_files, train_files = sample_files[:n_val], sample_files[n_val:]
 
-    def forward_sample(sample_path: Path, is_eval: bool = False):
-        sample = torch.load(sample_path, map_location="cpu")
-        input_ids = sample["input_ids"].to(device)
-        last_hidden = sample["last_hidden"].to(device=device, dtype=dtype)
-        ks = [k.to(device=device, dtype=dtype) for k in sample["ks"]]
-        vs = [v.to(device=device, dtype=dtype) for v in sample["vs"]]
-        tops = [t.to(device) for t in sample["tops"]]
+    import queue, threading
+
+    def _load_and_pin(path: Path):
+        sample = torch.load(path, map_location="cpu")
+        if device.type == "cuda":
+            sample["input_ids"] = sample["input_ids"].pin_memory()
+            sample["last_hidden"] = sample["last_hidden"].pin_memory()
+            sample["ks"] = [k.pin_memory() for k in sample["ks"]]
+            sample["vs"] = [v.pin_memory() for v in sample["vs"]]
+            sample["tops"] = [t.pin_memory() for t in sample["tops"]]
+        return sample
+
+    ga_n = max(1, grad_accum)
+    prefetch_q: "queue.Queue" = queue.Queue(maxsize=6)
+    stop_prefetch = threading.Event()
+
+    def _prefetch_worker():
+        idx_cursor = start_step * ga_n
+        total_micro = steps * ga_n
+        while not stop_prefetch.is_set() and idx_cursor < total_micro:
+            fpath = train_files[idx_cursor % len(train_files)]
+            try:
+                s_obj = _load_and_pin(fpath)
+            except Exception as exc:
+                prefetch_q.put(exc)
+                return
+            while not stop_prefetch.is_set():
+                try:
+                    prefetch_q.put((idx_cursor, s_obj), timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+            idx_cursor += 1
+
+    prefetch_thread = threading.Thread(target=_prefetch_worker, daemon=True)
+    prefetch_thread.start()
+
+    def forward_sample(sample_or_path, is_eval: bool = False):
+        sample = _load_and_pin(sample_or_path) if isinstance(sample_or_path, Path) else sample_or_path
+        nb = device.type == "cuda"
+        input_ids = sample["input_ids"].to(device, non_blocking=nb)
+        last_hidden = sample["last_hidden"].to(device=device, dtype=dtype, non_blocking=nb)
+        ks = [k.to(device=device, dtype=dtype, non_blocking=nb) for k in sample["ks"]]
+        vs = [v.to(device=device, dtype=dtype, non_blocking=nb) for v in sample["vs"]]
+        tops = [t.to(device, non_blocking=nb) for t in sample["tops"]]
 
         seq_len = input_ids.shape[0]
         lo = min(64, max(8, seq_len // 8))
@@ -667,6 +716,7 @@ def train_from_cache(
 
     last_step = start_step
     last_loss = float("nan")
+    last_tau_cached, last_slots_cached = 1.0, [0.0] * cfg.gamma
     try:
         for step in range(start_step + 1, steps + 1):
             if stop_flag.exists():
@@ -692,22 +742,31 @@ def train_from_cache(
             opt.zero_grad(set_to_none=True)
             accum_loss = 0.0
             last_dh, last_th = None, None
-            for ga in range(max(1, grad_accum)):
-                fidx = ((step - 1) * max(1, grad_accum) + ga) % len(train_files)
-                draft_h, teacher_h, target_ids = forward_sample(train_files[fidx], is_eval=False)
+            for ga in range(ga_n):
+                item = prefetch_q.get()
+                if isinstance(item, Exception):
+                    raise item
+                _, s_obj = item
+                draft_h, teacher_h, target_ids = forward_sample(s_obj, is_eval=False)
                 loss = chunked_lk_dpace_loss(
                     draft_h, teacher_h, head_w, target_norm=target_norm, target_ids=target_ids,
                     chunk_blocks=chunk_blocks, dpace_alpha=0.5,
-                ) / max(1, grad_accum)
+                ) / ga_n
                 loss.backward()
                 accum_loss += loss.item()
-                last_dh, last_th = draft_h.detach(), teacher_h
+                if ga == ga_n - 1:
+                    last_dh, last_th = draft_h.detach(), teacher_h
 
-            torch.nn.utils.clip_grad_norm_(drafter.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(raw_drafter.parameters(), 1.0)
             opt.step()
 
-            mean_tau, slot_acc = compute_slot_acceptance_metrics(last_dh, last_th, head_w, target_norm)
             last_loss = accum_loss
+            is_log_step = (step == 1 or step % 5 == 0 or step == steps)
+            if is_log_step:
+                mean_tau, slot_acc = compute_slot_acceptance_metrics(last_dh, last_th, head_w, target_norm)
+                last_tau_cached, last_slots_cached = mean_tau, slot_acc
+            else:
+                mean_tau, slot_acc = last_tau_cached, last_slots_cached
             dt = max(time.time() - st, 1e-6)
             vram_gb = torch.cuda.memory_allocated() / (1024**3) if device.type == "cuda" else 0.0
             rec = {
@@ -718,13 +777,13 @@ def train_from_cache(
                 "mean_tau": round(mean_tau, 4),
                 "slot_acc": slot_acc,
                 "lr": round(cur_lr, 7),
-                "tok_per_sec": round((n_anchors * cfg.gamma * max(1, grad_accum)) / dt, 1),
+                "tok_per_sec": round((n_anchors * cfg.gamma * ga_n) / dt, 1),
                 "vram_gb": round(vram_gb, 2),
                 "elapsed_sec": round(time.time() - t0, 2),
             }
-            append_metric(metrics_path, rec, mirror_dir)
-            if step == 1 or step % 5 == 0 or step == steps:
-                print(f"[step {step:04d}/{steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} slots={rec['slot_acc']} vram={vram_gb:.1f}GB", flush=True)
+            if is_log_step:
+                append_metric(metrics_path, rec, mirror_dir)
+                print(f"[step {step:04d}/{steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} slots={rec['slot_acc']} tok/s={rec['tok_per_sec']:.0f} vram={vram_gb:.1f}GB", flush=True)
 
             if eval_every > 0 and (step % eval_every == 0 or step == steps):
                 drafter.eval()
@@ -743,26 +802,27 @@ def train_from_cache(
                 print(f"[eval {step:04d}] val_tau={val_tau:.4f} (best={best_tau:.4f})", flush=True)
                 if val_tau > best_tau:
                     best_tau = val_tau
-                    best_path = save_weights(drafter.state_dict(), out_dir / "best.safetensors")
+                    best_path = save_weights(raw_drafter.state_dict(), out_dir / "best.safetensors")
                     mirror_file(best_path, mirror_dir)
 
             if save_every > 0 and step % save_every == 0:
-                sp = save_weights(drafter.state_dict(), ckpt_dir / f"step_{step:06d}.safetensors")
+                sp = save_weights(raw_drafter.state_dict(), ckpt_dir / f"step_{step:06d}.safetensors")
                 mirror_file(sp, mirror_dir, f"checkpoints/{sp.name}")
                 resume_path = ckpt_dir / "resume_state.pt"
                 torch.save(
-                    {"model": drafter.state_dict(), "optimizer": opt.state_dict(), "step": step, "best_tau": best_tau},
+                    {"model": raw_drafter.state_dict(), "optimizer": opt.state_dict(), "step": step, "best_tau": best_tau},
                     resume_path,
                 )
                 mirror_file(resume_path, mirror_dir, "checkpoints/resume_state.pt")
                 write_manifest(out_dir, cfg, {"last_step": step, "last_loss": last_loss, "best_tau": best_tau}, mirror_dir)
     finally:
+        stop_prefetch.set()
         # Always save final weights, resume state, and manifest even if interrupted or gracefully stopped
-        final_path = save_weights(drafter.state_dict(), out_dir / "final.safetensors")
+        final_path = save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors")
         mirror_file(final_path, mirror_dir)
         resume_path = ckpt_dir / "resume_state.pt"
         torch.save(
-            {"model": drafter.state_dict(), "optimizer": opt.state_dict(), "step": last_step, "best_tau": best_tau},
+            {"model": raw_drafter.state_dict(), "optimizer": opt.state_dict(), "step": last_step, "best_tau": best_tau},
             resume_path,
         )
         mirror_file(resume_path, mirror_dir, "checkpoints/resume_state.pt")
@@ -836,6 +896,7 @@ def main() -> None:
     parser.add_argument("--skip-offset", type=int, default=0)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--warmup-steps", type=int, default=20)
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile(drafter, dynamic=True) for faster training")
     args = parser.parse_args()
 
     global _HF_REPO_ID, _HF_PREFIX
@@ -883,6 +944,7 @@ def main() -> None:
         max_pos_offset=args.max_pos_offset,
         grad_accum=args.grad_accum,
         warmup_steps=args.warmup_steps,
+        use_compile=args.compile,
     )
 
 
