@@ -61,7 +61,6 @@ from train_dfly2 import (
     compute_slot_acceptance_metrics,
     init_drafter_from_bundle,
     save_weights,
-    set_hf_mirror,
     write_manifest,
 )
 
@@ -225,7 +224,9 @@ def train_online(args: argparse.Namespace) -> None:
         stop_flag.unlink()
 
     if args.hf_repo:
-        set_hf_mirror(args.hf_repo, args.hf_prefix or out_dir.name)
+        import train_dfly2 as _td
+        _td._HF_REPO_ID = args.hf_repo
+        _td._HF_PREFIX = args.hf_prefix or out_dir.name
 
     cfg = DFly2Config()
     t0 = time.time()
