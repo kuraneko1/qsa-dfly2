@@ -802,17 +802,19 @@ async function refresh() {{
     const last = rows.length ? rows[rows.length - 1] : {{}};
     const cur = trains.length ? trains[trains.length - 1] : last;
 
-    const ph = data.stop_requested ? 'stop_requested' : (last.phase || 'waiting');
+    const ph = data.stop_requested ? 'stop_requested' : (last.phase || data.phase_override || 'waiting');
     const phEl = document.getElementById('phasePill');
     phEl.textContent = ph;
-    phEl.className = 'phase-pill ' + ph;
+    phEl.className = 'phase-pill ' + (ph === 'GPU確保中' || ph === '起動準備中' ? 'stopping' : ph);
     const dot = document.getElementById('liveDot');
-    dot.className = ph === 'done' ? 'dot idle' : (ph === 'stop_requested' || ph === 'stopping' ? 'dot warn' : 'dot');
+    dot.className = ph === 'done' ? 'dot idle' : (ph === 'stop_requested' || ph === 'stopping' || ph === 'GPU確保中' || ph === '起動準備中' ? 'dot warn' : 'dot');
 
     document.getElementById('runTitle').textContent = meta.title || data.run || 'ランなし';
-    const layerStr = meta.paired_layers ? `layers=[${{meta.paired_layers.join(',')}}] γ=${{meta.gamma ?? 5}}` : '';
+    const ci = data.colab_info || {{}};
+    const gpuStr = ci.gpu_hw ? `GPU: ${{ci.gpu_hw}}` : '';
+    const ccuStr = ci.ccu_balance ? `CCU: ${{ci.ccu_balance}} (${{ci.ccu_rate || '0/hr'}})` : '';
     const hostStr = data.colab_session ? `Colab: ${{data.colab_session}}` : (meta.pid ? `PID: ${{meta.pid}}` : 'local');
-    document.getElementById('runSub').textContent = `${{layerStr}} · ${{hostStr}} · lr=${{meta.lr ?? cur.lr ?? '-'}}`;
+    document.getElementById('runSub').textContent = [hostStr, gpuStr, ccuStr, `lr=${{meta.lr ?? cur.lr ?? '-'}}`].filter(Boolean).join(' · ');
 
     const step = cur.step ?? 0, total = cur.total_steps ?? meta.steps ?? 0;
     const pct = total > 0 ? Math.min(100, (step / total) * 100) : 0;
@@ -912,6 +914,40 @@ def start_colab_poller(session: str, remote_dir: str, local_dir: Path, poll_sec:
             time.sleep(poll_sec)
 
     threading.Thread(target=_loop, daemon=True).start()
+
+
+_COLAB_INFO_CACHE: dict = {"ts": 0.0, "ccu_balance": "", "ccu_rate": "", "gpu_hw": "確保待ち"}
+
+
+def get_colab_info(session: str) -> dict:
+    now = time.time()
+    if now - _COLAB_INFO_CACHE["ts"] < 30.0:
+        return dict(_COLAB_INFO_CACHE)
+    info = dict(_COLAB_INFO_CACHE)
+    info["ts"] = now
+    try:
+        out = subprocess.check_output(["colab", "usage"], stderr=subprocess.STDOUT, timeout=10).decode("utf-8", errors="ignore")
+        for line in out.splitlines():
+            if "Current balance:" in line:
+                info["ccu_balance"] = line.split("Current balance:", 1)[1].strip()
+            elif "Usage rate:" in line:
+                info["ccu_rate"] = line.split("Usage rate:", 1)[1].strip()
+    except Exception:
+        pass
+    try:
+        sout = subprocess.check_output(["colab", "sessions"], stderr=subprocess.STDOUT, timeout=10).decode("utf-8", errors="ignore")
+        gpu_hw = "確保待ち"
+        for line in sout.splitlines():
+            if (f"[{session}]" in line) or (not session and "Hardware:" in line):
+                if "Hardware:" in line:
+                    hw = line.split("Hardware:", 1)[1].split("|")[0].strip()
+                    gpu_hw = hw
+                    break
+        info["gpu_hw"] = gpu_hw
+    except Exception:
+        pass
+    _COLAB_INFO_CACHE.update(info)
+    return info
 
 
 def main() -> None:
@@ -1025,14 +1061,28 @@ def main() -> None:
                             except json.JSONDecodeError:
                                 pass
                     lp = rdir / "train.log"
-                    if lp.exists():
+                    llp = rdir / "launch.log"
+                    phase_override = ""
+                    if lp.exists() and lp.stat().st_size > 0:
                         lines = lp.read_text(encoding="utf-8", errors="ignore").splitlines()
                         log_tail = "\n".join(lines[-120:])
+                    elif llp.exists():
+                        lines = llp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                        log_tail = "\n".join(lines[-80:])
+                        if not rows:
+                            recent = "\n".join(lines[-10:])
+                            if "Requesting Colab GPU" in recent or "Creating session" in recent or "retrying" in recent:
+                                phase_override = "GPU確保中"
+                            elif "Starting Phase" in recent or "Downloading" in recent or "Setting up" in recent:
+                                phase_override = "起動準備中"
                     stop_req = (rdir / "STOP").exists()
 
+                colab_info = get_colab_info(args.colab_session) if args.colab_session else {}
                 self._send_json(
                     200,
                     {
+                        "phase_override": phase_override,
+                        "colab_info": colab_info,
                         "runs": list(runs.keys()),
                         "run": run_name,
                         "meta": meta,

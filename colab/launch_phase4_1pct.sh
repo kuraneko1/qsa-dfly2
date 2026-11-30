@@ -74,6 +74,7 @@ notify() {
   python3 "${REPO_DIR}/scripts/webpush.py" --event "$1" --title "$2" --body "$3" >/dev/null 2>&1 || true
 }
 
+notify "train_start" "DFly2 ${RUN_ID} GPU確保キュー開始" "G4→H100→A100 で80GB+ GPUの確保を開始しました"
 echo "[$(date -Is)] === Starting Phase 4 launcher (session=${SESSION}, steps=${STEPS}, lr=${LR}) ==="
 
 # 1. Acquire >= 80GB GPU (G4 -> H100 -> A100 --high-mem)
