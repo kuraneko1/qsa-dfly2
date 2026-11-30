@@ -103,19 +103,75 @@ def verify_gdrive_access(gdrive_dest: str) -> None:
     print(f"[gdrive-preflight] OK: verified write access to {gdrive_dest}", flush=True)
 
 
-def rclone_upload_file(src: Path, gdrive_dest: str) -> bool:
+def rclone_upload_file(src: Path, gdrive_dest: str, remote_name: str | None = None) -> bool:
     import subprocess
     if not src.exists():
         return False
+    dst_name = remote_name or src.name
     r = subprocess.run(
-        ["rclone", "copyto", "--drive-chunk-size=128M", str(src), f"{gdrive_dest}/{src.name}"],
+        ["rclone", "copyto", "--drive-chunk-size=128M", str(src), f"{gdrive_dest}/{dst_name}"],
         capture_output=True, text=True,
     )
     if r.returncode == 0:
-        print(f"[gdrive] uploaded {src.name} -> {gdrive_dest}/{src.name}", flush=True)
+        print(f"[gdrive] uploaded {dst_name} -> {gdrive_dest}/{dst_name}", flush=True)
         return True
-    print(f"[gdrive] warning: failed to upload {src.name}: {r.stderr.strip()[:300]}", flush=True)
+    print(f"[gdrive] warning: failed to upload {dst_name}: {r.stderr.strip()[:300]}", flush=True)
     return False
+
+
+class AsyncGDriveUploader:
+    """Non-blocking background uploader so mid-training rclone never stalls the GPU at 0%."""
+
+    def __init__(self, gdrive_dest: str, stage_dir: Path) -> None:
+        self.gdrive_dest = gdrive_dest
+        self.stage_dir = stage_dir
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._pending: list[tuple[Path, str]] | None = None
+
+    def submit(self, files: list[tuple[Path, str]]) -> None:
+        import shutil
+        if not self.gdrive_dest:
+            return
+        self.stage_dir.mkdir(parents=True, exist_ok=True)
+        staged: list[tuple[Path, str]] = []
+        ts = int(time.time() * 1000)
+        for src_path, remote_name in files:
+            if src_path.exists():
+                dst = self.stage_dir / f"{ts}_{remote_name}"
+                shutil.copy2(src_path, dst)
+                staged.append((dst, remote_name))
+        if not staged:
+            return
+        with self._lock:
+            self._pending = staged
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            with self._lock:
+                batch = self._pending
+                self._pending = None
+            if not batch:
+                return
+            for local_path, remote_name in batch:
+                try:
+                    rclone_upload_file(local_path, self.gdrive_dest, remote_name=remote_name)
+                finally:
+                    try:
+                        local_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    def wait_idle(self) -> None:
+        t = None
+        with self._lock:
+            t = self._thread
+        if t is not None and t.is_alive():
+            print("[gdrive] waiting for background upload thread to finish...", flush=True)
+            t.join()
 
 
 def _infinite_packed_stream(
@@ -468,6 +524,7 @@ def train_online(args: argparse.Namespace) -> None:
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    gdrive_uploader = AsyncGDriveUploader(args.gdrive_dest, out_dir / ".gdrive_stage") if args.gdrive_dest else None
     ckpt_dir = out_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
@@ -993,9 +1050,8 @@ def train_online(args: argparse.Namespace) -> None:
                         None,
                     )
                     mirror_file(best_path, None)
-                    if args.gdrive_dest:
-                        rclone_upload_file(best_path, args.gdrive_dest)
-                        rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest)
+                    if gdrive_uploader is not None:
+                        gdrive_uploader.submit([(best_path, "best.safetensors"), (out_dir / "manifest.json", "manifest.json")])
 
             if args.save_every > 0 and step % args.save_every == 0:
                 torch.save(
@@ -1035,6 +1091,8 @@ def train_online(args: argparse.Namespace) -> None:
             },
             None,
         )
+        if gdrive_uploader is not None:
+            gdrive_uploader.wait_idle()
         if args.gdrive_dest and final_phase == "done":
             ok_b = rclone_upload_file(best_path, args.gdrive_dest)
             ok_m = rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest)
