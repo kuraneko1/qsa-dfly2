@@ -35,3 +35,18 @@ Phase 4 時点で VRAM に約 32 GB の余裕があり、次回（Phase 5 以降
    - `471dd8e` で `--only-binary=:all:` の自動導入を追加済み。`torch 2.14+cu130` 向け wheel が公開されれば自動で有効化される。
 8. **`torch.compile` キャッシュ永続化（Google Drive / ローカル再利用）**:
    - 同一 G4 (`sm_120`) + 同一 PyTorch 環境での再起動時に初回コンパイル（約 8 分）を短縮。
+
+## 3. SpecZip（arXiv:2611.35534）によるオフライン蒸留キャッシュ圧縮の活用案
+
+- **論文**: *SpecZip: Efficient Speculative Drafter Training on Compressed Hidden-State Caches* (`https://arxiv.org/abs/2611.35534`)
+- **核となる技術**: 教師隠れ状態の分散 99% が主成分 32% に集中する性質を利用し、**PCA + Reverse Water-Filling (PCA-RWF)** で 16× 圧縮＋GPU 並列展開＋第 1 層射影除去（train-serve mismatch 解消）。BF16 キャッシュ比 **99–101% の受理長 τ** を維持しつつ、オンライン学習比 **1.95–3.25×** の高速化。
+- **Qwen3.8-27B QSA DFly2 での容量試算**:
+  - 生 BF16: `last_hidden` (`5120×2B = 10.2 KB`) + QSA 3 層 KV (`3×2×4×256×2B = 12.3 KB`) + QSA index (`~1 KB`) ≒ **23.5 KB/tok**
+    - 50M tok ≒ **1.18 TB**（Colab NVMe 不可・Z170 空き 844 GB 不可）
+  - SpecZip 16× 圧縮後: **約 1.8〜2.2 KB/tok**
+    - 50M tok ≒ **90〜110 GB**（Colab G4 ローカル NVMe・Z170 SATA 両方に収まる）
+    - 200M tok ≒ **360〜440 GB**（Z170 SATA 空き 844 GB・Google Drive 20 TiB に収まる）
+- **期待される効果**:
+  1. **マルチエポック / 複数実験での CCU 激減**: G4 の 1 step (`12.7s`) の 59% (`7.5s`) を占める 27B 教師を 1 回だけ計算して使い回せるため、3 epoch / 3 実験で CCU 約 40% 減、5 実験以上で半額以下。
+  2. **27B 教師不要化による低コスト GPU / Z170 ローカル学習**: キャッシュ展開＋ドラフター学習だけなら VRAM ~20–24 GB に収まるため、Colab G4 で 2〜3 時間だけキャッシュ生成 → Google Drive 経由で Z170 へ保存 → **Z170 PG500 (GPU1 / 32GB, CCU 0 円)** で無限にハイパラ・損失・構造実験を回せる構成が可能。
+  3. **Phase 4 への適用要否**: 1 epoch 単発のオンライン学習ではキャッシュ作成コストと相殺されるため、Phase 4 は現行オンラインのまま完走させ、Phase 5 以降のスケールアップ・実験反復フェーズで導入を検討する。
