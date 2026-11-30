@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Phase 2a Pilot Full-Model Training Launcher (BF16 Qwen3.8-27B QSA -> 3-layer DFly2)
-# - Prioritizes G4 (96GB Blackwell) -> A100 -> H100
-# - Extracts 160 mixed-domain long samples (up to 8192 tok) -> Trains 800 steps (~1M tokens)
-# - Mirrors all weights/checkpoints directly to Google Drive, then stops Colab immediately (zero idle CU waste)
+# Hardened against Colab idle timeout & preemption:
+# - Auto-resumes from Google Drive checkpoints/resume_state.pt if present
+# - Sends a lightweight Jupyter kernel keepalive via `colab exec` every 45s so Colab never idles out
+# - Detects session preemption / remote process crash within 45s and fires Web Push alert
+# - Mirrors all weights/checkpoints directly to Google Drive, then stops Colab immediately
 set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
 
 SESSION="${SESSION:-dfly2-p2a}"
 RETRY_WAIT="${RETRY_WAIT:-1}"
 RETRY_INTERVAL="${RETRY_INTERVAL:-60}"
+KEEPALIVE_INTERVAL="${KEEPALIVE_INTERVAL:-45}"
 AUTO_STOP="${AUTO_STOP:-1}"
 NUM_SAMPLES="${NUM_SAMPLES:-160}"
 SEQ_LEN="${SEQ_LEN:-8192}"
@@ -17,6 +21,8 @@ N_ANCHORS="${N_ANCHORS:-64}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"
 WARMUP_STEPS="${WARMUP_STEPS:-40}"
 CHUNK_BLOCKS="${CHUNK_BLOCKS:-8}"
+SAVE_EVERY="${SAVE_EVERY:-100}"
+EVAL_EVERY="${EVAL_EVERY:-50}"
 
 REPO_DIR="$HOME/projects/qsa-dfly2"
 LOCAL_RUN_DIR="${REPO_DIR}/runs/${SESSION}"
@@ -36,10 +42,10 @@ notify() {
 
 trap 'notify "train_error" "Colab WebUI" "Phase 2 (${SESSION}) でエラーが発生しました。ログを確認してください。"' ERR
 
-echo "[$(date -Is)] === Starting Phase 2a Launcher (session=${SESSION}, samples=${NUM_SAMPLES}, seq=${SEQ_LEN}, steps=${STEPS}) ==="
+echo "[$(date -Is)] === Starting Phase 2a Launcher (session=${SESSION}, samples=${NUM_SAMPLES}, seq=${SEQ_LEN}, steps=${STEPS}, save_every=${SAVE_EVERY}) ==="
 cat << EOF > "${LOCAL_RUN_DIR}/run_meta.json"
 {
-  "title": "Phase 2a: Qwen3.8-27B QSA (BF16) x DFly2 (Mixed 8K, 800 steps)",
+  "title": "Phase 2a: Qwen3.8-27B QSA (BF16) x DFly2 (Resume -> 800 steps)",
   "paired_layers": [51, 55, 59],
   "gamma": 5,
   "steps": ${STEPS},
@@ -50,11 +56,11 @@ cat << EOF > "${LOCAL_RUN_DIR}/run_meta.json"
   "started_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
-echo "{\"phase\":\"provisioning\",\"step\":0,\"total_steps\":${STEPS},\"elapsed_sec\":0}" > "${LOCAL_RUN_DIR}/metrics.jsonl"
+echo "{\"phase\":\"provisioning\",\"step\":0,\"total_steps\":${STEPS},\"elapsed_sec\":0}" >> "${LOCAL_RUN_DIR}/metrics.jsonl"
 
-notify "task_queued" "Colab WebUI" "Phase 2a 本学習 (${SESSION}) をタスクキューに投入しました。GPU 確保待機を開始します。"
+notify "task_queued" "Colab WebUI" "Phase 2a 再開 (${SESSION}, Step 400 -> ${STEPS}) をタスクキューに投入しました。GPU 確保待機中。"
 
-# 1. Provision GPU (prioritize G4 96GB -> A100 -> H100) with duplicate guard
+# 1. Provision GPU (prioritize G4 96GB -> A100 --high-mem -> H100 -> A100) with duplicate guard
 ACQUIRED=""
 ROUND=0
 while ! colab sessions 2>/dev/null | grep -q "${SESSION}"; do
@@ -89,7 +95,7 @@ print(f"{torch.cuda.get_device_name(0)} ({round(torch.cuda.get_device_properties
 PYEOF
 )"
 echo "[$(date -Is)] GPU Acquired: ${GPU_INFO}"
-notify "gpu_ready" "Colab WebUI" "Phase 2a GPU 確保完了: ${GPU_INFO}。抽出＆本学習を開始します。"
+notify "gpu_ready" "Colab WebUI" "Phase 2a GPU 確保完了: ${GPU_INFO}。Drive チェックポイント確認＆学習再開します。"
 
 # 2. Upload code
 colab upload --session "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/__init__.py" "/content/qsa-dfly2/src/qsa_dfly2/__init__.py"
@@ -103,15 +109,26 @@ import subprocess, sys
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", "transformers", "safetensors", "datasets", "accelerate", "huggingface_hub"])
 PYEOF
 
-# 4. Mount Google Drive (primary durable storage for 2.7GB weights)
+# 4. Mount Google Drive & auto-detect resume_state.pt
 MIRROR_ARG=""
+RESUME_ARG=""
 if colab drivemount --session "${SESSION}" 2>/dev/null; then
   echo "[$(date -Is)] Google Drive mounted: ${DRIVE_DIR}"
   MIRROR_ARG="--mirror-dir ${DRIVE_DIR}"
+  HAS_RESUME="$(colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
+import os
+p = "${DRIVE_DIR}/checkpoints/resume_state.pt"
+print("YES" if os.path.exists(p) else "NO")
+PYEOF
+)"
+  if echo "${HAS_RESUME}" | grep -q "YES"; then
+    RESUME_ARG="--resume ${DRIVE_DIR}/checkpoints/resume_state.pt"
+    echo "[$(date -Is)] Auto-resume checkpoint detected on Drive: ${DRIVE_DIR}/checkpoints/resume_state.pt"
+  fi
 fi
 
-# 5. Launch detached remote trainer so WebSocket hiccups never kill training
-echo "[$(date -Is)] Launching detached train_dfly2.py on Colab..."
+# 5. Launch detached remote trainer
+echo "[$(date -Is)] Launching detached train_dfly2.py on Colab (${RESUME_ARG:-fresh})..."
 REMOTE_PID="$(colab exec --session "${SESSION}" --timeout 60 -f /dev/stdin << PYEOF
 import subprocess
 cmd = (
@@ -128,22 +145,73 @@ cmd = (
     "--grad-accum ${GRAD_ACCUM} "
     "--warmup-steps ${WARMUP_STEPS} "
     "--chunk-blocks ${CHUNK_BLOCKS} "
-    "--save-every 200 "
-    "--eval-every 50 "
-    "${MIRROR_ARG} > ${REMOTE_DIR}/train.log 2>&1 < /dev/null & echo \$!"
+    "--save-every ${SAVE_EVERY} "
+    "--eval-every ${EVAL_EVERY} "
+    "${MIRROR_ARG} ${RESUME_ARG} > ${REMOTE_DIR}/train.log 2>&1 < /dev/null & echo \$!"
 )
 print(subprocess.check_output(["bash", "-lc", cmd]).decode().strip())
 PYEOF
 )"
-echo "[$(date -Is)] Remote trainer started (PID=${REMOTE_PID}). Polling until phase=done..."
+echo "[$(date -Is)] Remote trainer started (PID=${REMOTE_PID}). Active keepalive every ${KEEPALIVE_INTERVAL}s..."
 
-# 6. Wait for completion via metrics.jsonl
+# 6. Wait for completion with Jupyter kernel keepalive + preemption/crash detection
+CONSEC_FAIL=0
 while true; do
-  if grep -q '"phase": "done"' "${LOCAL_RUN_DIR}/metrics.jsonl" 2>/dev/null; then
-    echo "[$(date -Is)] Detected phase=done in metrics.jsonl!"
+  sleep "${KEEPALIVE_INTERVAL}"
+
+  # Keep Jupyter kernel active AND verify remote trainer PID + phase=done in one lightweight call
+  STATUS="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << PYEOF 2>/dev/null || echo "EXEC_FAIL"
+import os, json
+mpath = "${REMOTE_DIR}/metrics.jsonl"
+done = False
+last_step = -1
+if os.path.exists(mpath):
+    with open(mpath) as f:
+        for line in f:
+            if '"phase": "done"' in line:
+                done = True
+            try:
+                d = json.loads(line)
+                if "step" in d:
+                    last_step = d["step"]
+            except Exception:
+                pass
+alive = os.path.exists("/proc/${REMOTE_PID}")
+if done:
+    print(f"DONE step={last_step}")
+elif alive:
+    print(f"ALIVE step={last_step}")
+else:
+    print(f"DEAD step={last_step}")
+PYEOF
+)"
+
+  if echo "${STATUS}" | grep -q "^DONE"; then
+    echo "[$(date -Is)] Remote trainer completed (${STATUS})!"
     break
+  elif echo "${STATUS}" | grep -q "^ALIVE"; then
+    CONSEC_FAIL=0
+    continue
+  elif echo "${STATUS}" | grep -q "^DEAD"; then
+    echo "[$(date -Is)] ERROR: Remote trainer PID ${REMOTE_PID} exited before phase=done (${STATUS})!"
+    echo "{\"phase\":\"error\",\"step\":0,\"total_steps\":${STEPS},\"note\":\"remote trainer exited prematurely\"}" >> "${LOCAL_RUN_DIR}/metrics.jsonl"
+    notify "train_error" "Colab WebUI" "Phase 2a (${SESSION}) の学習プロセスが異常終了しました (${STATUS})。"
+    exit 1
+  else
+    CONSEC_FAIL=$((CONSEC_FAIL + 1))
+    echo "[$(date -Is)] Keepalive warning (${CONSEC_FAIL}/3): ${STATUS}"
+    if ! colab sessions 2>/dev/null | grep -q "${SESSION}"; then
+      echo "[$(date -Is)] ERROR: Colab session ${SESSION} disappeared (preempted/reclaimed)!"
+      echo "{\"phase\":\"preempted\",\"step\":0,\"total_steps\":${STEPS},\"note\":\"Colab session reclaimed during run\"}" >> "${LOCAL_RUN_DIR}/metrics.jsonl"
+      notify "train_error" "Colab WebUI" "Phase 2a (${SESSION}) の Colab セッションが切断されました。Drive の最新チェックポイントから再開できます。"
+      exit 1
+    fi
+    if [ "${CONSEC_FAIL}" -ge 3 ]; then
+      echo "[$(date -Is)] ERROR: Keepalive failed 3 consecutive times."
+      notify "train_error" "Colab WebUI" "Phase 2a (${SESSION}) への Keepalive 通信が3回連続失敗しました。"
+      exit 1
+    fi
   fi
-  sleep 15
 done
 
 # 7. Sync lightweight metadata to Z170 SATA (large weights are already safely mirrored on Google Drive!)
