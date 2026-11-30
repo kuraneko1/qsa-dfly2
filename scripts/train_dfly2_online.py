@@ -423,6 +423,7 @@ def train_online(args: argparse.Namespace) -> None:
                     "vs": [captured_v[il][0] for il in cfg.paired_layers],
                     "tops": [captured_top[il][0] for il in cfg.paired_layers],
                 })
+            captured_top.clear(); captured_k.clear(); captured_v.clear(); captured_last_h.clear()
             return out_list
         batch_ids = torch.stack(seqs_cpu, dim=0).to(device, non_blocking=True)
         captured_top.clear(); captured_k.clear(); captured_v.clear(); captured_last_h.clear()
@@ -436,6 +437,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "vs": [captured_v[il][bi] for il in cfg.paired_layers],
                 "tops": [captured_top[il][bi] for il in cfg.paired_layers],
             })
+        captured_top.clear(); captured_k.clear(); captured_v.clear(); captured_last_h.clear()
         return out_list
 
     @torch.no_grad()
