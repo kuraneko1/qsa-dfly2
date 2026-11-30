@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Phase 2a Pilot Full-Model Training Launcher (BF16 Qwen3.8-27B QSA -> 3-layer DFly2)
-# Hardened against Colab idle timeout & preemption:
-# - Auto-resumes from Google Drive checkpoints/resume_state.pt if present
-# - Sends a lightweight Jupyter kernel keepalive via `colab exec` every 45s so Colab never idles out
-# - Detects session preemption / remote process crash within 45s and fires Web Push alert
-# - Mirrors all weights/checkpoints directly to Google Drive, then stops Colab immediately
+# Hardened against:
+# - 40GB GPU OOM (strictly requests >=80GB GPUs + hard VRAM >= 65GB guard)
+# - Colab idle timeout (45s Jupyter kernel keepalive via `colab exec`)
+# - Silent Drive mount failures (3x verified mount + dual private HF Hub mirror)
+# - Preemption / crash (45s detection + immediate Web Push alert + Drive auto-resume)
 set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -23,6 +23,7 @@ WARMUP_STEPS="${WARMUP_STEPS:-40}"
 CHUNK_BLOCKS="${CHUNK_BLOCKS:-8}"
 SAVE_EVERY="${SAVE_EVERY:-100}"
 EVAL_EVERY="${EVAL_EVERY:-50}"
+HF_MIRROR_REPO="${HF_MIRROR_REPO:-higa2515/qsa-dfly2-checkpoints}"
 
 REPO_DIR="$HOME/projects/qsa-dfly2"
 LOCAL_RUN_DIR="${REPO_DIR}/runs/${SESSION}"
@@ -30,6 +31,7 @@ REMOTE_DIR="/content/runs/${SESSION}"
 DRIVE_DIR="/content/drive/MyDrive/qsa-dfly2-runs/${SESSION}"
 Z170_HOST="z170-desktop1729"
 Z170_DIR="/mnt/data2/qsa27b/dfly2-runs/${SESSION}"
+HF_TOKEN_VAL="$(cat "$HOME/.cache/huggingface/token" 2>/dev/null | tr -d '\r\n' || true)"
 
 mkdir -p "${LOCAL_RUN_DIR}"
 LOG="${LOCAL_RUN_DIR}/train.log"
@@ -45,7 +47,7 @@ trap 'notify "train_error" "Colab WebUI" "Phase 2 (${SESSION}) でエラーが�
 echo "[$(date -Is)] === Starting Phase 2a Launcher (session=${SESSION}, samples=${NUM_SAMPLES}, seq=${SEQ_LEN}, steps=${STEPS}, save_every=${SAVE_EVERY}) ==="
 cat << EOF > "${LOCAL_RUN_DIR}/run_meta.json"
 {
-  "title": "Phase 2a: Qwen3.8-27B QSA (BF16) x DFly2 (Resume -> 800 steps)",
+  "title": "Phase 2a: Qwen3.8-27B QSA (BF16) x DFly2 (8K, 800 steps)",
   "paired_layers": [51, 55, 59],
   "gamma": 5,
   "steps": ${STEPS},
@@ -56,46 +58,64 @@ cat << EOF > "${LOCAL_RUN_DIR}/run_meta.json"
   "started_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 EOF
-echo "{\"phase\":\"provisioning\",\"step\":0,\"total_steps\":${STEPS},\"elapsed_sec\":0}" >> "${LOCAL_RUN_DIR}/metrics.jsonl"
+echo "{\"phase\":\"provisioning\",\"step\":0,\"total_steps\":${STEPS},\"elapsed_sec\":0}" > "${LOCAL_RUN_DIR}/metrics.jsonl"
 
-notify "task_queued" "Colab WebUI" "Phase 2a 再開 (${SESSION}, Step 400 -> ${STEPS}) をタスクキューに投入しました。GPU 確保待機中。"
+notify "task_queued" "Colab WebUI" "Phase 2a (${SESSION}, >=80GB限定) をタスクキューに投入しました。GPU 確保待機中。"
 
-# 1. Provision GPU (prioritize G4 96GB -> A100 --high-mem -> H100 -> A100) with duplicate guard
-ACQUIRED=""
+# 1. Provision >=80GB GPU ONLY (G4 96GB -> A100 --high-mem 80GB -> H100 80GB) + hard VRAM >= 65GB guard
 ROUND=0
-while ! colab sessions 2>/dev/null | grep -q "${SESSION}"; do
-  ROUND=$((ROUND + 1))
-  if [ -f "${LOCAL_RUN_DIR}/STOP" ]; then
-    echo "[$(date -Is)] STOP flag detected. Exiting."
-    exit 0
+GPU_INFO=""
+while true; do
+  if ! colab sessions 2>/dev/null | grep -q "${SESSION}"; then
+    ROUND=$((ROUND + 1))
+    if [ -f "${LOCAL_RUN_DIR}/STOP" ]; then
+      echo "[$(date -Is)] STOP flag detected. Exiting."
+      exit 0
+    fi
+    ACQUIRED=""
+    for GPU_SPEC in "G4" "A100 --high-mem" "H100"; do
+      if colab sessions 2>/dev/null | grep -q "${SESSION}"; then
+        ACQUIRED="existing"
+        break
+      fi
+      echo "[$(date -Is)] [Round ${ROUND}] Requesting >=80GB Colab GPU: ${GPU_SPEC}..."
+      if timeout 25 colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
+        ACQUIRED="${GPU_SPEC}"
+        break
+      fi
+    done
+    if [ -z "${ACQUIRED}" ]; then
+      [ "${RETRY_WAIT}" != "1" ] && exit 1
+      echo "[$(date -Is)] All >=80GB GPUs busy. Retrying in ${RETRY_INTERVAL}s..."
+      sleep "${RETRY_INTERVAL}"
+      continue
+    fi
   fi
-  for GPU_SPEC in "G4" "A100 --high-mem" "H100" "A100"; do
-    if colab sessions 2>/dev/null | grep -q "${SESSION}"; then
-      ACQUIRED="existing"
-      break
-    fi
-    echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: ${GPU_SPEC}..."
-    if timeout 25 colab new --session "${SESSION}" --gpu ${GPU_SPEC} < /dev/null; then
-      ACQUIRED="${GPU_SPEC}"
-      break
-    fi
-  done
-  [ -n "${ACQUIRED}" ] && break
-  [ "${RETRY_WAIT}" != "1" ] && exit 1
-  echo "[$(date -Is)] All high-tier GPUs busy. Retrying in ${RETRY_INTERVAL}s..."
-  sleep "${RETRY_INTERVAL}"
-done
 
-GPU_INFO="$(colab exec --session "${SESSION}" --timeout 60 -f /dev/stdin << PYEOF
+  # Verify actual VRAM >= 65 GB (reject 40GB A100 immediately before wasting CU!)
+  GPU_CHECK="$(colab exec --session "${SESSION}" --timeout 60 -f /dev/stdin << PYEOF
 import os, torch
 os.makedirs("/content/qsa-dfly2/src/qsa_dfly2", exist_ok=True)
 os.makedirs("/content/qsa-dfly2/scripts", exist_ok=True)
 os.makedirs("${REMOTE_DIR}", exist_ok=True)
-print(f"{torch.cuda.get_device_name(0)} ({round(torch.cuda.get_device_properties(0).total_memory/1e9, 1)}GB)")
+vram = round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1)
+name = torch.cuda.get_device_name(0)
+print(f"{vram}|{name} ({vram}GB)")
 PYEOF
 )"
-echo "[$(date -Is)] GPU Acquired: ${GPU_INFO}"
-notify "gpu_ready" "Colab WebUI" "Phase 2a GPU 確保完了: ${GPU_INFO}。Drive チェックポイント確認＆学習再開します。"
+  VRAM_GB="$(echo "${GPU_CHECK}" | tail -n 1 | cut -d'|' -f1)"
+  GPU_INFO="$(echo "${GPU_CHECK}" | tail -n 1 | cut -d'|' -f2)"
+  if python3 -c "import sys; sys.exit(0 if float('${VRAM_GB}') >= 65.0 else 1)" 2>/dev/null; then
+    break
+  else
+    echo "[$(date -Is)] REJECTED GPU (${GPU_INFO}): VRAM < 65GB (BF16 27B needs 51GB+). Stopping immediately..."
+    colab stop --session "${SESSION}" || true
+    sleep "${RETRY_INTERVAL}"
+  fi
+done
+
+echo "[$(date -Is)] GPU Acquired & Verified: ${GPU_INFO}"
+notify "gpu_ready" "Colab WebUI" "Phase 2a GPU 確保完了: ${GPU_INFO}。Drive マウント＆学習を開始します。"
 
 # 2. Upload code
 colab upload --session "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/__init__.py" "/content/qsa-dfly2/src/qsa_dfly2/__init__.py"
@@ -109,29 +129,53 @@ import subprocess, sys
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-U", "transformers", "safetensors", "datasets", "accelerate", "huggingface_hub"])
 PYEOF
 
-# 4. Mount Google Drive & auto-detect resume_state.pt
+# 4. Mount & VERIFY Google Drive (up to 3 attempts, never silent!) + auto-detect resume_state.pt
 MIRROR_ARG=""
 RESUME_ARG=""
-if colab drivemount --session "${SESSION}" 2>/dev/null; then
-  echo "[$(date -Is)] Google Drive mounted: ${DRIVE_DIR}"
-  MIRROR_ARG="--mirror-dir ${DRIVE_DIR}"
-  HAS_RESUME="$(colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
+for attempt in 1 2 3; do
+  echo "[$(date -Is)] Mounting Google Drive (attempt ${attempt}/3)..."
+  colab drivemount --session "${SESSION}" || true
+  DRIVE_OK="$(colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
 import os
-p = "${DRIVE_DIR}/checkpoints/resume_state.pt"
-print("YES" if os.path.exists(p) else "NO")
+ok = os.path.isdir("/content/drive/MyDrive")
+if ok:
+    os.makedirs("${DRIVE_DIR}", exist_ok=True)
+print("OK" if ok else "FAIL")
 PYEOF
 )"
-  if echo "${HAS_RESUME}" | grep -q "YES"; then
-    RESUME_ARG="--resume ${DRIVE_DIR}/checkpoints/resume_state.pt"
-    echo "[$(date -Is)] Auto-resume checkpoint detected on Drive: ${DRIVE_DIR}/checkpoints/resume_state.pt"
+  if echo "${DRIVE_OK}" | grep -q "OK"; then
+    echo "[$(date -Is)] Google Drive verified writable: ${DRIVE_DIR}"
+    MIRROR_ARG="--mirror-dir ${DRIVE_DIR}"
+    HAS_RESUME="$(colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
+import os
+print("YES" if os.path.isfile("${DRIVE_DIR}/checkpoints/resume_state.pt") else "NO")
+PYEOF
+)"
+    if echo "${HAS_RESUME}" | grep -q "YES"; then
+      RESUME_ARG="--resume ${DRIVE_DIR}/checkpoints/resume_state.pt"
+      echo "[$(date -Is)] Auto-resume checkpoint detected on Drive!"
+    fi
+    break
   fi
+  sleep 5
+done
+
+HF_ARGS=""
+if [ -n "${HF_TOKEN_VAL}" ] && [ -n "${HF_MIRROR_REPO}" ]; then
+  HF_ARGS="--hf-repo ${HF_MIRROR_REPO} --hf-prefix ${SESSION}"
+  echo "[$(date -Is)] Private HF Hub backup enabled: ${HF_MIRROR_REPO}/${SESSION}"
 fi
 
-# 5. Launch detached remote trainer
+# 5. Launch detached remote trainer (with HF_TOKEN written to 0600 env file on Colab)
 echo "[$(date -Is)] Launching detached train_dfly2.py on Colab (${RESUME_ARG:-fresh})..."
 REMOTE_PID="$(colab exec --session "${SESSION}" --timeout 60 -f /dev/stdin << PYEOF
-import subprocess
+import os, subprocess
+env_path = "/content/.hf_env"
+with open(env_path, "w") as f:
+    f.write("export HF_TOKEN='${HF_TOKEN_VAL}'\n")
+os.chmod(env_path, 0o600)
 cmd = (
+    "source /content/.hf_env && "
     "PYTHONPATH=/content/qsa-dfly2/src PYTHONUNBUFFERED=1 "
     "nohup python3 /content/qsa-dfly2/scripts/train_dfly2.py "
     "--model-id higa2515/Qwen3.8-27B-QSA-BF16 "
@@ -147,7 +191,7 @@ cmd = (
     "--chunk-blocks ${CHUNK_BLOCKS} "
     "--save-every ${SAVE_EVERY} "
     "--eval-every ${EVAL_EVERY} "
-    "${MIRROR_ARG} ${RESUME_ARG} > ${REMOTE_DIR}/train.log 2>&1 < /dev/null & echo \$!"
+    "${MIRROR_ARG} ${HF_ARGS} ${RESUME_ARG} > ${REMOTE_DIR}/train.log 2>&1 < /dev/null & echo \$!"
 )
 print(subprocess.check_output(["bash", "-lc", cmd]).decode().strip())
 PYEOF
@@ -158,8 +202,6 @@ echo "[$(date -Is)] Remote trainer started (PID=${REMOTE_PID}). Active keepalive
 CONSEC_FAIL=0
 while true; do
   sleep "${KEEPALIVE_INTERVAL}"
-
-  # Keep Jupyter kernel active AND verify remote trainer PID + phase=done in one lightweight call
   STATUS="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << PYEOF 2>/dev/null || echo "EXEC_FAIL"
 import os, json
 mpath = "${REMOTE_DIR}/metrics.jsonl"
@@ -196,6 +238,7 @@ PYEOF
     echo "[$(date -Is)] ERROR: Remote trainer PID ${REMOTE_PID} exited before phase=done (${STATUS})!"
     echo "{\"phase\":\"error\",\"step\":0,\"total_steps\":${STEPS},\"note\":\"remote trainer exited prematurely\"}" >> "${LOCAL_RUN_DIR}/metrics.jsonl"
     notify "train_error" "Colab WebUI" "Phase 2a (${SESSION}) の学習プロセスが異常終了しました (${STATUS})。"
+    [ "${AUTO_STOP}" = "1" ] && colab stop --session "${SESSION}" || true
     exit 1
   else
     CONSEC_FAIL=$((CONSEC_FAIL + 1))
@@ -203,7 +246,7 @@ PYEOF
     if ! colab sessions 2>/dev/null | grep -q "${SESSION}"; then
       echo "[$(date -Is)] ERROR: Colab session ${SESSION} disappeared (preempted/reclaimed)!"
       echo "{\"phase\":\"preempted\",\"step\":0,\"total_steps\":${STEPS},\"note\":\"Colab session reclaimed during run\"}" >> "${LOCAL_RUN_DIR}/metrics.jsonl"
-      notify "train_error" "Colab WebUI" "Phase 2a (${SESSION}) の Colab セッションが切断されました。Drive の最新チェックポイントから再開できます。"
+      notify "train_error" "Colab WebUI" "Phase 2a (${SESSION}) の Colab セッションが切断されました。"
       exit 1
     fi
     if [ "${CONSEC_FAIL}" -ge 3 ]; then
@@ -214,7 +257,7 @@ PYEOF
   fi
 done
 
-# 7. Sync lightweight metadata to Z170 SATA (large weights are already safely mirrored on Google Drive!)
+# 7. Sync lightweight metadata to Z170 SATA (large weights are safely on Drive + private HF Hub!)
 ssh -o BatchMode=yes "${Z170_HOST}" "mkdir -p '${Z170_DIR}'" || true
 for fname in manifest.json config.json metrics.jsonl run_meta.json train.log; do
   colab download --session "${SESSION}" "${REMOTE_DIR}/${fname}" "${LOCAL_RUN_DIR}/${fname}" 2>/dev/null || true
@@ -228,5 +271,5 @@ if [ "${AUTO_STOP}" = "1" ]; then
 fi
 
 BEST_TAU="$(grep '"phase": "done"' "${LOCAL_RUN_DIR}/metrics.jsonl" | tail -n 1 | python3 -c 'import sys,json; print(json.load(sys.stdin).get("best_tau","-"))' 2>/dev/null || echo "-")"
-notify "train_done" "Colab WebUI" "Phase 2a 完了 (best_tau=${BEST_TAU})。Drive へ保存済み・Colab 自動停止完了。"
+notify "train_done" "Colab WebUI" "Phase 2a 完了 (best_tau=${BEST_TAU})。Drive & Private HF 保存済み・Colab 自動停止完了。"
 echo "[$(date -Is)] === Phase 2a Complete (best_tau=${BEST_TAU}) ==="

@@ -74,12 +74,31 @@ def save_weights(state_dict: dict[str, torch.Tensor], path: Path) -> Path:
         return pt_path
 
 
+_HF_REPO_ID: str | None = None
+_HF_PREFIX: str = ""
+
+
 def mirror_file(src: Path, mirror_dir: Path | None, rel_name: str | None = None) -> None:
-    if mirror_dir is None or not src.exists():
+    if not src.exists():
         return
-    dst = mirror_dir / (rel_name or src.name)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
+    name = rel_name or src.name
+    if mirror_dir is not None:
+        dst = mirror_dir / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    # Also push durable weights/checkpoints to private HF repo if configured
+    if _HF_REPO_ID and (name.endswith(".safetensors") or name.endswith(".pt") or name == "manifest.json"):
+        tok = os.environ.get("HF_TOKEN")
+        if tok:
+            try:
+                from huggingface_hub import HfApi
+                api = HfApi(token=tok)
+                api.create_repo(repo_id=_HF_REPO_ID, private=True, exist_ok=True)
+                path_in_repo = f"{_HF_PREFIX}/{name}".lstrip("/")
+                api.upload_file(path_or_fileobj=str(src), path_in_repo=path_in_repo, repo_id=_HF_REPO_ID)
+                print(f"[hf-mirror] uploaded {path_in_repo} -> {_HF_REPO_ID}", flush=True)
+            except Exception as e:
+                print(f"[hf-mirror] warning: failed to upload {name}: {e}", flush=True)
 
 
 def write_manifest(out_dir: Path, cfg: DFly2Config, summary: dict[str, Any], mirror_dir: Path | None) -> None:
@@ -725,6 +744,8 @@ def main() -> None:
     parser.add_argument("--hf-dataset", type=str, default="HuggingFaceFW/fineweb-edu")
     parser.add_argument("--out-dir", type=Path, default=Path("runs/smoke"))
     parser.add_argument("--mirror-dir", type=Path, default=None, help="Optional Google Drive mirror dir")
+    parser.add_argument("--hf-repo", type=str, default=None, help="Optional private HF repo for weight/checkpoint backup")
+    parser.add_argument("--hf-prefix", type=str, default="", help="Subdir prefix inside --hf-repo")
     parser.add_argument("--skip-extract", action="store_true")
     parser.add_argument("--num-samples", type=int, default=24)
     parser.add_argument("--seq-len", type=int, default=4096)
@@ -741,6 +762,9 @@ def main() -> None:
     parser.add_argument("--warmup-steps", type=int, default=20)
     args = parser.parse_args()
 
+    global _HF_REPO_ID, _HF_PREFIX
+    _HF_REPO_ID = args.hf_repo
+    _HF_PREFIX = args.hf_prefix
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if args.synthetic_e2e:
         run_synthetic_e2e(args.out_dir, steps=args.steps, device=device)
