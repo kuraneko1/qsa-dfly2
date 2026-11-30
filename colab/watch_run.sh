@@ -51,7 +51,7 @@ SSHEOF
 }
 
 if [ "${1:-}" = "--verify-only" ]; then
-  verify_on_z170 "$4" "" "$2" "$3" "0"
+  verify_on_z170 "$4" "NONE" "$2" "$3" "0"
   exit 0
 fi
 
