@@ -266,17 +266,18 @@ class StratifiedTokenStream:
         }
         if data_mix == "onpolicy":
             # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus
-            dao_all = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 11)
-            whittle_long = _infinite_pretokenized_stream("logic65/whittle-distill-qwen3.8-27b", seq_len, seed + 12)
+            dao_en = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 11)
+            whittle_math = _infinite_pretokenized_stream("logic65/whittle-distill-qwen3.8-27b", seq_len, seed + 12)
+            whittle_code = _infinite_pretokenized_stream("logic65/whittle-distill-qwen3.8-27b", seq_len, seed + 22)
             dao_code = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 13, source_filter="code")
-            dao_math = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 14, source_filter="math")
+            math_qsa = _infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, seed + 1)
             ja_onpolicy = _infinite_messages_chat_stream("Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K", 18000, seed + 15)
             en_qsa = _infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3)
             ja_qsa = _ja_mixed_stream(seed)
             stream_map: dict[str, Iterator] = {
-                "math": _blend_streams(dao_math, whittle_long, secondary_every=4),
-                "code": _blend_streams(dao_code, whittle_long, secondary_every=4),
-                "en": _blend_streams(dao_all, en_qsa, secondary_every=5),
+                "math": _blend_streams(whittle_math, math_qsa, secondary_every=5),
+                "code": _blend_streams(dao_code, whittle_code, secondary_every=4),
+                "en": _blend_streams(dao_en, en_qsa, secondary_every=5),
                 "ja": _blend_streams(ja_onpolicy, ja_qsa, secondary_every=5),
             }
         else:
