@@ -182,37 +182,127 @@ def _ja_mixed_stream(seed: int) -> Iterator[str]:
         toggle += 1
 
 
+def _infinite_pretokenized_stream(ds_name: str, seq_len: int, seed: int, source_filter: str | None = None) -> Iterator[list[int]]:
+    """Infinite packed token-ID stream from pre-tokenized Qwen3.8-27B on-policy datasets."""
+    from datasets import load_dataset
+    epoch = 0
+    while True:
+        buf: list[int] = []
+        try:
+            ds = load_dataset(ds_name, split="train", streaming=True)
+            ds = ds.shuffle(seed=seed + epoch * 997, buffer_size=512)
+            for row in ds:
+                if source_filter is not None:
+                    src = str(row.get("source", "") or row.get("kind", "")).lower()
+                    if source_filter == "code" and not any(k in src for k in ("code", "agent", "swe", "prog")):
+                        continue
+                    if source_filter == "math" and not any(k in src for k in ("math", "gsm", "aime", "reason", "olymp", "science")):
+                        continue
+                ids = row.get("input_ids")
+                if not isinstance(ids, list) or len(ids) < 64:
+                    continue
+                buf.extend(int(x) for x in ids)
+                while len(buf) >= seq_len:
+                    yield buf[:seq_len]
+                    buf = buf[seq_len:]
+        except Exception as e:
+            print(f"[stream] warning on pretokenized {ds_name} (epoch={epoch}): {e}", flush=True)
+            time.sleep(2.0)
+        epoch += 1
+
+
+def _infinite_messages_chat_stream(ds_name: str, target_chars: int, seed: int) -> Iterator[str]:
+    """Infinite packed Qwen3.8 chat stream from messages=[{role, content}, ...] on-policy datasets."""
+    from datasets import load_dataset
+    epoch = 0
+    while True:
+        buf, buf_len = [], 0
+        try:
+            ds = load_dataset(ds_name, split="train", streaming=True)
+            ds = ds.shuffle(seed=seed + epoch * 997, buffer_size=512)
+            for row in ds:
+                msgs = row.get("messages")
+                if not isinstance(msgs, list) or not msgs:
+                    continue
+                parts = []
+                for m in msgs:
+                    role = m.get("role", "user")
+                    content = m.get("content", "")
+                    if content:
+                        parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+                txt = "\n".join(parts)
+                if len(txt) < 120:
+                    continue
+                buf.append(txt)
+                buf_len += len(txt)
+                if buf_len >= target_chars:
+                    yield "\n\n".join(buf)
+                    buf, buf_len = [], 0
+        except Exception as e:
+            print(f"[stream] warning on messages {ds_name} (epoch={epoch}): {e}", flush=True)
+            time.sleep(2.0)
+        epoch += 1
+
+
+def _blend_streams(primary: Iterator, secondary: Iterator, secondary_every: int = 5) -> Iterator:
+    """Yields (secondary_every-1) items from primary, then 1 item from secondary (e.g. 80/20 on-policy + QSA long-ctx)."""
+    idx = 0
+    while True:
+        idx += 1
+        yield next(secondary if (idx % secondary_every == 0) else primary)
+
+
 class StratifiedTokenStream:
     """4 dedicated per-domain background queues (math / code / en / ja) for stratified balanced batching."""
 
-    def __init__(self, tokenizer, seq_len: int, seed: int = 2026, queue_size: int = 6) -> None:
+    def __init__(self, tokenizer, seq_len: int, seed: int = 2026, queue_size: int = 6, data_mix: str = "onpolicy") -> None:
         self.tokenizer = tokenizer
         self.seq_len = seq_len
         self.seed = seed
+        self.data_mix = data_mix
         self.stop_event = threading.Event()
         self.queues: dict[str, "queue.Queue[torch.Tensor]"] = {
             d: queue.Queue(maxsize=queue_size) for d in DOMAINS
         }
-        stream_map: dict[str, Iterator[str]] = {
-            "math": _infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, seed + 1),
-            "code": _infinite_packed_stream("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "code_chat", 24000, seed + 2),
-            "en": _infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3),
-            "ja": _ja_mixed_stream(seed),
-        }
+        if data_mix == "onpolicy":
+            # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus
+            dao_all = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 11)
+            whittle_long = _infinite_pretokenized_stream("logic65/whittle-distill-qwen3.8-27b", seq_len, seed + 12)
+            dao_code = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 13, source_filter="code")
+            dao_math = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 14, source_filter="math")
+            ja_onpolicy = _infinite_messages_chat_stream("Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K", 18000, seed + 15)
+            en_qsa = _infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3)
+            ja_qsa = _ja_mixed_stream(seed)
+            stream_map: dict[str, Iterator] = {
+                "math": _blend_streams(dao_math, whittle_long, secondary_every=4),
+                "code": _blend_streams(dao_code, whittle_long, secondary_every=4),
+                "en": _blend_streams(dao_all, en_qsa, secondary_every=5),
+                "ja": _blend_streams(ja_onpolicy, ja_qsa, secondary_every=5),
+            }
+        else:
+            stream_map = {
+                "math": _infinite_packed_stream("open-r1/OpenR1-Math-220k", "default", "math_chat", 26000, seed + 1),
+                "code": _infinite_packed_stream("ise-uiuc/Magicoder-Evol-Instruct-110K", None, "code_chat", 24000, seed + 2),
+                "en": _infinite_packed_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "raw", 26000, seed + 3),
+                "ja": _ja_mixed_stream(seed),
+            }
         self.threads = []
         for dom, it in stream_map.items():
             t = threading.Thread(target=self._worker, args=(dom, it), daemon=True)
             t.start()
             self.threads.append(t)
 
-    def _worker(self, dom: str, it: Iterator[str]) -> None:
+    def _worker(self, dom: str, it: Iterator) -> None:
         q = self.queues[dom]
         while not self.stop_event.is_set():
             try:
-                txt = next(it)
+                item = next(it)
             except Exception:
                 continue
-            ids = self.tokenizer.encode(txt, add_special_tokens=True)
+            if isinstance(item, list):
+                ids = item
+            else:
+                ids = self.tokenizer.encode(item, add_special_tokens=True)
             if len(ids) < max(512, self.seq_len // 2):
                 continue
             t_ids = torch.tensor(ids[: self.seq_len], dtype=torch.long)
@@ -445,7 +535,8 @@ def train_online(args: argparse.Namespace) -> None:
         return run_teacher_batch_on_gpu([seq_ids_cpu])[0]
 
     # 4. Stratified 4-Domain Token Stream + Balanced Fixed Val Set (val_per_domain each)
-    stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6)
+    stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6, data_mix=args.data_mix)
+    print(f'[online-v2] Data mix: {args.data_mix}', flush=True)
     val_per_dom = max(1, args.val_samples // len(DOMAINS))
     val_cache: dict[str, list[dict]] = {d: [] for d in DOMAINS}
     print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs)...", flush=True)
@@ -768,6 +859,7 @@ def main() -> None:
     p.add_argument("--save-every", type=int, default=150)
     p.add_argument("--val-samples", type=int, default=12)
     p.add_argument("--seed", type=int, default=2026)
+    p.add_argument("--data-mix", choices=["onpolicy", "offpolicy"], default="onpolicy", help="onpolicy = 80% Qwen3.8-27B self-generated + 20% QSA long-ctx")
     p.add_argument("--fp8-teacher", action="store_true")
     p.add_argument("--fp8-drafter", action="store_true")
     p.add_argument("--compile", action="store_true")

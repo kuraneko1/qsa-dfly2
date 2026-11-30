@@ -23,7 +23,8 @@ TEACHER_BATCH="${TEACHER_BATCH:-2}"
 CHUNK_BLOCKS="${CHUNK_BLOCKS:-64}"
 LOSS_MODE="${LOSS_MODE:-topk}"          # "topk" (fast) or "exact"
 TOPK="${TOPK:-128}"
-SEED="${SEED:-4096}"                    # Distinct from Phase 3 (2026) so stream order is fresh
+SEED="${SEED:-4096}"
+DATA_MIX="${DATA_MIX:-onpolicy}"                    # Distinct from Phase 3 (2026) so stream order is fresh
 FP8_TEACHER="${FP8_TEACHER:-1}"
 FP8_DRAFTER="${FP8_DRAFTER:-1}"
 USE_COMPILE="${USE_COMPILE:-1}"
@@ -31,7 +32,7 @@ USE_COMPILE="${USE_COMPILE:-1}"
 # Warm start & backup targets (Google Drive 20TiB primary, Private HF optional)
 WARM_START_GDRIVE="${WARM_START_GDRIVE:-gdrive:qsa-dfly2-archive/dfly2-p3/best.safetensors}"
 GDRIVE_DEST="${GDRIVE_DEST:-gdrive:qsa-dfly2-archive/${SESSION}}"
-HF_REPO="${HF_REPO:-higa2515/qsa-dfly2-checkpoints}"  # Set HF_REPO="" to use Google Drive only
+HF_REPO="${HF_REPO:-}"  # Set HF_REPO="" to use Google Drive only
 HF_PREFIX="${HF_PREFIX:-${SESSION}}"
 # ===================================================================
 
@@ -183,7 +184,7 @@ cmd = [
     "--eval-every", "${EVAL_EVERY}",
     "--save-every", "${SAVE_EVERY}",
     "--val-samples", "${VAL_SAMPLES}",
-    "--seed", "${SEED}",
+    "--seed", "${SEED}", "--data-mix", "${DATA_MIX}",
     "--gdrive-dest", "${GDRIVE_DEST}",
 ]
 if "${FP8_TEACHER}" == "1": cmd.append("--fp8-teacher")
