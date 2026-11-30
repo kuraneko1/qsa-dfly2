@@ -50,7 +50,7 @@ def collect_ja_prompts(num_prompts: int, seed: int) -> list[dict]:
 
     rng = random.Random(seed)
     sources = [
-        ("llm-jp/magpie-sft-v1.0", None, "train", int(num_prompts * 0.60)),
+        ("llm-jp/magpie-sft-v1.0", None, "train", int(num_prompts * 0.70)),
         ("Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K", None, "train", int(num_prompts * 0.30)),
         ("llm-jp/llm-jp-instructions", None, "train", int(num_prompts * 0.15)),
     ]
