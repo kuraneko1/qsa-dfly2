@@ -437,7 +437,8 @@ def extract_real_qsa_cache(
         handles.append(lm.layers[il].self_attn.register_forward_pre_hook(make_qsa_pre_hook(il), with_kwargs=True))
     handles.append(lm.layers[-1].register_forward_hook(last_layer_hook))
 
-    texts = load_text_samples(data_path, num_samples * 2, hf_dataset, mix_domains=mix_domains, skip_offset=skip_offset)
+    req_n = int(num_samples * 1.15) + 4 if mix_v2 else num_samples * 2
+    texts = load_text_samples(data_path, req_n, hf_dataset, mix_domains=mix_domains, skip_offset=skip_offset, mix_v2=mix_v2)
     saved = 0
     for txt in texts:
         if saved >= num_samples:
