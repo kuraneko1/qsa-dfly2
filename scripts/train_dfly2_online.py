@@ -31,7 +31,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Sequence
 
 import torch
 import torch.nn.functional as F
@@ -442,21 +442,34 @@ class StratifiedTokenStream:
         buf_doc: list[int] = []
         doc_counter = 10_000_000  # distinct range from pretokenized doc_ids
 
-        def _emit(ids_c: list[int], msk_c: list[bool], doc_c: list[int]) -> None:
-            t_ids = torch.tensor(ids_c, dtype=torch.long)
-            t_msk = torch.tensor(msk_c, dtype=torch.bool)
-            t_doc = torch.tensor(doc_c, dtype=torch.long)
+        def _put_item(obj) -> None:
             while not self.stop_event.is_set():
                 try:
-                    q.put((t_ids, t_msk, t_doc), timeout=0.5)
+                    q.put(obj, timeout=0.5)
                     return
                 except queue.Full:
                     continue
 
+        def _emit(ids_c: list[int], msk_c: list[bool], doc_c: list[int]) -> None:
+            t_ids = torch.tensor(ids_c, dtype=torch.long)
+            t_msk = torch.tensor(msk_c, dtype=torch.bool)
+            t_doc = torch.tensor(doc_c, dtype=torch.long)
+            _put_item((t_ids, t_msk, t_doc))
+
+        consec_err = 0
         while not self.stop_event.is_set():
             try:
                 item = next(it)
-            except Exception:
+                consec_err = 0
+            except StopIteration:
+                _put_item(RuntimeError(f"Data stream exhausted for domain '{dom}'"))
+                return
+            except Exception as exc:
+                consec_err += 1
+                if consec_err >= 20:
+                    _put_item(RuntimeError(f"Data stream for domain '{dom}' failed {consec_err}x: {exc}"))
+                    return
+                time.sleep(0.5)
                 continue
             if isinstance(item, tuple) and len(item) == 3:
                 ids, msk, doc = item
@@ -489,10 +502,83 @@ class StratifiedTokenStream:
                 buf_doc = buf_doc[self.seq_len :]
 
     def next_seq(self, domain: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self.queues[domain].get()
+        item = self.queues[domain].get()
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
     def close(self) -> None:
         self.stop_event.set()
+
+
+def sort_domains_by_length(rows_step: dict[str, tuple[torch.Tensor, ...]], domains: Sequence[str] = DOMAINS) -> list[str]:
+    """Order domains by bucket sequence length so Teacher B=2 pairs short with short and long with long."""
+    return sorted(domains, key=lambda d: int(rows_step[d][0].shape[0]))
+
+
+def domain_chunk_divisor(chunks_step: dict[str, int], dom: str, balance_mode: str) -> float:
+    """Loss denominator per micro-chunk: domain-equal prevents short-doc domains (e.g. JA NoThink) from shrinking."""
+    if balance_mode == "equal":
+        n_active = sum(1 for c in chunks_step.values() if c > 0)
+        return float(max(1, n_active) * max(1, chunks_step[dom]))
+    if balance_mode == "chunk":
+        return float(max(1, sum(chunks_step.values())))
+    raise ValueError(f"unknown domain_loss_balance: {balance_mode}")
+
+
+def _load_mtp_fusion_from_hf(model, lm, model_id: str) -> dict[str, torch.Tensor] | None:
+    """Fetch Qwen3.8's trained mtp.* fusion weights from module or directly from safetensors shards."""
+    mtp_mod = getattr(model, "mtp", None) or getattr(lm, "mtp", None)
+    if mtp_mod is not None and hasattr(mtp_mod, "fc"):
+        return {
+            "pre_fc_norm_emb": mtp_mod.pre_fc_norm_embedding.weight.detach().cpu(),
+            "pre_fc_norm_hid": mtp_mod.pre_fc_norm_hidden.weight.detach().cpu(),
+            "fc": mtp_mod.fc.weight.detach().cpu(),
+        }
+    need = {
+        "pre_fc_norm_emb": "mtp.pre_fc_norm_embedding.weight",
+        "pre_fc_norm_hid": "mtp.pre_fc_norm_hidden.weight",
+        "fc": "mtp.fc.weight",
+    }
+    try:
+        from safetensors import safe_open
+
+        model_dir = Path(model_id)
+        if model_dir.is_dir():
+            idx_path = model_dir / "model.safetensors.index.json"
+            if not idx_path.exists():
+                single = model_dir / "model.safetensors"
+                if single.exists():
+                    with safe_open(str(single), framework="pt", device="cpu") as f:
+                        if all(k in f.keys() for k in need.values()):
+                            return {alias: f.get_tensor(k) for alias, k in need.items()}
+                return None
+
+            def _shard_path(fname: str) -> str:
+                return str(model_dir / fname)
+        else:
+            from huggingface_hub import hf_hub_download
+
+            idx_path = Path(hf_hub_download(model_id, "model.safetensors.index.json"))
+
+            def _shard_path(fname: str) -> str:
+                return hf_hub_download(model_id, fname)
+
+        wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
+        if not all(k in wm for k in need.values()):
+            return None
+        by_shard: dict[str, list[tuple[str, str]]] = {}
+        for alias, key in need.items():
+            by_shard.setdefault(wm[key], []).append((alias, key))
+        out: dict[str, torch.Tensor] = {}
+        for shard_name, items in by_shard.items():
+            with safe_open(_shard_path(shard_name), framework="pt", device="cpu") as f:
+                for alias, key in items:
+                    out[alias] = f.get_tensor(key)
+        return out
+    except Exception as e:
+        print(f"[online-v2] warning reading mtp.* fusion weights from {model_id}: {e}", flush=True)
+        return None
 
 
 def build_anchor_pools(
@@ -529,6 +615,8 @@ def train_online(args: argparse.Namespace) -> None:
         raise ValueError(
             f"anchors_per_seq ({args.anchors_per_seq}) must be a positive multiple of anchor_batch ({args.anchor_batch})"
         )
+    if args.data_mix == "v2" and args.val_pct <= 0.0 and args.eval_every > 0:
+        raise ValueError("--val-pct must be > 0 when --data-mix v2 and --eval-every > 0")
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     if torch.cuda.is_available():
@@ -585,10 +673,14 @@ def train_online(args: argparse.Namespace) -> None:
         "val_pct": args.val_pct,
         "dpace_target": args.dpace_target,
         "argmax_ce_weight": args.argmax_ce_weight,
+        "teacher_temp": args.teacher_temp,
+        "domain_loss_balance": args.domain_loss_balance,
         "select_metric": args.select_metric,
         "eval_draft_vocab": str(args.eval_draft_vocab) if args.eval_draft_vocab else None,
         "fp8_teacher": args.fp8_teacher,
+        "fp8_teacher_granularity": args.fp8_teacher_granularity,
         "fp8_drafter": args.fp8_drafter,
+        "reinit_mtp_fusion": args.reinit_mtp_fusion,
         "compile": args.compile,
         "fla_enabled": fla_ok,
         "lr": args.lr,
@@ -637,18 +729,15 @@ def train_online(args: argparse.Namespace) -> None:
             "mlp.up_proj.weight": layer.mlp.up_proj.weight.detach().cpu(),
             "mlp.down_proj.weight": layer.mlp.down_proj.weight.detach().cpu(),
         }
-    mtp_fusion = None
-    mtp_mod = getattr(model, "mtp", None) or getattr(lm, "mtp", None)
-    if mtp_mod is not None and hasattr(mtp_mod, "fc"):
-        mtp_fusion = {
-            "pre_fc_norm_emb": mtp_mod.pre_fc_norm_embedding.weight.detach().cpu(),
-            "pre_fc_norm_hid": mtp_mod.pre_fc_norm_hidden.weight.detach().cpu(),
-            "fc": mtp_mod.fc.weight.detach().cpu(),
-        }
+    mtp_fusion = _load_mtp_fusion_from_hf(model, lm, args.model_id)
+    if mtp_fusion is not None:
+        print("[online-v2] MTP fusion weights: loaded (pre_fc_norm_embedding, pre_fc_norm_hidden, fc)", flush=True)
+    else:
+        print("[online-v2] MTP fusion weights: not found (using random init for inj_proj)", flush=True)
     bundle = {"paired_layers_sd": paired_sd, "mtp_fusion": mtp_fusion}
 
     if args.fp8_teacher and device.type == "cuda":
-        ok = maybe_enable_fp8_teacher(lm)
+        ok = maybe_enable_fp8_teacher(lm, granularity=args.fp8_teacher_granularity)
         print(f"[online-v2] FP8 Teacher enabled: {ok} (vram={torch.cuda.memory_allocated()/(1024**3):.1f}GB)", flush=True)
 
     # 2. Initialize 3-layer Drafter
@@ -661,6 +750,13 @@ def train_online(args: argparse.Namespace) -> None:
             raise FileNotFoundError(f"FATAL: --init-weights file not found: {args.init_weights}")
         raw_drafter.load_state_dict(st_load(str(args.init_weights), device=str(device)), strict=True)
         print(f"[online-v2] Warm-started drafter from {args.init_weights}", flush=True)
+        if args.reinit_mtp_fusion and mtp_fusion is not None:
+            raw_drafter.init_mtp_fusion_from_target(
+                mtp_fusion["pre_fc_norm_emb"],
+                mtp_fusion["pre_fc_norm_hid"],
+                mtp_fusion["fc"],
+            )
+            print("[online-v2] Re-initialized inj_* from Teacher mtp.* fusion weights", flush=True)
 
     if args.fp8_drafter and device.type == "cuda":
         ok = maybe_enable_fp8_drafter(raw_drafter)
@@ -882,12 +978,14 @@ def train_online(args: argparse.Namespace) -> None:
         target_ids = input_ids[prev_pos + 1]
         return draft_h, teacher_h, target_ids
 
-    def run_validation(eval_step: int) -> tuple[float, dict[str, float], list[float]]:
+    def run_validation(eval_step: int, best_so_far: float | None = None) -> tuple[float, dict[str, float], list[float]]:
         drafter.eval()
         dom_val_tau: dict[str, float] = {}
         all_val_taus: list[float] = []
         all_vslots: list[list[float]] = []
         g_sum: dict[str, float] = {}
+        o_sum: dict[str, float] = {}
+        c_sum: dict[str, float] = {}
         g_n: dict[str, int] = {}
         g_slots = torch.zeros(cfg.gamma, dtype=torch.float64)
         with torch.no_grad():
@@ -921,9 +1019,13 @@ def train_online(args: argparse.Namespace) -> None:
                             v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
                     dh_v, th_v, tgt_v = forward_anchors(vs_gpu, v_anchors, is_eval=True)
                     vt, vslots = compute_slot_acceptance_metrics(dh_v, th_v, head_w, target_norm)
-                    gt, gslots, gn = greedy_chain_metrics(dh_v, th_v, head_w, tgt_v, target_norm, draft_vocab_mask,
-                                                          chunk_blocks=args.chunk_blocks)
+                    gt, gslots, gn, ot, cr = greedy_chain_metrics(
+                        dh_v, th_v, head_w, tgt_v, target_norm, draft_vocab_mask,
+                        chunk_blocks=args.chunk_blocks, return_oracle=True,
+                    )
                     g_sum[dom] = g_sum.get(dom, 0.0) + gt * gn
+                    o_sum[dom] = o_sum.get(dom, 0.0) + ot * gn
+                    c_sum[dom] = c_sum.get(dom, 0.0) + cr * gn
                     g_n[dom] = g_n.get(dom, 0) + gn
                     g_slots += torch.tensor(gslots, dtype=torch.float64) * gn
                     d_taus.append(vt)
@@ -937,6 +1039,9 @@ def train_online(args: argparse.Namespace) -> None:
         greedy_tau = sum(g_sum.values()) / g_total
         dom_greedy = {d: round(g_sum[d] / max(1, g_n[d]), 4) for d in g_sum}
         greedy_slots = [round(float(x) / g_total, 4) for x in g_slots]
+        oracle_greedy_tau = sum(o_sum.values()) / g_total
+        dom_oracle = {d: round(o_sum[d] / max(1, g_n[d]), 4) for d in o_sum}
+        teacher_data_agree = sum(c_sum.values()) / g_total
         append_metric(
             metrics_path,
             {
@@ -950,14 +1055,20 @@ def train_online(args: argparse.Namespace) -> None:
                 "greedy_tau": round(greedy_tau, 4),
                 "domain_greedy_tau": dom_greedy,
                 "greedy_slot_acc": greedy_slots,
+                "oracle_greedy_tau": round(oracle_greedy_tau, 4),
+                "domain_oracle_greedy_tau": dom_oracle,
+                "teacher_data_agree": round(teacher_data_agree, 4),
                 "select_metric": args.select_metric,
                 "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
                 "elapsed_sec": round(elapsed_offset + (time.time() - t0), 2),
             },
             None,
         )
+        sel_val = greedy_tau if args.select_metric == "greedy_tau" else val_tau
+        best_lbl = "baseline" if best_so_far is None else f"best={max(best_so_far, sel_val):.4f}"
         print(
-            f"[eval {eval_step:05d}] greedy_tau={greedy_tau:.4f} slots={greedy_slots} | "
+            f"[eval {eval_step:05d}] greedy_tau={greedy_tau:.4f} (oracle={oracle_greedy_tau:.4f}, "
+            f"t_agree={teacher_data_agree:.3f}, {best_lbl}) slots={greedy_slots} | "
             + " ".join(f"{k}={v:.3f}" for k, v in dom_greedy.items())
             + f" || prob val_tau={val_tau:.4f}",
             flush=True,
@@ -981,10 +1092,8 @@ def train_online(args: argparse.Namespace) -> None:
     try:
         # Step 0 baseline validation (warm-start reference)
         if start_step == 0 and args.eval_every > 0:
-            v0, dom_v0, _ = run_validation(0)
+            v0, dom_v0, _ = run_validation(0, best_so_far=None)
             best_tau = v0
-            dstr0 = " ".join(f"{k}={v:.3f}" for k, v in dom_v0.items())
-            print(f"[eval 00000] baseline {args.select_metric}={v0:.4f} | {dstr0}", flush=True)
 
         for step in range(start_step + 1, args.steps + 1):
             if stop_flag.exists():
@@ -1029,8 +1138,9 @@ def train_online(args: argparse.Namespace) -> None:
             if total_micro_step == 0:
                 print(f"[step {step:05d}] no valid anchors in this step's rows; skipped", flush=True)
                 continue
-            for gi in range(0, len(DOMAINS), tb):
-                dom_grp = DOMAINS[gi : gi + tb]
+            step_domains = sort_domains_by_length(rows_step)
+            for gi in range(0, len(step_domains), tb):
+                dom_grp = step_domains[gi : gi + tb]
                 pairs_grp = [rows_step[d] for d in dom_grp]
                 seqs_grp = [p[0] for p in pairs_grp]
                 msks_grp = [p[1] for p in pairs_grp]
@@ -1068,6 +1178,7 @@ def train_online(args: argparse.Namespace) -> None:
                         valid_any = v_any_cpu.to(device, non_blocking=True) if v_any_cpu.numel() >= 32 else None
                     dom_dh, dom_th = None, None
                     n_chunks_dom = chunks_step[dom]
+                    loss_denom = domain_chunk_divisor(chunks_step, dom, args.domain_loss_balance)
                     anchors_dom = anchors_step[dom].to(device, non_blocking=True) if v2 else None
                     for c_idx in range(n_chunks_dom):
                         if v2:
@@ -1096,7 +1207,8 @@ def train_online(args: argparse.Namespace) -> None:
                             topk=args.topk,
                             dpace_target=args.dpace_target,
                             argmax_ce_weight=args.argmax_ce_weight,
-                        ) / total_micro_step
+                            teacher_temp=args.teacher_temp,
+                        ) / loss_denom
                         loss.backward()
                         accum_loss_t += loss.detach()
                         if is_tau_step and c_idx == n_chunks_dom - 1:
@@ -1163,9 +1275,7 @@ def train_online(args: argparse.Namespace) -> None:
             )
 
             if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps):
-                val_tau, dom_val_tau, _ = run_validation(step)
-                dstr_v = " ".join(f"{k}={v:.3f}" for k, v in dom_val_tau.items())
-                print(f"[eval {step:05d}] {args.select_metric}={val_tau:.4f} (best={best_tau:.4f}) | {dstr_v}", flush=True)
+                val_tau, dom_val_tau, _ = run_validation(step, best_so_far=best_tau)
                 if val_tau > best_tau:
                     best_tau = val_tau
                     best_path = save_weights(raw_drafter.state_dict(), out_dir / "best.safetensors")
@@ -1312,11 +1422,18 @@ def main() -> None:
     p.add_argument("--dpace-target", choices=["teacher_argmax", "data", "overlap"], default="teacher_argmax",
                    help="token whose drafter prob drives D-PACE weights: teacher argmax matches greedy verification")
     p.add_argument("--argmax-ce-weight", type=float, default=0.0, help="optional aux CE on the teacher argmax (greedy deploy); try 0.1-0.3")
+    p.add_argument("--teacher-temp", type=float, default=1.0, help="optional teacher logit temperature (<1 sharpens top-1 for greedy deploy)")
+    p.add_argument("--domain-loss-balance", choices=["equal", "chunk"], default="equal",
+                   help="equal = each active domain gets equal gradient weight per step regardless of chunk count; chunk = proportional to chunks")
     p.add_argument("--eval-draft-vocab", type=Path, default=None, help="restrict the drafter argmax in greedy eval to this shortlist (engine --draft-vocab-file)")
     p.add_argument("--select-metric", choices=["greedy_tau", "val_tau"], default="greedy_tau",
                    help="best.safetensors selection: greedy_tau (greedy chain acceptance) or the Phase 4 probabilistic val_tau")
     p.add_argument("--fp8-teacher", action="store_true")
+    p.add_argument("--fp8-teacher-granularity", choices=["per_row", "per_tensor"], default="per_row",
+                   help="FP8 activation scale granularity for Teacher (per_row isolates padded buckets)")
     p.add_argument("--fp8-drafter", action="store_true")
+    p.add_argument("--reinit-mtp-fusion", action="store_true",
+                   help="with --init-weights, overwrite inj_* weights from Teacher mtp.* fusion weights")
     p.add_argument("--compile", action="store_true")
     args = p.parse_args()
     train_online(args)

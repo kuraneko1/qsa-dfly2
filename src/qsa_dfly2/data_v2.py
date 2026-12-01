@@ -32,6 +32,7 @@ ukisai/) replaces the Hub for offline smoke tests or pre-downloaded Colab data.
 """
 from __future__ import annotations
 
+import functools
 import glob
 import hashlib
 import os
@@ -153,20 +154,31 @@ def conv_pretok(ids_key: str = "input_ids", n_prompt_key: str = "n_prompt_tokens
     return _conv
 
 
-def conv_dao(row: dict, tok=None) -> Doc | None:
+def conv_dao(row: dict, tok=None, source: str = "dao") -> Doc | None:
     ids, msk = row.get("input_ids"), row.get("loss_mask")
     if not ids or not msk or len(ids) != len(msk):
         return None
-    return Doc(list(ids), [bool(x) for x in msk], "dao", str(row.get("primary_id") or row.get("row_id")))
+    return Doc(list(ids), [bool(x) for x in msk], source, str(row.get("primary_id") or row.get("row_id")))
 
 
-def conv_jonas(row: dict, tok=None) -> Doc | None:
+def conv_jonas(row: dict, tok=None, source: str = "jonas") -> Doc | None:
     if row.get("finish") != "stop":
         return None
     p, c = row.get("prompt_ids") or [], row.get("completion_ids") or []
     if not p or not c:
         return None
-    return Doc(list(p) + list(c), [False] * len(p) + [True] * len(c), "jonas", str(row.get("id")))
+    return Doc(list(p) + list(c), [False] * len(p) + [True] * len(c), source, str(row.get("id")))
+
+
+def _first_user_key(row: dict, msg_key: str) -> str | None:
+    k = row.get("trial_name") or row.get("id")
+    if k:
+        return str(k)
+    msgs = row.get(msg_key) or []
+    user = next((m.get("content") for m in msgs if m.get("role") == "user"), None)
+    if not user:
+        return None
+    return hashlib.sha1(user.encode("utf-8", "ignore")).hexdigest()
 
 
 def conv_think_messages(source: str, msg_key: str = "messages") -> Callable[[dict, object], Doc | None]:
@@ -180,7 +192,7 @@ def conv_think_messages(source: str, msg_key: str = "messages") -> Callable[[dic
         reasoning, answer = split_think(ans)
         if reasoning is None:
             return None
-        key = str(row.get("trial_name") or row.get("id") or hashlib.sha1(user.encode("utf-8", "ignore")).hexdigest())
+        key = _first_user_key(row, msg_key) or hashlib.sha1(user.encode("utf-8", "ignore")).hexdigest()
         return encode_chat(tok, key, source, user, reasoning, answer, think=True)
     return _conv
 
@@ -188,15 +200,29 @@ def conv_think_messages(source: str, msg_key: str = "messages") -> Callable[[dic
 # --------------------------------------------------------------------------------------------------------------
 # Document -> fixed-shape training row
 # --------------------------------------------------------------------------------------------------------------
+def has_valid_anchor(msk: list[bool], gamma: int = 5) -> bool:
+    """Whether msk contains at least one valid anchor (index >= 1 with gamma + 1 contiguous True tokens)."""
+    need = gamma + 1
+    run = 0
+    for flag in msk[1:]:
+        if flag:
+            run += 1
+            if run >= need:
+                return True
+        else:
+            run = 0
+    return False
+
+
 def doc_to_row(doc: Doc, seq_len: int, buckets: tuple[int, ...] = DEFAULT_BUCKETS, gamma: int = 5,
                pad_id: int = PAD_ID) -> tuple[list[int], list[bool], list[int]] | None:
     """One document per row: truncate at seq_len, right-pad to the smallest bucket >= its length.
 
     Returns (ids, mask, doc_id) with doc_id = 0 on real tokens and -1 on padding, or None when the truncated
-    document has fewer than gamma + 1 generated tokens (no valid anchor).
+    document has no valid anchor (at least gamma + 1 contiguous generated tokens starting at index >= 1).
     """
     ids, msk = doc.ids[:seq_len], doc.mask[:seq_len]
-    if sum(msk) < gamma + 1:
+    if not has_valid_anchor(msk, gamma):
         return None
     n = len(ids)
     sizes = sorted(b for b in buckets if b <= seq_len) or [seq_len]
@@ -219,6 +245,7 @@ class Source:
     conv: Callable[[dict, object], Doc | None]
     columns: tuple[str, ...]  # parquet column projection on the Hub; () for JSON-lines sources
     keep: Callable[[dict], bool] | None = None
+    key_fn: Callable[[dict], str | None] | None = None
 
 
 def _rows_once(src: Source, seed: int, epoch: int, local_dir: str | None) -> Iterator[dict]:
@@ -248,6 +275,10 @@ def iter_docs(src: Source, tok, seed: int, split: str, val_pct: float, local_dir
             for row in _rows_once(src, seed, epoch, local_dir):
                 if src.keep is not None and not src.keep(row):
                     continue
+                if src.key_fn is not None:
+                    k = src.key_fn(row)
+                    if k is not None and is_heldout(k, val_pct) != (split == "val"):
+                        continue
                 doc = src.conv(row, tok)
                 if doc is None:
                     continue
@@ -273,31 +304,47 @@ JONAS_DOMAIN = {"code": "code", "math": "math", "chat": "en"}
 
 def make_sources() -> dict[str, list[tuple[Source, float]]]:
     """Domain -> [(source, weight)] for the four trainer domains (math / code / en / ja)."""
+    def _id_key(r: dict) -> str | None:
+        v = r.get("id")
+        return str(v) if v is not None else None
+
+    def _dao_key(r: dict) -> str | None:
+        v = r.get("primary_id") or r.get("row_id")
+        return str(v) if v is not None else None
+
     def whittle(dom):
         return Source(f"whittle_{dom}", "logic65/whittle-distill-qwen3.8-27b", "whittle", "*.parquet",
                       conv_pretok(source=f"whittle_{dom}"), ("id", "kind", "input_ids", "n_prompt_tokens", "answer_start"),
-                      keep=lambda r, d=dom: WHITTLE_DOMAIN.get(r.get("kind")) == d)
+                      keep=lambda r, d=dom: WHITTLE_DOMAIN.get(r.get("kind")) == d,
+                      key_fn=_id_key)
 
     def dao(dom):
-        return Source(f"dao_{dom}", "DaoCloud/Qwen3.8-27B-Drafter-SFT", "dao", "*.parquet", conv_dao,
+        return Source(f"dao_{dom}", "DaoCloud/Qwen3.8-27B-Drafter-SFT", "dao", "*.parquet",
+                      functools.partial(conv_dao, source=f"dao_{dom}"),
                       ("input_ids", "loss_mask", "source", "row_id", "primary_id"),
-                      keep=lambda r, d=dom: DAO_DOMAIN.get(r.get("source")) == d)
+                      keep=lambda r, d=dom: DAO_DOMAIN.get(r.get("source")) == d,
+                      key_fn=_dao_key)
 
     def mero(dom):
         return Source(f"mero_{dom}", "meromorphic/Qwen3.8-27B-Distillation-40K", "mero", "*.parquet",
                       conv_think_messages(f"mero_{dom}"), ("messages", "domain"),
-                      keep=lambda r, d=dom: MERO_DOMAIN.get(r.get("domain")) == d)
+                      keep=lambda r, d=dom: MERO_DOMAIN.get(r.get("domain")) == d,
+                      key_fn=lambda r: _first_user_key(r, "messages"))
 
     def jonas(dom):
         return Source(f"jonas_{dom}", "JonasLoos/Qwen3.8-27B-thinking-completions", "jonas", "train-*.parquet",
-                      conv_jonas, ("id", "domain", "finish", "prompt_ids", "completion_ids"),
-                      keep=lambda r, d=dom: JONAS_DOMAIN.get(r.get("domain")) == d)
+                      functools.partial(conv_jonas, source=f"jonas_{dom}"),
+                      ("id", "domain", "finish", "prompt_ids", "completion_ids"),
+                      keep=lambda r, d=dom: JONAS_DOMAIN.get(r.get("domain")) == d,
+                      key_fn=_id_key)
 
-    own_ja = Source("ja_think", "higa2515/ja-think-qwen38-27b", "ja_think", "shard_*.jsonl", conv_own_ja, ())
+    own_ja = Source("ja_think", "higa2515/ja-think-qwen38-27b", "ja_think", "shard_*.jsonl", conv_own_ja, (),
+                    key_fn=_id_key)
     takenoko = Source("takenoko", "Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K", "takenoko", "*.jsonl",
-                      conv_takenoko, ())
+                      conv_takenoko, (), key_fn=_id_key)
     ukisai = Source("ukisai", "ukisai/Qwen3.8-27B-multi-turn-agent-sft", "ukisai", "*.parquet",
-                    conv_think_messages("ukisai", msg_key="conversations"), ("conversations", "trial_name"))
+                    conv_think_messages("ukisai", msg_key="conversations"), ("conversations", "trial_name"),
+                    key_fn=lambda r: _first_user_key(r, "conversations"))
     return {
         "ja": [(own_ja, 0.6), (takenoko, 0.4)],
         "code": [(whittle("code"), 1.0), (dao("code"), 1.0), (mero("code"), 1.0), (jonas("code"), 0.5)],

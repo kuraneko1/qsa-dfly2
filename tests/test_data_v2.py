@@ -4,13 +4,16 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from qsa_dfly2 import data_v2 as dv  # noqa: E402
 from qsa_dfly2.fast_ops import _lk_dpace_from_logits_lean, _topk_dpace_from_logits, greedy_chain_metrics  # noqa: E402
+from train_dfly2_online import StratifiedTokenStream, domain_chunk_divisor, sort_domains_by_length  # noqa: E402
 
 
 class CharTok:
@@ -160,3 +163,137 @@ def test_dpace_target_changes_weights_and_ce_is_optional():
     assert torch.isfinite(tk) and tk_ce > tk
     # identical logits -> zero divergence loss whatever the D-PACE reference
     assert _lk_dpace_from_logits_lean(t, t, data, dpace_target="teacher_argmax").abs() < 1e-6
+
+
+def test_doc_to_row_rejects_fragmented_or_unanchored_masks():
+    # Fragmented mask: 8 True tokens total, but max contiguous run is 4 < gamma+1 (6)
+    frag_mask = [False, True, True, True, True, False, True, True, True, True, False]
+    assert not dv.has_valid_anchor(frag_mask, gamma=5)
+    assert dv.doc_to_row(dv.Doc(list(range(len(frag_mask))), frag_mask, "s", "k"), seq_len=64, gamma=5) is None
+
+    # Length 6 with msk[0]==True: sum==6, yet anchor_pool_v2 requires index >= 1 so no valid anchor exists
+    len6 = [True] * 6
+    assert not dv.has_valid_anchor(len6, gamma=5)
+    assert dv.doc_to_row(dv.Doc(list(range(6)), len6, "s", "k"), seq_len=64, gamma=5) is None
+
+    # Contiguous run of 6 starting at index 1 -> accepted and anchor_pool_v2 is non-empty
+    ok_mask = [False] + [True] * 6
+    row = dv.doc_to_row(dv.Doc(list(range(7)), ok_mask, "s", "k"), seq_len=64, gamma=5)
+    assert row is not None
+    pool = dv.anchor_pool_v2(torch.tensor(row[1]), torch.tensor(row[2]), gamma=5)
+    assert pool.tolist() == [1]
+
+
+def test_key_fn_matches_converters_and_skips_pre_conv_tokenization(monkeypatch):
+    tok = CharTok()
+    srcs = {s.name: s for lst in dv.make_sources().values() for s, _ in lst}
+    samples = {
+        "ja_think": {"id": "ja1", "finish_reason": "stop", "has_think_close": True, "input_ids": [1, 2, 3],
+                     "loss_mask": [0, 1, 1], "n_answer_tokens": 30},
+        "takenoko": {"id": "tk1", "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]},
+        "whittle_code": {"id": "wh1", "kind": "code", "input_ids": [1, 2, 3], "n_prompt_tokens": 1},
+        "dao_code": {"primary_id": "da1", "row_id": "r1", "source": "opencodeinstruct",
+                     "input_ids": [1, 2], "loss_mask": [0, 1]},
+        "mero_code": {"domain": "code", "messages": [{"role": "user", "content": "u"},
+                                                     {"role": "assistant", "content": "<think>t</think>a"}]},
+        "jonas_code": {"id": "jn1", "domain": "code", "finish": "stop", "prompt_ids": [1], "completion_ids": [2]},
+        "ukisai": {"trial_name": "uk1", "conversations": [{"role": "user", "content": "u"},
+                                                          {"role": "assistant", "content": "<think>t</think>a"}]},
+    }
+    for name, row in samples.items():
+        s = srcs[name]
+        doc = s.conv(row, tok)
+        assert doc is not None
+        assert doc.source == name
+        assert s.key_fn(row) == doc.key
+
+    # iter_docs must check key_fn before calling conv so excluded split docs are never tokenized
+    conv_calls: list[str] = []
+    val_key = next(f"k-{i}" for i in range(1000) if dv.is_heldout(f"k-{i}", 1.0))
+    train_key = next(f"k-{i}" for i in range(1000) if not dv.is_heldout(f"k-{i}", 1.0))
+    fake_rows = [
+        {"id": train_key, "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]},
+        {"id": val_key, "messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]},
+    ]
+    monkeypatch.setattr(dv, "_rows_once", lambda *a, **kw: iter(fake_rows))
+
+    def _counting_conv(row, tok):
+        conv_calls.append(row["id"])
+        return dv.conv_takenoko(row, tok)
+
+    test_src = dv.Source("takenoko", "unused", "takenoko", "*.jsonl", _counting_conv, (),
+                         key_fn=lambda r: str(r["id"]))
+    val_docs = list(dv.iter_docs(test_src, tok, seed=0, split="val", val_pct=1.0, max_epochs=1))
+    assert [d.key for d in val_docs] == [val_key]
+    assert conv_calls == [val_key]
+
+
+def test_stratified_stream_propagates_stop_iteration(monkeypatch):
+    monkeypatch.setattr(
+        dv,
+        "build_domain_streams",
+        lambda *a, **kw: {
+            "math": iter([]),
+            "code": iter([([1] * 16, [True] * 16, [0] * 16)]),
+            "en": iter([]),
+            "ja": iter([]),
+        },
+    )
+    stream = StratifiedTokenStream(CharTok(), seq_len=16, queue_size=2, data_mix="v2")
+    try:
+        ids, _, _ = stream.next_seq("code")
+        assert ids.shape == (16,)
+        with pytest.raises(RuntimeError, match="exhausted"):
+            stream.next_seq("math")
+    finally:
+        stream.close()
+
+
+def test_greedy_chain_metrics_oracle_and_teacher_temp():
+    torch.manual_seed(2)
+    V, H, G = 8, 8, 3
+    head = torch.eye(V, H)
+    t_h = torch.zeros(2, G, H)
+    d_h = torch.zeros(2, G, H)
+    for b in range(2):
+        for k, tid in enumerate([1, 2, 3]):
+            t_h[b, k, tid] = 5.0
+    # Row 0: drafter matches slots 1,2,3 and data matches t_arg -> tau=4, oracle=4
+    d_h[0, 0, 1] = d_h[0, 1, 2] = d_h[0, 2, 3] = 5.0
+    # Row 1: drafter misses slot 1, data differs at slot 1 -> tau=1, oracle=2 (slot 1 reachable, stops after slot 1)
+    d_h[1, 0, 7] = d_h[1, 1, 2] = d_h[1, 2, 3] = 5.0
+    data = torch.tensor([[1, 2, 3], [4, 2, 3]])
+
+    tau3, slots3, n3 = greedy_chain_metrics(d_h, t_h, head, data)
+    tau5, slots5, n5, oracle_tau, agree = greedy_chain_metrics(d_h, t_h, head, data, return_oracle=True)
+    assert (tau3, slots3, n3) == (tau5, slots5, n5)
+    assert n5 == 2 and tau5 == 2.5 and oracle_tau == 3.0
+    assert abs(agree - (5.0 / 6.0)) < 1e-6
+
+    # teacher_temp scaling yields finite grads and exact 0 at d==t when temp=1.0
+    d_req = torch.randn(4, 5, 16, requires_grad=True)
+    t_log = torch.randn(4, 5, 16) * 2.0
+    loss_sharp = _lk_dpace_from_logits_lean(d_req, t_log, dpace_target="teacher_argmax", teacher_temp=0.85)
+    loss_sharp.backward()
+    assert torch.isfinite(loss_sharp) and torch.isfinite(d_req.grad).all()
+    loss_tk = _topk_dpace_from_logits(d_req.detach(), t_log, topk=8, dpace_target="teacher_argmax", teacher_temp=0.85)
+    assert torch.isfinite(loss_tk)
+    assert _lk_dpace_from_logits_lean(t_log, t_log, dpace_target="teacher_argmax", teacher_temp=1.0).abs() < 1e-6
+
+
+def test_sort_domains_by_length_and_equal_balance():
+    rows = {
+        "math": (torch.zeros(4096, dtype=torch.long),),
+        "code": (torch.zeros(8192, dtype=torch.long),),
+        "en": (torch.zeros(8192, dtype=torch.long),),
+        "ja": (torch.zeros(1024, dtype=torch.long),),
+    }
+    ordered = sort_domains_by_length(rows)
+    assert ordered == ["ja", "math", "code", "en"]
+
+    chunks = {"math": 8, "code": 8, "en": 8, "ja": 2}
+    # Under equal balancing, sum_{chunks in dom} 1 / denom == 1 / n_active for every active domain
+    for d, c in chunks.items():
+        denom = domain_chunk_divisor(chunks, d, "equal")
+        assert abs(c / denom - 0.25) < 1e-9
+    assert domain_chunk_divisor(chunks, "ja", "chunk") == 26.0

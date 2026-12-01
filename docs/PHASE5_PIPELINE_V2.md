@@ -9,11 +9,12 @@ Phase 4 の online 蒸留パイプラインにあった、データと学習目�
 | 1 | **文書の後半がプロンプトなしで学習されていた。** 文書を連結して 8,192 トークンごとに切り、余りを次の行の先頭に回していた。教師はその後半部分を、プロンプトのない状態で位置 0 から処理していた。トークンに占める割合は、JA の長さ分布で 35%、distill 系の長さ分布で約 52%（シミュレーション値） | **1 行に 1 文書だけ入れ、必ず冒頭から始める。** `--seq-len` で切り詰め、長さに応じたバケット（1K/2K/4K/8K/16K）に右パディングする。教師は causal なので、パディングより前の位置には影響しない |
 | 2 | **前の文書が文脈に入っていた。** 教師の GDN 状態と QSA のブロック選択が、無関係な前の文書の影響を受けていた。そのため「プロンプトが短く、コンテキストがまだ小さい」本番の状況（JA 128t ベンチの状況）がほとんど学習されていなかった | 行の中には 1 文書しかないので、新しい会話と同じ状態になる |
 | 3 | **テンプレートがずれていた。** Takenoko は `<|im_start|>role\n...` と手書きで組み立てていて、NoThink の `<think>\n\n</think>\n\n` がなかった。think の system 指示もなかった | **公式の `chat_template.jinja` と同じ形式で描画する。** think には既定の xhigh 指示が入り、NoThink では生成プロンプトが空の think ブロックで終わり、system turn はない。vLLM が作った自前 JA のプロンプト ID を **3,000/3,000 行で完全に再現**し、公式テンプレートとも **12/12 で文字列が一致**した |
-| 4 | **アンカーの 15% が、モデルが生成していない位置だった。** user のプロンプトや Web テキストの位置を含んでいた。位置 64 より前のアンカーもなかった | **アンカーは生成トークンだけから取る。** アンカー自身とその後の γ 個のラベルが、すべて生成トークンである位置に限る。応答の最初のトークン（本番の最初の DFly2 ラウンド）から取り、重複なしでサンプリングする。1 行あたりのチャンク数は可変で、損失の正規化はステップごとに実際のチャンク数で行う |
+| 4 | **アンカーの 15% が、モデルが生成していない位置だった。** user のプロンプトや Web テキストの位置を含んでいた。位置 64 より前のアンカーもなかった | **アンカーは生成トークンだけから取る。** アンカー自身とその後の γ 個のラベルが、すべて生成トークンである位置に限る（`has_valid_anchor` で連続 γ+1 トークンを保証）。応答の最初のトークン（本番の最初の DFly2 ラウンド）から取り、重複なしでサンプリングする。1 行あたりのチャンク数は可変で、既定（`--domain-loss-balance equal`）では有効ドメインごとに等重みで正規化するため、短文が多い JA NoThink などの勾配比率が落ちない |
 | 5 | **生の Web テキストが 20% 混ざっていた**（fineweb、wikipedia。ターゲットの出力ではない） | 外した |
-| 6 | **評価用の文書が学習にも入っていた。** val は学習ストリームの先頭から取っていたので、後の epoch で同じ文書が学習に回っていた | **文書のハッシュで約 1% を held-out にし、学習には一切入れない**（`--val-pct`）。val はその held-out 分だけから作る |
-| 7 | **D-PACE の重みがデータのトークンを基準にしていた。** データの 85% は T=0.6 のサンプリング出力なので、greedy の verify で比べるトークン（教師の argmax）と一致しない位置がある | `--dpace-target teacher_argmax`（既定）。`data`（Phase 4 と同じ）と `overlap`（Σmin(p,q)：sampling 運用向け）も選べる。補助項として `--argmax-ce-weight`（既定 0。試すなら 0.1〜0.3）も追加した |
-| 8 | **val の τ が実機より甘かった。** 確率的受理（Σmin(p,q)）を teacher-forcing で測っていた | **`greedy_tau` を追加した。** スロット k は「ドラフターの argmax == 教師の argmax」のとき受理とする。連鎖は「データのトークン == 教師の argmax」の間だけ続ける（そのときデータの prefix がそのまま greedy の prefix になる）。サンプリングで作ったデータでは途中で切れることがあるので、やや保守的な値になる。best.safetensors はこの値で選ぶ（`--select-metric`）。`--eval-draft-vocab` を渡すと、ドラフターの argmax をエンジンのショートリスト内に制限して測れる |
+| 6 | **評価用の文書が学習にも入っていた。** val は学習ストリームの先頭から取っていたので、後の epoch で同じ文書が学習に回っていた | **文書のハッシュで約 1% を held-out にし、学習には一切入れない**（`--val-pct`、トークン化前の `key_fn` で高速判定）。val はその held-out 分だけから作る |
+| 7 | **D-PACE の重みがデータのトークンを基準にしていた。** データの 85% は T=0.6 のサンプリング出力なので、greedy の verify で比べるトークン（教師の argmax）と一致しない位置がある | `--dpace-target teacher_argmax`（既定）。`data`（Phase 4 と同じ）と `overlap`（Σmin(p,q)：sampling 運用向け）も選べる。補助項として `--argmax-ce-weight`（既定 0。試すなら 0.1〜0.3）と教師温度シャープ化 `--teacher-temp`（既定 1.0）も追加した |
+| 8 | **val の τ が実機より甘かった。** 確率的受理（Σmin(p,q)）を teacher-forcing で測っていた | **`greedy_tau` と `oracle_greedy_tau` を追加した。** スロット k は「ドラフターの argmax == 教師の argmax」のとき受理とする。連鎖は「データのトークン == 教師の argmax」の間だけ続ける（そのときデータの prefix がそのまま greedy の prefix になる）。サンプリングで作ったデータでは途中で切れることがあるので、オラクル上限 `oracle_greedy_tau` と `teacher_data_agree` も併せて記録し、データ由来の頭打ちとドラフター精度を切り分けられるようにした。best.safetensors は `greedy_tau` で選び（`--select-metric`）、`--eval-draft-vocab` でショートリスト制限評価ができる |
+| 9 | **パディング混在バッチや教師実行時の効率・量子化・初期化の不整合** | (a) ステップ内の 4 ドメインをバケット長でソートしてから `teacher_batch=2` を組む（`sort_domains_by_length`）ことで 1K JA 文書と 8K 文書の交差パディングを回避。(b) FP8 教師の既定粒度を `--fp8-teacher-granularity per_row` にし、右パディングが実トークンの量子化スケールに波及するのを防止。(c) `model.safetensors` から訓練済み `mtp.*` 融合重みを直接読み込むフォールバック（`--reinit-mtp-fusion` 対応）と `StratifiedTokenStream` の `StopIteration` 即時例外化を追加 |
 
 ## データ構成（ドメインごと、行単位で均等に層別）
 
@@ -37,19 +38,18 @@ python scripts/inspect_data_v2.py --tokenizer Qwen/Qwen3.8-27B --rows 200 \
 ```
 
 ```bash
-# 学習（G4）
-python scripts/train_dfly2_online.py --data-mix v2 --seq-len 8192 \
-    --anchors-per-seq 1024 --anchor-batch 128 --teacher-batch 2 \
-    --dpace-target teacher_argmax --select-metric greedy_tau \
-    --eval-draft-vocab configs/draft_vocab/draft_vocab_48k_v2.txt \
-    --fp8-teacher --fp8-drafter --compile ...
+# 学習（G4: 専用ランチャー推奨）
+./colab/launch_phase5_v2.sh --smoke --dry-run   # 20 step 動作確認の設定確認
+./colab/launch_phase5_v2.sh --smoke             # G4 で 20 step スモーク確認
+./colab/launch_phase5_v2.sh                     # Phase 5 本番実行
 ```
 
-- Colab の起動スクリプト `colab/launch_phase4_1pct.sh` は `DATA_MIX=v2` で切り替えられる（既定は Phase 4 再現の `onpolicy`）。`data_v2.py` もアップロードするように直した。`launch_phase3.sh` には `--data-mix onpolicy` を明示した。
+- Phase 5 の実行には専用ランチャー [`colab/launch_phase5_v2.sh`](../colab/launch_phase5_v2.sh) を用意した（既定で `--data-mix v2`, `--val-samples 32`, `--domain-loss-balance equal`, `--fp8-teacher-granularity per_row`, `--eval-draft-vocab configs/draft_vocab/draft_vocab_48k_v2.txt` をアップロードして適用）。
+- Colab の旧ランチャー `colab/launch_phase4_1pct.sh` も `DATA_MIX=v2` で切り替えられる（既定は Phase 4 再現の `onpolicy`）。`data_v2.py` と v2 フラグ・ショートリスト転送にも対応済み。`launch_phase3.sh` には `--data-mix onpolicy` を明示した。
 - 自前 JA データセットは private なので、Colab では `HF_TOKEN` が必要。
-- `--eval-draft-vocab` のファイルは `feat/draft-vocab-v2` ブランチにある。Colab には別途アップロードする。
+- `--eval-draft-vocab` のファイル `configs/draft_vocab/draft_vocab_48k_v2.txt` は `main` にマージ済み。
 - **16K にする場合**：`--seq-len 16384` にすると、JA think で切り詰めにより失うトークンが 8.2% から 1.0% に減る。ただし VRAM と教師の時間は増える。
-- **教師の効率**：バケットの充填率は 0.69〜0.80 だった（手元のサンプルで測定）。詰め込み方式より教師の計算効率は約 25% 下がるが、これは正しさとの引き換え。
+- **教師の効率**：バケットの充填率は 0.69〜0.80 だった（手元のサンプルで測定）。詰め込み方式より教師の計算効率は約 25% 下がるが、これは正しさとの引き換え。`sort_domains_by_length` により `teacher_batch=2` の交差パディングも最小化している。
 
 ## 確認したこと（CPU のみ）
 

@@ -392,6 +392,7 @@ def render_html(token: str) -> str:
         <div class="dom-pills" id="domPills">
           <button class="dom-pill active" onclick="setTauView('train', this)">Train</button>
           <button class="dom-pill" onclick="setTauView('eval', this)">Val All</button>
+          <button class="dom-pill" id="pillGreedy" onclick="setTauView('greedy', this)" style="display:none">Greedy Val</button>
           <button class="dom-pill" onclick="setTauView('math', this)">Math</button>
           <button class="dom-pill" onclick="setTauView('code', this)">Code</button>
           <button class="dom-pill" onclick="setTauView('en', this)">EN</button>
@@ -631,26 +632,45 @@ function renderTauChart() {{
   const trains = window._lastTrains || [];
   const evals = window._lastEvals || [];
   const mode = window._tauView || 'train';
+  const hasGreedy = evals.some(r => r.greedy_tau !== undefined);
+  const gPill = document.getElementById('pillGreedy');
+  if (gPill) gPill.style.display = hasGreedy ? '' : 'none';
+  const preferGreedy = evals.some(r => r.select_metric === 'greedy_tau' && r.greedy_tau !== undefined);
   let pts = [];
   let color = '#34d399';
   if (mode === 'train') {{
     pts = trains.map(r => [r.step, r.mean_tau]);
+  }} else if (mode === 'greedy') {{
+    pts = evals.filter(r => r.greedy_tau !== undefined).map(r => [r.step, r.greedy_tau]);
+    color = '#fbbf24';
   }} else if (mode === 'eval') {{
-    pts = evals.map(r => [r.step, r.mean_tau]);
+    pts = evals.map(r => [r.step, preferGreedy ? (r.greedy_tau ?? r.mean_tau) : r.mean_tau]);
     color = '#f4f4f5';
   }} else {{
-    const src = evals.some(r => r.domain_tau && r.domain_tau[mode] !== undefined) ? evals : trains;
-    pts = src.filter(r => r.domain_tau && r.domain_tau[mode] !== undefined).map(r => [r.step, r.domain_tau[mode]]);
+    const useGreedyDom = preferGreedy && evals.some(r => r.domain_greedy_tau && r.domain_greedy_tau[mode] !== undefined);
+    if (useGreedyDom) {{
+      pts = evals.filter(r => r.domain_greedy_tau && r.domain_greedy_tau[mode] !== undefined).map(r => [r.step, r.domain_greedy_tau[mode]]);
+    }} else {{
+      const src = evals.some(r => r.domain_tau && r.domain_tau[mode] !== undefined) ? evals : trains;
+      pts = src.filter(r => r.domain_tau && r.domain_tau[mode] !== undefined).map(r => [r.step, r.domain_tau[mode]]);
+    }}
     color = '#d4d4d8';
   }}
   drawAreaChart('tauChart', 'tauRange', pts, color);
   const latestEv = evals.length ? evals[evals.length - 1] : null;
   const latestTr = trains.length ? trains[trains.length - 1] : null;
-  const dt = (latestEv && latestEv.domain_tau) ? latestEv.domain_tau : (latestTr && latestTr.domain_tau ? latestTr.domain_tau : null);
-  const lbl = (latestEv && latestEv.domain_tau) ? 'Val' : 'Train';
+  const useGreedySummary = Boolean(latestEv && latestEv.select_metric === 'greedy_tau' && latestEv.domain_greedy_tau);
+  const dt = useGreedySummary
+    ? latestEv.domain_greedy_tau
+    : ((latestEv && latestEv.domain_tau) ? latestEv.domain_tau : (latestTr && latestTr.domain_tau ? latestTr.domain_tau : null));
+  const lbl = useGreedySummary ? 'Greedy Val' : ((latestEv && latestEv.domain_tau) ? 'Val' : 'Train');
   const sumEl = document.getElementById('domSummary');
   if (sumEl) {{
-    sumEl.textContent = dt ? `${{lbl}} τ — ` + Object.entries(dt).map(([k,v]) => `${{k.toUpperCase()}}: ${{Number(v).toFixed(3)}}`).join('  ·  ') : '';
+    const baseTxt = dt ? `${{lbl}} τ — ` + Object.entries(dt).map(([k,v]) => `${{k.toUpperCase()}}: ${{Number(v).toFixed(3)}}`).join('  ·  ') : '';
+    const extraTxt = (latestEv && latestEv.greedy_tau !== undefined)
+      ? `  [Greedy: ${{Number(latestEv.greedy_tau).toFixed(3)}}${{latestEv.oracle_greedy_tau !== undefined ? ' / Oracle: ' + Number(latestEv.oracle_greedy_tau).toFixed(3) : ''}}, Prob: ${{Number(latestEv.mean_tau).toFixed(3)}}]`
+      : '';
+    sumEl.textContent = (baseTxt + extraTxt).trim();
   }}
 }}
 
@@ -932,9 +952,10 @@ async function refresh() {{
     document.getElementById('etaText').textContent = `残り目安: ${{eta}}`;
 
     const isGenMode = (data.meta && data.meta.mode === 'ja_think_vllm_gen');
+    const hasGreedyBest = !isGenMode && evals.some(e => e.select_metric === 'greedy_tau' && e.greedy_tau !== undefined);
     document.getElementById('lblLoss').textContent = isGenMode ? '上限到達率 (%)' : 'Loss (LK+D-PACE)';
     document.getElementById('lblTau').textContent = isGenMode ? '自然終了率 (%)' : '平均受理長 τ';
-    document.getElementById('lblBestTau').textContent = isGenMode ? '累計生成 (M tok)' : 'Best Val τ';
+    document.getElementById('lblBestTau').textContent = isGenMode ? '累計生成 (M tok)' : (hasGreedyBest ? 'Best Greedy τ' : 'Best Val τ');
     document.getElementById('lblTps').textContent = isGenMode ? '生成速度 (tok/s)' : '速度 (tok/s)';
     if (isGenMode) {{
       document.getElementById('loss').textContent = cur.loss !== undefined ? (cur.loss * 100).toFixed(1) + '%' : '-';
@@ -943,7 +964,9 @@ async function refresh() {{
     }} else {{
       document.getElementById('loss').textContent = cur.loss !== undefined ? cur.loss.toFixed(4) : '-';
       document.getElementById('tau').textContent = cur.mean_tau !== undefined ? cur.mean_tau.toFixed(3) : '-';
-      const bestEval = evals.length ? Math.max(...evals.map(e => e.mean_tau || 0)) : (last.best_tau ?? null);
+      const bestEval = evals.length
+        ? Math.max(...evals.map(e => (hasGreedyBest ? (e.greedy_tau ?? e.mean_tau ?? 0) : (e.mean_tau || 0))))
+        : (last.best_tau ?? null);
       document.getElementById('bestTau').textContent = bestEval ? bestEval.toFixed(3) : '-';
     }}
     document.getElementById('tps').textContent = cur.tok_per_sec !== undefined ? cur.tok_per_sec.toFixed(0) : '-';
@@ -970,11 +993,14 @@ async function refresh() {{
     logEl.textContent = data.log_tail || '(ログ待機中...)';
     if (document.getElementById('autoScroll').checked) logEl.scrollTop = logEl.scrollHeight;
 
-    document.getElementById('histBody').innerHTML = rows.slice(-20).reverse().map(r =>
-      `<tr><td>${{r.step ?? '-'}}</td><td>${{r.phase ?? '-'}}</td><td>${{r.loss?.toFixed?.(4) ?? '-'}}</td>` +
-      `<td>${{r.mean_tau?.toFixed?.(3) ?? '-'}}</td><td>${{r.slot_acc ? r.slot_acc.map(x => (x*100).toFixed(0)).join('/') : '-'}}</td>` +
-      `<td>${{r.tok_per_sec?.toFixed?.(0) ?? '-'}}</td></tr>`
-    ).join('');
+    document.getElementById('histBody').innerHTML = rows.slice(-20).reverse().map(r => {{
+      const gMode = (r.phase === 'eval' && r.select_metric === 'greedy_tau' && r.greedy_tau !== undefined);
+      const tauDisp = gMode ? `${{r.greedy_tau.toFixed(3)}} (g)` : (r.mean_tau?.toFixed?.(3) ?? '-');
+      const slotsArr = gMode && r.greedy_slot_acc ? r.greedy_slot_acc : r.slot_acc;
+      return `<tr><td>${{r.step ?? '-'}}</td><td>${{r.phase ?? '-'}}</td><td>${{r.loss?.toFixed?.(4) ?? '-'}}</td>` +
+        `<td>${{tauDisp}}</td><td>${{slotsArr ? slotsArr.map(x => (x*100).toFixed(0)).join('/') : '-'}}</td>` +
+        `<td>${{r.tok_per_sec?.toFixed?.(0) ?? '-'}}</td></tr>`;
+    }}).join('');
   }} catch (e) {{}}
 }}
 
@@ -1133,12 +1159,15 @@ def check_and_notify_events(run_name: str, rows: list[dict], log_tail: str, toke
                 _NOTIFIED_STATE["best_step"][run_name] = st
                 changed = True
                 if prev_st >= 0:
-                    tau = ev.get("mean_tau", ev.get("val_tau", 0.0))
-                    dt = ev.get("domain_tau") or ev.get("domain_val_tau") or {}
+                    is_greedy = ev.get("select_metric") == "greedy_tau" and ev.get("greedy_tau") is not None
+                    tau = ev.get("greedy_tau") if is_greedy else ev.get("mean_tau", ev.get("val_tau", 0.0))
+                    dt = (ev.get("domain_greedy_tau") if is_greedy else None) or ev.get("domain_tau") or ev.get("domain_val_tau") or {}
                     dom_s = " ".join(f"{k}={v:.2f}" for k, v in dt.items()) if dt else ""
+                    lbl = "greedy_tau" if is_greedy else "val_tau"
+                    orc_s = f" (oracle={ev['oracle_greedy_tau']:.2f})" if is_greedy and ev.get("oracle_greedy_tau") is not None else ""
                     webpush.broadcast_push(
                         title=f"{run_name}: Eval Step {st} (チェックポイント更新)",
-                        body=f"val_tau={tau:.3f} {dom_s}".strip(),
+                        body=f"{lbl}={tau:.3f}{orc_s} {dom_s}".strip(),
                         event="checkpoint",
                         url=f"/?token={token}",
                     )
