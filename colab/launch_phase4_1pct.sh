@@ -26,9 +26,21 @@ CHUNK_BLOCKS="${CHUNK_BLOCKS:-64}"
 LOSS_MODE="${LOSS_MODE:-topk}"          # "topk" (fast) or "exact"
 TOPK="${TOPK:-128}"
 SEED="${SEED:-4096}"
-DATA_MIX="${DATA_MIX:-onpolicy}"                    # Distinct from Phase 3 (2026) so stream order is fresh
+DATA_MIX="${DATA_MIX:-onpolicy}"                    # Phase 4 reproduction; set DATA_MIX=v2 for the Phase 5 doc-aligned pipeline
+SEQ_BUCKETS="${SEQ_BUCKETS:-1024,2048,4096,8192,16384}"
+VAL_PCT="${VAL_PCT:-1.0}"
+DPACE_TARGET="${DPACE_TARGET:-teacher_argmax}"
+ARGMAX_CE_WEIGHT="${ARGMAX_CE_WEIGHT:-0.0}"
+TEACHER_TEMP="${TEACHER_TEMP:-1.0}"
+DOMAIN_LOSS_BALANCE="${DOMAIN_LOSS_BALANCE:-equal}"
+DEFAULT_SEL="val_tau"
+[ "${DATA_MIX}" = "v2" ] && DEFAULT_SEL="greedy_tau"
+SELECT_METRIC="${SELECT_METRIC:-${DEFAULT_SEL}}"
+EVAL_DRAFT_VOCAB="${EVAL_DRAFT_VOCAB:-}"
 FP8_TEACHER="${FP8_TEACHER:-1}"
+FP8_TEACHER_GRANULARITY="${FP8_TEACHER_GRANULARITY:-per_row}"
 FP8_DRAFTER="${FP8_DRAFTER:-1}"
+REINIT_MTP_FUSION="${REINIT_MTP_FUSION:-0}"
 USE_COMPILE="${USE_COMPILE:-1}"
 
 # Warm start & backup targets (Google Drive 20TiB primary, Private HF optional)
@@ -51,10 +63,12 @@ if [ "${1:-}" = "--dry-run" ]; then
 SESSION / RUN_ID  : ${SESSION} / ${RUN_EXEC_ID}
 STEPS             : ${STEPS} (~$((STEPS * 4 * SEQ_LEN / 1000000))M unique teacher tok / $((STEPS * 4 * ANCHORS_PER_SEQ * 5 / 1000000))M draft tok)
 LR / WARMUP       : ${LR} / ${WARMUP_STEPS}
-DATA_MIX          : ${DATA_MIX} (4-domain stratified: math+code+en+ja)
+DATA_MIX          : ${DATA_MIX} (buckets=${SEQ_BUCKETS}, val_pct=${VAL_PCT})
+LOSS_OPTS         : dpace_target=${DPACE_TARGET}, argmax_ce=${ARGMAX_CE_WEIGHT}, t_temp=${TEACHER_TEMP}, balance=${DOMAIN_LOSS_BALANCE}, select=${SELECT_METRIC}
+EVAL_DRAFT_VOCAB  : ${EVAL_DRAFT_VOCAB:-NONE}
 BATCHING          : teacher_batch=${TEACHER_BATCH}, ${ANCHORS_PER_SEQ} anchors/seq, anchor_batch=${ANCHOR_BATCH}
 LOSS              : ${LOSS_MODE} (topk=${TOPK}), chunk_blocks=${CHUNK_BLOCKS}
-FP8 / COMPILE     : teacher=${FP8_TEACHER}, drafter=${FP8_DRAFTER}, compile=${USE_COMPILE}
+FP8 / COMPILE     : teacher=${FP8_TEACHER} (${FP8_TEACHER_GRANULARITY}), drafter=${FP8_DRAFTER}, compile=${USE_COMPILE}, reinit_mtp=${REINIT_MTP_FUSION}
 SEED / ROPE_MAX   : ${SEED} / ${MAX_POS_OFFSET}
 WARM_START_GDRIVE : ${WARM_START_GDRIVE}
 GDRIVE_DEST       : ${GDRIVE_DEST}
@@ -196,16 +210,28 @@ fi
 echo "[$(date -Is)] Uploading code & rclone.conf to Colab..."
 timeout 30 colab exec --session "${SESSION}" --timeout 20 -f /dev/stdin << PYEOF
 import os
-for d in ["/content/qsa-dfly2/src/qsa_dfly2", "/content/qsa-dfly2/scripts", "/root/.config/rclone", "${REMOTE_DIR}", "/content/warmstart"]:
+for d in ["/content/qsa-dfly2/src/qsa_dfly2", "/content/qsa-dfly2/scripts", "/content/qsa-dfly2/configs/draft_vocab", "/root/.config/rclone", "${REMOTE_DIR}", "/content/warmstart"]:
     os.makedirs(d, exist_ok=True)
 PYEOF
 
 colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/__init__.py" /content/qsa-dfly2/src/qsa_dfly2/__init__.py
 colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/model.py" /content/qsa-dfly2/src/qsa_dfly2/model.py
 colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/fast_ops.py" /content/qsa-dfly2/src/qsa_dfly2/fast_ops.py
+colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/data_v2.py" /content/qsa-dfly2/src/qsa_dfly2/data_v2.py
 colab upload -s "${SESSION}" "${REPO_DIR}/scripts/train_dfly2.py" /content/qsa-dfly2/scripts/train_dfly2.py
 colab upload -s "${SESSION}" "${REPO_DIR}/scripts/train_dfly2_online.py" /content/qsa-dfly2/scripts/train_dfly2_online.py
 colab upload -s "${SESSION}" "$HOME/.config/rclone/rclone.conf" /root/.config/rclone/rclone.conf
+REMOTE_DRAFT_VOCAB=""
+if [ -n "${EVAL_DRAFT_VOCAB}" ]; then
+  _LOCAL_DV="${EVAL_DRAFT_VOCAB}"
+  [ ! -f "${_LOCAL_DV}" ] && [ -f "${REPO_DIR}/${EVAL_DRAFT_VOCAB}" ] && _LOCAL_DV="${REPO_DIR}/${EVAL_DRAFT_VOCAB}"
+  if [ ! -f "${_LOCAL_DV}" ]; then
+    echo "ERROR: EVAL_DRAFT_VOCAB file not found: ${EVAL_DRAFT_VOCAB}"
+    exit 1
+  fi
+  REMOTE_DRAFT_VOCAB="/content/qsa-dfly2/configs/draft_vocab/$(basename "${_LOCAL_DV}")"
+  colab upload -s "${SESSION}" "${_LOCAL_DV}" "${REMOTE_DRAFT_VOCAB}"
+fi
 
 # 3. Install rclone + FLA, persist HF_TOKEN, pull Warm Start weights from Google Drive
 echo "[$(date -Is)] Installing rclone + flash-linear-attention & pulling Warm Start weights..."
@@ -266,10 +292,21 @@ cmd = [
     "--save-every", "${SAVE_EVERY}",
     "--val-samples", "${VAL_SAMPLES}",
     "--seed", "${SEED}", "--data-mix", "${DATA_MIX}",
+    "--seq-buckets", "${SEQ_BUCKETS}",
+    "--val-pct", "${VAL_PCT}",
+    "--dpace-target", "${DPACE_TARGET}",
+    "--argmax-ce-weight", "${ARGMAX_CE_WEIGHT}",
+    "--teacher-temp", "${TEACHER_TEMP}",
+    "--domain-loss-balance", "${DOMAIN_LOSS_BALANCE}",
+    "--select-metric", "${SELECT_METRIC}",
+    "--fp8-teacher-granularity", "${FP8_TEACHER_GRANULARITY}",
     "--gdrive-dest", "${GDRIVE_DEST}",
 ]
+if "${REMOTE_DRAFT_VOCAB}":
+    cmd.extend(["--eval-draft-vocab", "${REMOTE_DRAFT_VOCAB}"])
 if "${FP8_TEACHER}" == "1": cmd.append("--fp8-teacher")
 if "${FP8_DRAFTER}" == "1": cmd.append("--fp8-drafter")
+if "${REINIT_MTP_FUSION}" == "1": cmd.append("--reinit-mtp-fusion")
 if "${USE_COMPILE}" == "1": cmd.append("--compile")
 if "${HF_REPO}":
     cmd.extend(["--hf-repo", "${HF_REPO}", "--hf-prefix", "${HF_PREFIX}"])

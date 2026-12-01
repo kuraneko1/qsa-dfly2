@@ -1,0 +1,425 @@
+"""Phase 5 data pipeline (``--data-mix v2``): document-aligned rows, official Qwen3.8 chat format, held-out split.
+
+What it fixes relative to the Phase 4 ``onpolicy`` mix (train_dfly2_online.py):
+
+1. **Orphaned document tails.** Phase 4 concatenated documents and cut every ``seq_len`` tokens, carrying the
+   remainder into the next row.  The teacher then saw the tail of a document *without its prompt*, starting at
+   position 0 (35-52% of tokens for 4-6K-token documents).  Here every row holds exactly one document, from its
+   first token, truncated at ``seq_len`` and right-padded to a length bucket.  Right padding is harmless for a
+   causal teacher (GDN scan + causal QSA): positions before the padding are unaffected.
+2. **Cross-document contamination.** No other document precedes a row, so the teacher state and the QSA block
+   selection match a fresh conversation, including the short-context regime a 128-token benchmark measures.
+3. **Chat format.** Prompts are rendered like Qwen/Qwen3.8-27B's ``chat_template.jinja``: think mode carries the
+   default ``reasoning_effort=xhigh`` system instruction, NoThink ends the generation prompt with
+   ``<think>\\n\\n</think>\\n\\n`` and has no system turn.  Completions are tokenised separately from the prompt
+   (prompt ids + generated ids), which is how the generator produced them.
+4. **Loss mask = generated tokens only.** Prompts, system text and tool observations are never anchors/labels.
+5. **No raw web text.** fineweb / wikipedia are not target outputs and are dropped.
+6. **Held-out split.** ~1% of documents (stable hash of a per-document key) are reserved for validation and never
+   enter training, so multi-epoch streams cannot leak validation documents.
+
+Sources (HF ids) and how they are read:
+  higa2515/ja-think-qwen38-27b               input_ids + loss_mask (vLLM ids), clean rows only    -> ja
+  Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K  messages, rendered NoThink                       -> ja
+  logic65/whittle-distill-qwen3.8-27b        input_ids + n_prompt_tokens (kind -> domain)          -> code/math/en
+  DaoCloud/Qwen3.8-27B-Drafter-SFT           input_ids + loss_mask (source -> domain, aya dropped) -> code/en
+  meromorphic/Qwen3.8-27B-Distillation-40K   messages with inline <think>, rendered think          -> code/math/en
+  JonasLoos/Qwen3.8-27B-thinking-completions prompt_ids + completion_ids (finish == stop)          -> code/math/en
+  ukisai/Qwen3.8-27B-multi-turn-agent-sft    conversations with inline <think>, rendered think      -> en (agent)
+
+``local_dir`` (same layout as scripts/build_draft_vocab.py: ja_think/, takenoko/, whittle/, dao/, mero/, jonas/,
+ukisai/) replaces the Hub for offline smoke tests or pre-downloaded Colab data.
+"""
+from __future__ import annotations
+
+import functools
+import glob
+import hashlib
+import os
+import random
+import time
+from dataclasses import dataclass
+from typing import Callable, Iterator
+
+PAD_ID = 248044  # <|endoftext|>; never a label (mask False), only fills bucket padding
+DEFAULT_BUCKETS = (1024, 2048, 4096, 8192, 16384)
+
+REASONING_INSTRUCTIONS = {
+    "xhigh": (
+        "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, "
+        "consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
+    ),
+    "medium": "",
+    "low": (
+        "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion "
+        "without unnecessary elaboration."
+    ),
+}
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Chat format (single user turn, optional system), mirroring Qwen/Qwen3.8-27B chat_template.jinja
+# --------------------------------------------------------------------------------------------------------------
+def render_prompt(user: str, think: bool, reasoning_effort: str = "xhigh", system: str | None = None) -> str:
+    instr = REASONING_INSTRUCTIONS[reasoning_effort] if think else ""
+    sys_text = (system or "").strip()
+    out = ""
+    if sys_text:
+        out += "<|im_start|>system\n" + (instr + "\n\n" if instr else "") + sys_text + "<|im_end|>\n"
+    elif instr:
+        out += "<|im_start|>system\n" + instr + "<|im_end|>\n"
+    out += "<|im_start|>user\n" + user.strip() + "<|im_end|>\n<|im_start|>assistant\n"
+    out += "<think>\n" if think else "<think>\n\n</think>\n\n"
+    return out
+
+
+def split_think(content: str) -> tuple[str | None, str]:
+    """Split assistant text with an inline ``<think>...</think>`` block into (reasoning, answer)."""
+    c = content or ""
+    if "</think>" not in c:
+        return None, c.strip()
+    head, answer = c.split("</think>", 1)
+    reasoning = head.replace("<think>", "", 1)
+    return reasoning.strip(), answer.strip()
+
+
+def completion_text(reasoning: str | None, answer: str, think: bool) -> str:
+    """Text the model generates after the generation prompt (ends with its EOS ``<|im_end|>``)."""
+    if think:
+        return (reasoning or "").strip() + "\n</think>\n\n" + answer.strip() + "<|im_end|>"
+    return answer.strip() + "<|im_end|>"
+
+
+@dataclass
+class Doc:
+    ids: list[int]
+    mask: list[bool]  # True on generated tokens only
+    source: str
+    key: str
+
+
+def encode_chat(tok, key: str, source: str, user: str, reasoning: str | None, answer: str, think: bool,
+                reasoning_effort: str = "xhigh", system: str | None = None) -> Doc:
+    p = tok.encode(render_prompt(user, think, reasoning_effort, system), add_special_tokens=False)
+    c = tok.encode(completion_text(reasoning, answer, think), add_special_tokens=False)
+    return Doc(p + c, [False] * len(p) + [True] * len(c), source, key)
+
+
+def is_heldout(key: str, val_pct: float) -> bool:
+    if val_pct <= 0:
+        return False
+    h = int(hashlib.sha1(key.encode("utf-8", "ignore")).hexdigest()[:8], 16) % 10000
+    return h < int(round(val_pct * 100))
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Per-source row converters (pure functions; return None to skip a row)
+# --------------------------------------------------------------------------------------------------------------
+def conv_own_ja(row: dict, tok=None) -> Doc | None:
+    if row.get("finish_reason") != "stop" or not row.get("has_think_close"):
+        return None
+    ids, msk = row.get("input_ids"), row.get("loss_mask")
+    if not ids or not msk or len(ids) != len(msk):
+        return None
+    if int(row.get("n_answer_tokens") or 0) <= 20:
+        return None
+    return Doc(list(ids), [bool(x) for x in msk], "ja_think", str(row.get("id")))
+
+
+def conv_takenoko(row: dict, tok) -> Doc | None:
+    msgs = row.get("messages") or []
+    user = next((m.get("content") for m in msgs if m.get("role") == "user"), None)
+    ans = next((m.get("content") for m in msgs if m.get("role") == "assistant"), None)
+    if not user or not ans:
+        return None
+    reasoning, answer = split_think(ans)
+    if reasoning:  # a stray think block: keep it as think-mode data
+        return encode_chat(tok, str(row.get("id")), "takenoko", user, reasoning, answer, think=True)
+    return encode_chat(tok, str(row.get("id")), "takenoko", user, None, answer, think=False)
+
+
+def conv_pretok(ids_key: str = "input_ids", n_prompt_key: str = "n_prompt_tokens", key_field: str = "id",
+                source: str = "whittle") -> Callable[[dict, object], Doc | None]:
+    def _conv(row: dict, tok=None) -> Doc | None:
+        ids = row.get(ids_key)
+        if not ids:
+            return None
+        p = row.get(n_prompt_key)
+        if p is None:
+            p = row.get("answer_start")
+        if p is None:
+            return None
+        p = int(p)
+        return Doc(list(ids), [i >= p for i in range(len(ids))], source, str(row.get(key_field)))
+    return _conv
+
+
+def conv_dao(row: dict, tok=None, source: str = "dao") -> Doc | None:
+    ids, msk = row.get("input_ids"), row.get("loss_mask")
+    if not ids or not msk or len(ids) != len(msk):
+        return None
+    return Doc(list(ids), [bool(x) for x in msk], source, str(row.get("primary_id") or row.get("row_id")))
+
+
+def conv_jonas(row: dict, tok=None, source: str = "jonas") -> Doc | None:
+    if row.get("finish") != "stop":
+        return None
+    p, c = row.get("prompt_ids") or [], row.get("completion_ids") or []
+    if not p or not c:
+        return None
+    return Doc(list(p) + list(c), [False] * len(p) + [True] * len(c), source, str(row.get("id")))
+
+
+def _first_user_key(row: dict, msg_key: str) -> str | None:
+    k = row.get("trial_name") or row.get("id")
+    if k:
+        return str(k)
+    msgs = row.get(msg_key) or []
+    user = next((m.get("content") for m in msgs if m.get("role") == "user"), None)
+    if not user:
+        return None
+    return hashlib.sha1(user.encode("utf-8", "ignore")).hexdigest()
+
+
+def conv_think_messages(source: str, msg_key: str = "messages") -> Callable[[dict, object], Doc | None]:
+    """meromorphic / ukisai: first user turn + first assistant turn with an inline think block."""
+    def _conv(row: dict, tok) -> Doc | None:
+        msgs = row.get(msg_key) or []
+        user = next((m.get("content") for m in msgs if m.get("role") == "user"), None)
+        ans = next((m.get("content") for m in msgs if m.get("role") == "assistant"), None)
+        if not user or not ans:
+            return None
+        reasoning, answer = split_think(ans)
+        if reasoning is None:
+            return None
+        key = _first_user_key(row, msg_key) or hashlib.sha1(user.encode("utf-8", "ignore")).hexdigest()
+        return encode_chat(tok, key, source, user, reasoning, answer, think=True)
+    return _conv
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Document -> fixed-shape training row
+# --------------------------------------------------------------------------------------------------------------
+def has_valid_anchor(msk: list[bool], gamma: int = 5) -> bool:
+    """Whether msk contains at least one valid anchor (index >= 1 with gamma + 1 contiguous True tokens)."""
+    need = gamma + 1
+    run = 0
+    for flag in msk[1:]:
+        if flag:
+            run += 1
+            if run >= need:
+                return True
+        else:
+            run = 0
+    return False
+
+
+def doc_to_row(doc: Doc, seq_len: int, buckets: tuple[int, ...] = DEFAULT_BUCKETS, gamma: int = 5,
+               pad_id: int = PAD_ID) -> tuple[list[int], list[bool], list[int]] | None:
+    """One document per row: truncate at seq_len, right-pad to the smallest bucket >= its length.
+
+    Returns (ids, mask, doc_id) with doc_id = 0 on real tokens and -1 on padding, or None when the truncated
+    document has no valid anchor (at least gamma + 1 contiguous generated tokens starting at index >= 1).
+    """
+    ids, msk = doc.ids[:seq_len], doc.mask[:seq_len]
+    if not has_valid_anchor(msk, gamma):
+        return None
+    n = len(ids)
+    sizes = sorted(b for b in buckets if b <= seq_len) or [seq_len]
+    if sizes[-1] != seq_len:
+        sizes.append(seq_len)
+    tgt = next(b for b in sizes if b >= n)
+    pad = tgt - n
+    return ids + [pad_id] * pad, msk + [False] * pad, [0] * n + [-1] * pad
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Streaming sources
+# --------------------------------------------------------------------------------------------------------------
+@dataclass
+class Source:
+    name: str
+    hf_id: str
+    local_sub: str
+    local_glob: str
+    conv: Callable[[dict, object], Doc | None]
+    columns: tuple[str, ...]  # parquet column projection on the Hub; () for JSON-lines sources
+    keep: Callable[[dict], bool] | None = None
+    key_fn: Callable[[dict], str | None] | None = None
+
+
+def _rows_once(src: Source, seed: int, epoch: int, local_dir: str | None) -> Iterator[dict]:
+    from datasets import load_dataset
+
+    if local_dir:
+        files = sorted(glob.glob(os.path.join(local_dir, src.local_sub, src.local_glob)))
+        if not files:
+            return
+        builder = "json" if files[0].endswith(".jsonl") else "parquet"
+        ds = load_dataset(builder, data_files=files, split="train", streaming=True)
+    else:
+        # column projection only for parquet-backed sources (whittle carries large top-k columns we do not need)
+        kw = {"columns": list(src.columns)} if src.columns else {}
+        ds = load_dataset(src.hf_id, split="train", streaming=True, **kw)
+    ds = ds.shuffle(seed=seed + epoch * 997, buffer_size=512)
+    yield from ds
+
+
+def iter_docs(src: Source, tok, seed: int, split: str, val_pct: float, local_dir: str | None = None,
+              max_epochs: int | None = None) -> Iterator[Doc]:
+    """Infinite (or max_epochs) stream of Docs for one source, restricted to the train or val split."""
+    epoch = 0
+    while max_epochs is None or epoch < max_epochs:
+        got = 0
+        try:
+            for row in _rows_once(src, seed, epoch, local_dir):
+                if src.keep is not None and not src.keep(row):
+                    continue
+                if src.key_fn is not None:
+                    k = src.key_fn(row)
+                    if k is not None and is_heldout(k, val_pct) != (split == "val"):
+                        continue
+                doc = src.conv(row, tok)
+                if doc is None:
+                    continue
+                if is_heldout(doc.key, val_pct) != (split == "val"):
+                    continue
+                got += 1
+                yield doc
+        except Exception as e:  # network hiccups on the Hub: retry the epoch
+            print(f"[data_v2] warning on {src.name} (epoch={epoch}): {e}", flush=True)
+            time.sleep(2.0)
+        if got == 0 and epoch >= 1:
+            print(f"[data_v2] {src.name}: no rows for split={split}; source disabled", flush=True)
+            return
+        epoch += 1
+
+
+WHITTLE_DOMAIN = {"code": "code", "math": "math", "gsm": "math", "chat": "en", "longctx": "en",
+                  "agentx": "en", "agent1": "en", "json": "en"}
+DAO_DOMAIN = {"opencodeinstruct": "code", "opb": "en", "chat": "en", "structured": "en"}  # aya: dropped
+MERO_DOMAIN = {"code": "code", "math": "math", "science": "en", "logic": "en"}
+JONAS_DOMAIN = {"code": "code", "math": "math", "chat": "en"}
+
+
+def make_sources() -> dict[str, list[tuple[Source, float]]]:
+    """Domain -> [(source, weight)] for the four trainer domains (math / code / en / ja)."""
+    def _id_key(r: dict) -> str | None:
+        v = r.get("id")
+        return str(v) if v is not None else None
+
+    def _dao_key(r: dict) -> str | None:
+        v = r.get("primary_id") or r.get("row_id")
+        return str(v) if v is not None else None
+
+    def whittle(dom):
+        return Source(f"whittle_{dom}", "logic65/whittle-distill-qwen3.8-27b", "whittle", "*.parquet",
+                      conv_pretok(source=f"whittle_{dom}"), ("id", "kind", "input_ids", "n_prompt_tokens", "answer_start"),
+                      keep=lambda r, d=dom: WHITTLE_DOMAIN.get(r.get("kind")) == d,
+                      key_fn=_id_key)
+
+    def dao(dom):
+        return Source(f"dao_{dom}", "DaoCloud/Qwen3.8-27B-Drafter-SFT", "dao", "*.parquet",
+                      functools.partial(conv_dao, source=f"dao_{dom}"),
+                      ("input_ids", "loss_mask", "source", "row_id", "primary_id"),
+                      keep=lambda r, d=dom: DAO_DOMAIN.get(r.get("source")) == d,
+                      key_fn=_dao_key)
+
+    def mero(dom):
+        return Source(f"mero_{dom}", "meromorphic/Qwen3.8-27B-Distillation-40K", "mero", "*.parquet",
+                      conv_think_messages(f"mero_{dom}"), ("messages", "domain"),
+                      keep=lambda r, d=dom: MERO_DOMAIN.get(r.get("domain")) == d,
+                      key_fn=lambda r: _first_user_key(r, "messages"))
+
+    def jonas(dom):
+        return Source(f"jonas_{dom}", "JonasLoos/Qwen3.8-27B-thinking-completions", "jonas", "train-*.parquet",
+                      functools.partial(conv_jonas, source=f"jonas_{dom}"),
+                      ("id", "domain", "finish", "prompt_ids", "completion_ids"),
+                      keep=lambda r, d=dom: JONAS_DOMAIN.get(r.get("domain")) == d,
+                      key_fn=_id_key)
+
+    own_ja = Source("ja_think", "higa2515/ja-think-qwen38-27b", "ja_think", "shard_*.jsonl", conv_own_ja, (),
+                    key_fn=_id_key)
+    takenoko = Source("takenoko", "Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K", "takenoko", "*.jsonl",
+                      conv_takenoko, (), key_fn=_id_key)
+    ukisai = Source("ukisai", "ukisai/Qwen3.8-27B-multi-turn-agent-sft", "ukisai", "*.parquet",
+                    conv_think_messages("ukisai", msg_key="conversations"), ("conversations", "trial_name"),
+                    key_fn=lambda r: _first_user_key(r, "conversations"))
+    return {
+        "ja": [(own_ja, 0.6), (takenoko, 0.4)],
+        "code": [(whittle("code"), 1.0), (dao("code"), 1.0), (mero("code"), 1.0), (jonas("code"), 0.5)],
+        "math": [(whittle("math"), 1.0), (mero("math"), 1.0), (jonas("math"), 0.5)],
+        "en": [(dao("en"), 1.0), (mero("en"), 1.0), (jonas("en"), 0.5), (whittle("en"), 1.0), (ukisai, 0.7)],
+    }
+
+
+def domain_row_stream(dom_sources: list[tuple[Source, float]], tok, seq_len: int, buckets: tuple[int, ...],
+                      gamma: int, seed: int, split: str, val_pct: float, local_dir: str | None = None,
+                      stats: dict | None = None) -> Iterator[tuple[list[int], list[bool], list[int]]]:
+    """Weighted interleave of a domain's sources, yielding doc-aligned rows."""
+    rng = random.Random(seed)
+    its = [iter_docs(s, tok, seed + 31 * i, split, val_pct, local_dir) for i, (s, _) in enumerate(dom_sources)]
+    w = [float(x) for _, x in dom_sources]
+    alive = list(range(len(its)))
+    while alive:
+        i = rng.choices(alive, weights=[w[k] for k in alive])[0]
+        try:
+            doc = next(its[i])
+        except StopIteration:
+            alive.remove(i)
+            continue
+        row = doc_to_row(doc, seq_len, buckets, gamma)
+        if stats is not None:
+            st = stats.setdefault(doc.source, {"docs": 0, "rows": 0, "gen_tok": 0, "truncated": 0})
+            st["docs"] += 1
+            if len(doc.ids) > seq_len:
+                st["truncated"] += 1
+            if row is not None:
+                st["rows"] += 1
+                st["gen_tok"] += sum(row[1])
+        if row is not None:
+            yield row
+
+
+def build_domain_streams(tok, seq_len: int, gamma: int = 5, seed: int = 2026, split: str = "train",
+                         val_pct: float = 1.0, buckets: tuple[int, ...] = DEFAULT_BUCKETS,
+                         local_dir: str | None = None, stats: dict | None = None) -> dict[str, Iterator]:
+    srcs = make_sources()
+    return {dom: domain_row_stream(lst, tok, seq_len, buckets, gamma, seed + 101 * k, split, val_pct, local_dir, stats)
+            for k, (dom, lst) in enumerate(srcs.items())}
+
+
+# --------------------------------------------------------------------------------------------------------------
+# Anchors
+# --------------------------------------------------------------------------------------------------------------
+def anchor_pool_v2(mask, doc_id, gamma: int = 5):
+    """Anchors A whose token and the next gamma labels are all generated tokens of the (single) document.
+
+    Unlike the Phase 4 pool there is no lower bound of 64 and no 15% share of non-assistant anchors: the first
+    generated token (deployment's first DFly2 round, with a short fresh context) is a valid anchor.
+    """
+    import torch
+
+    n = int(mask.shape[0])
+    if n < gamma + 2:
+        return torch.empty(0, dtype=torch.long)
+    cand = torch.arange(1, n - gamma, dtype=torch.long)
+    offs = torch.arange(0, gamma + 1, dtype=torch.long)
+    win = cand.unsqueeze(1) + offs.unsqueeze(0)
+    ok = mask[win].all(dim=-1) & (doc_id[win] >= 0).all(dim=-1)
+    return cand[ok]
+
+
+def sample_anchors(pool, anchors_per_seq: int, anchor_batch: int, generator=None):
+    """Without replacement, a multiple of anchor_batch, at most anchors_per_seq; one chunk with replacement if the
+    pool is smaller than anchor_batch; empty if the pool is empty."""
+    import torch
+
+    n = int(pool.numel())
+    if n == 0:
+        return pool
+    if n < anchor_batch:
+        idx = torch.randint(0, n, (anchor_batch,), generator=generator)
+        return pool[idx]
+    k = min(anchors_per_seq, (n // anchor_batch) * anchor_batch)
+    return pool[torch.randperm(n, generator=generator)[:k]]

@@ -121,6 +121,7 @@ proc = subprocess.Popen(
         "--eval-every", "50",
         "--save-every", "150",
         "--val-samples", "12",
+        "--data-mix", "onpolicy",  # Phase 3 reproduction (trainer default is now v2)
         "--fp8-teacher",
         "--fp8-drafter",
         "--compile",

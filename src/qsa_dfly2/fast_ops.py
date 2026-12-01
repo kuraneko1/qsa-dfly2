@@ -62,17 +62,45 @@ def gather_block_kv_fixed(
     return ctx_k, ctx_v, ctx_valid_mask
 
 
+def _dpace_reference(
+    dpace_target: str,
+    target_ids: torch.Tensor | None,
+    t_argmax: torch.Tensor,
+) -> torch.Tensor | None:
+    """Token whose drafter probability drives the D-PACE survival weights (None -> probabilistic overlap).
+
+    "teacher_argmax": greedy verification accepts slot k iff argmax q_k == argmax p_k, so q(argmax p) is the
+    right smooth proxy (Phase 5 default).  "data": the dataset token (Phase 4 behaviour; for T=0.6 sampled data it
+    is not the token greedy decoding would verify).  "overlap": sum(min(p, q)), the speculative-sampling rate.
+    """
+    if dpace_target == "teacher_argmax":
+        return t_argmax
+    if dpace_target == "data":
+        return target_ids
+    if dpace_target == "overlap":
+        return None
+    raise ValueError(f"unknown dpace_target: {dpace_target}")
+
+
 def _lk_dpace_from_logits_lean(
     d_logits: torch.Tensor,
     t_logits: torch.Tensor,
     target_ids: torch.Tensor | None = None,
     dpace_alpha: float = 0.5,
+    dpace_target: str = "data",
+    argmax_ce_weight: float = 0.0,
+    teacher_temp: float = 1.0,
 ) -> torch.Tensor:
     """Exact full-vocab DFly2 Eq. (12) LK + D-PACE loss."""
+    if teacher_temp <= 0.0:
+        raise ValueError(f"teacher_temp must be > 0, got {teacher_temp}")
     log_q = F.log_softmax(d_logits.float(), dim=-1)
     q = log_q.exp()
     with torch.no_grad():
-        log_p = F.log_softmax(t_logits.float(), dim=-1)
+        t_f32 = t_logits.float()
+        if teacher_temp != 1.0:
+            t_f32 = t_f32 / teacher_temp
+        log_p = F.log_softmax(t_f32, dim=-1)
         p = log_p.exp()
 
     overlap = torch.minimum(p, q).sum(dim=-1)
@@ -83,8 +111,14 @@ def _lk_dpace_from_logits_lean(
     kl_w = torch.exp(-3.0 * accept)
     slot_loss = kl_w * kl + (1.0 - kl_w) * tv
 
-    if target_ids is not None:
-        target_log_q = log_q.detach().gather(-1, target_ids.unsqueeze(-1)).squeeze(-1)
+    with torch.no_grad():
+        t_argmax = t_logits.argmax(dim=-1)
+    if argmax_ce_weight > 0.0:
+        slot_loss = slot_loss - argmax_ce_weight * log_q.gather(-1, t_argmax.unsqueeze(-1)).squeeze(-1)
+
+    ref = _dpace_reference(dpace_target, target_ids, t_argmax)
+    if ref is not None:
+        target_log_q = log_q.detach().gather(-1, ref.unsqueeze(-1)).squeeze(-1)
         dpace_p = target_log_q.exp()
     else:
         dpace_p = overlap.detach()
@@ -99,14 +133,21 @@ def _topk_dpace_from_logits(
     target_ids: torch.Tensor | None = None,
     topk: int = 128,
     dpace_alpha: float = 0.5,
+    dpace_target: str = "data",
+    argmax_ce_weight: float = 0.0,
+    teacher_temp: float = 1.0,
 ) -> torch.Tensor:
     """Tail-aware Top-K Teacher LK + D-PACE loss (exact full-vocab logZ + residual tail bucket).
 
     Using exact full-vocab logZ for both Teacher and Drafter plus a lumped residual probability
     bucket `(1 - sum(topK))` guarantees that `d_logits == t_logits` yields exact 0.0 KL and 0.0 TV.
     """
+    if teacher_temp <= 0.0:
+        raise ValueError(f"teacher_temp must be > 0, got {teacher_temp}")
     with torch.no_grad():
         t_f32 = t_logits.float()
+        if teacher_temp != 1.0:
+            t_f32 = t_f32 / teacher_temp
         lse_t = torch.logsumexp(t_f32, dim=-1, keepdim=True)
         k_eff = min(topk, t_f32.shape[-1])
         t_vals, t_idx = torch.topk(t_f32, k=k_eff, dim=-1)
@@ -136,8 +177,13 @@ def _topk_dpace_from_logits(
     kl_w = torch.exp(-3.0 * accept)
     slot_loss = kl_w * kl + (1.0 - kl_w) * tv
 
-    if target_ids is not None:
-        t_d = d_f32.detach().gather(-1, target_ids.unsqueeze(-1)) - lse_d.detach()
+    t_argmax = t_idx[..., 0]  # topk is sorted: column 0 is the teacher argmax
+    if argmax_ce_weight > 0.0:
+        slot_loss = slot_loss - argmax_ce_weight * log_q_k[..., 0]
+
+    ref = _dpace_reference(dpace_target, target_ids, t_argmax)
+    if ref is not None:
+        t_d = d_f32.detach().gather(-1, ref.unsqueeze(-1)) - lse_d.detach()
         dpace_p = t_d.squeeze(-1).exp()
     else:
         dpace_p = overlap.detach()
@@ -156,6 +202,9 @@ def fast_chunked_lk_dpace_loss(
     dpace_alpha: float = 0.5,
     loss_mode: str = "exact",
     topk: int = 128,
+    dpace_target: str = "data",
+    argmax_ce_weight: float = 0.0,
+    teacher_temp: float = 1.0,
 ) -> torch.Tensor:
     """High-throughput chunked LK + D-PACE loss supporting exact and tail-aware topk modes."""
     n_blocks = draft_hidden.shape[0]
@@ -178,18 +227,90 @@ def fast_chunked_lk_dpace_loss(
 
         if loss_mode == "topk":
             chunk_loss = _topk_dpace_from_logits(
-                d_logits, t_logits, target_ids=t_ids, topk=topk, dpace_alpha=dpace_alpha
+                d_logits, t_logits, target_ids=t_ids, topk=topk, dpace_alpha=dpace_alpha,
+                dpace_target=dpace_target, argmax_ce_weight=argmax_ce_weight, teacher_temp=teacher_temp,
             )
         else:
             chunk_loss = _lk_dpace_from_logits_lean(
-                d_logits, t_logits, target_ids=t_ids, dpace_alpha=dpace_alpha
+                d_logits, t_logits, target_ids=t_ids, dpace_alpha=dpace_alpha,
+                dpace_target=dpace_target, argmax_ce_weight=argmax_ce_weight, teacher_temp=teacher_temp,
             )
         total_loss = total_loss + chunk_loss * ((end - start) / n_blocks)
     return total_loss
 
 
-def maybe_enable_fp8_teacher(model: nn.Module) -> bool:
+@torch.no_grad()
+def greedy_chain_metrics(
+    draft_hidden: torch.Tensor,
+    teacher_hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    data_ids: torch.Tensor,
+    target_norm: nn.Module | None = None,
+    draft_vocab_mask: torch.Tensor | None = None,
+    chunk_blocks: int = 64,
+    return_oracle: bool = False,
+) -> tuple[float, list[float], int] | tuple[float, list[float], int, float, float]:
+    """Greedy-verification acceptance length, the quantity the engine actually realises.
+
+    draft_hidden / teacher_hidden: [A, gamma, H] for slots predicting positions A+1..A+gamma; data_ids: [A, gamma]
+    the dataset tokens at those positions.  Slot k is accepted iff argmax q_k == argmax p_k (drafter argmax over
+    ``draft_vocab_mask`` when given, i.e. the engine's draft-head shortlist; teacher argmax over the full vocab, as
+    in verify).  The chain only continues past slot k when the dataset token equals the teacher argmax: then the
+    dataset prefix *is* the greedy prefix and the teacher-forced slot k+1 is exactly what the engine would verify
+    (so feeding dataset tokens to the correction path equals feeding drafted ones).  On sampled data the chain may
+    stop early, which makes this a slight under-estimate.
+
+    Returns (mean_tau incl. the bonus token, per-slot P(chain reaches and accepts slot k), n_anchors), or
+    with ``return_oracle=True`` appends (oracle_tau, teacher_data_agree_rate) where oracle_tau is the ceiling for
+    a perfect drafter (matching teacher argmax at every slot) given the data-vs-teacher-argmax chain breaks.
+    """
+    n_blocks, gamma = draft_hidden.shape[0], draft_hidden.shape[1]
+    tot_tau = 0.0
+    oracle_tot = 0.0
+    cont_hits = 0.0
+    cont_total = 0
+    slot_acc = torch.zeros(gamma, dtype=torch.float64, device=draft_hidden.device)
+    for start in range(0, n_blocks, chunk_blocks):
+        end = min(n_blocks, start + chunk_blocks)
+        dh, th = draft_hidden[start:end], teacher_hidden[start:end]
+        if target_norm is not None:
+            dh, th = target_norm(dh), target_norm(th)
+        d_logits = F.linear(dh.to(lm_head_weight.dtype), lm_head_weight).float()
+        if draft_vocab_mask is not None:
+            d_logits = d_logits.masked_fill(~draft_vocab_mask.to(d_logits.device), float("-inf"))
+        t_logits = F.linear(th.to(lm_head_weight.dtype), lm_head_weight).float()
+        d_arg, t_arg = d_logits.argmax(-1), t_logits.argmax(-1)
+        acc = d_arg == t_arg
+        cont = t_arg == data_ids[start:end].to(t_arg.device)
+        # slot k counted iff accepted and every earlier slot was accepted *and* greedy-consistent
+        prev_ok = torch.ones_like(acc[:, :1])
+        reached = []
+        oracle_prev = torch.ones_like(acc[:, 0])
+        oracle_reached = []
+        for k in range(gamma):
+            hit = prev_ok[:, 0] & acc[:, k]
+            reached.append(hit)
+            prev_ok = (hit & cont[:, k]).unsqueeze(1)
+            oracle_reached.append(oracle_prev)
+            oracle_prev = oracle_prev & cont[:, k]
+        hits = torch.stack(reached, dim=1)
+        slot_acc += hits.double().sum(dim=0)
+        tot_tau += float((1 + hits.sum(dim=1)).double().sum())
+        oracle_tot += float((1 + torch.stack(oracle_reached, dim=1).sum(dim=1)).double().sum())
+        cont_hits += float(cont.double().sum())
+        cont_total += int(cont.numel())
+    n = max(1, n_blocks)
+    slots_out = [round(float(x) / n, 4) for x in slot_acc]
+    if return_oracle:
+        return tot_tau / n, slots_out, n_blocks, oracle_tot / n, cont_hits / max(1, cont_total)
+    return tot_tau / n, slots_out, n_blocks
+
+
+def maybe_enable_fp8_teacher(model: nn.Module, granularity: str = "per_row") -> bool:
     """Quantize frozen 27B Teacher Linear layers (excluding _qsa_indexer) to W8A8 FP8 on sm_89+, Int8 on sm_80."""
+    if granularity not in ("per_row", "per_tensor"):
+        raise ValueError(f"unknown fp8 teacher granularity: {granularity}")
+
     def _teacher_filter(mod: nn.Module, fqn: str) -> bool:
         return isinstance(mod, nn.Linear) and ("_qsa_indexer" not in fqn)
 
@@ -206,8 +327,28 @@ def maybe_enable_fp8_teacher(model: nn.Module) -> bool:
                 return False
     try:
         from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, quantize_
-        quantize_(model, Float8DynamicActivationFloat8WeightConfig(), filter_fn=_teacher_filter)
-        print("[fp8] teacher W8A8 FP8 enabled (_qsa_indexer excluded -> FP32)", flush=True)
+        cfg_kwargs: dict = {}
+        used_gran = "per_tensor"
+        if granularity == "per_row":
+            try:
+                try:
+                    from torchao.quantization.granularity import PerRow
+                except ImportError:
+                    from torchao.quantization import PerRow
+                cfg_kwargs["granularity"] = PerRow()
+                used_gran = "per_row"
+            except Exception as ge:
+                print(f"[fp8] PerRow granularity unavailable ({ge}); falling back to PerTensor", flush=True)
+        try:
+            quantize_(model, Float8DynamicActivationFloat8WeightConfig(**cfg_kwargs), filter_fn=_teacher_filter)
+        except Exception as pe:
+            if cfg_kwargs:
+                print(f"[fp8] teacher PerRow FP8 failed ({pe}); retrying with default PerTensor", flush=True)
+                used_gran = "per_tensor"
+                quantize_(model, Float8DynamicActivationFloat8WeightConfig(), filter_fn=_teacher_filter)
+            else:
+                raise
+        print(f"[fp8] teacher W8A8 FP8 enabled (granularity={used_gran}, _qsa_indexer excluded -> FP32)", flush=True)
         return True
     except Exception as e:
         print(f"[fp8] teacher W8A8 FP8 skipped ({e})", flush=True)
