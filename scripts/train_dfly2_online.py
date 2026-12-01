@@ -168,21 +168,46 @@ class AsyncGDriveUploader:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._pending: tuple[list[tuple[Path, str]], int | None] | None = None
+        self._seq = 0
         self.last_uploaded_best_step: int | None = None
+
+    def _cleanup_batch(self, items: list[tuple[Path, str]]) -> None:
+        dirs: set[Path] = set()
+        for path, _ in items:
+            dirs.add(path.parent)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        for d in dirs:
+            if d != self.stage_dir:
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
 
     def submit(self, files: list[tuple[Path, str]], best_step_tag: int | None = None) -> None:
         import shutil
         if not self.gdrive_dest:
             return
         self.stage_dir.mkdir(parents=True, exist_ok=True)
-        staged: list[tuple[Path, str]] = []
+        with self._lock:
+            self._seq += 1
+            batch_id = self._seq
         ts = int(time.time() * 1000)
+        batch_dir = self.stage_dir / f"{ts}_{batch_id}"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        staged: list[tuple[Path, str]] = []
         for src_path, remote_name in files:
             if src_path.exists():
-                dst = self.stage_dir / f"{ts}_{remote_name}"
+                dst = batch_dir / remote_name
                 shutil.copy2(src_path, dst)
                 staged.append((dst, remote_name))
         if not staged:
+            try:
+                batch_dir.rmdir()
+            except OSError:
+                pass
             return
         with self._lock:
             old_pending = self._pending
@@ -191,11 +216,7 @@ class AsyncGDriveUploader:
                 self._thread = threading.Thread(target=self._run, daemon=True)
                 self._thread.start()
         if old_pending is not None:
-            for old_path, _ in old_pending[0]:
-                try:
-                    old_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            self._cleanup_batch(old_pending[0])
 
     def _run(self) -> None:
         while True:
@@ -206,22 +227,25 @@ class AsyncGDriveUploader:
                 return
             batch, best_step_tag = item
             aborted = False
-            for local_path, remote_name in batch:
-                try:
-                    if aborted:
-                        continue
-                    ok = rclone_upload_file(local_path, self.gdrive_dest, remote_name=remote_name)
-                    if not ok:
-                        aborted = True
-                        print(f"[gdrive] warning: aborting remaining uploads in batch after {remote_name} failed", flush=True)
-                        continue
-                    if remote_name == "best.safetensors" and best_step_tag is not None:
-                        self.last_uploaded_best_step = best_step_tag
-                finally:
+            try:
+                for local_path, remote_name in batch:
                     try:
-                        local_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                        if aborted:
+                            continue
+                        ok = rclone_upload_file(local_path, self.gdrive_dest, remote_name=remote_name)
+                        if not ok:
+                            aborted = True
+                            print(f"[gdrive] warning: aborting remaining uploads in batch after {remote_name} failed", flush=True)
+                            continue
+                        if remote_name == "best.safetensors" and best_step_tag is not None:
+                            self.last_uploaded_best_step = best_step_tag
+                    finally:
+                        try:
+                            local_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            finally:
+                self._cleanup_batch(batch)
 
     def wait_idle(self) -> None:
         t = None
@@ -667,7 +691,7 @@ class MasterWeightAdamW:
         return {
             "format": "fp32_master_adamw_v1",
             "inner_optimizer": self._opt.state_dict(),
-            "master_weights": [mp.detach().clone() for _, mp in self._pairs],
+            "master_weights": [mp.detach().to(device="cpu", copy=True) for _, mp in self._pairs],
         }
 
     def load_state_dict(self, state: dict) -> None:
@@ -725,6 +749,50 @@ def _atomic_torch_save(obj, path: Path) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _finite_or_none(val: float) -> float | None:
+    return float(val) if math.isfinite(val) else None
+
+
+def verify_resume_best_manifest(out_dir: Path, best_tau: float, best_step: int) -> tuple[float, int]:
+    """Verify existing best.safetensors matches manifest.json SHA256 on resume and restore higher verified best."""
+    best_ckpt_file = out_dir / "best.safetensors"
+    manifest_file = out_dir / "manifest.json"
+    if not best_ckpt_file.exists():
+        return best_tau, best_step
+    if not manifest_file.exists():
+        raise RuntimeError(f"Resume integrity error: {best_ckpt_file} exists without {manifest_file}")
+    try:
+        man_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as e:
+        raise RuntimeError(f"Resume integrity error: failed to parse {manifest_file}: {e}") from e
+    if not isinstance(man_data, dict):
+        raise RuntimeError(f"Resume integrity error: malformed {manifest_file} (expected JSON object)")
+    files_list = man_data.get("files") or []
+    best_entry = next(
+        (f for f in files_list if isinstance(f, dict) and f.get("path") == "best.safetensors"),
+        None,
+    )
+    recorded_sha = best_entry.get("sha256") if best_entry else None
+    actual_sha = sha256_file(best_ckpt_file)
+    if not recorded_sha or recorded_sha != actual_sha:
+        raise RuntimeError(
+            f"Resume integrity error: {best_ckpt_file} sha256 ({actual_sha[:12]}...) != "
+            f"manifest.json ({str(recorded_sha)[:12]}...); refusing to resume with mismatched best generation"
+        )
+    man_summary = man_data.get("summary") or {}
+    man_best_tau = man_summary.get("best_tau")
+    man_best_step = man_summary.get("best_step")
+    if man_best_tau is not None and float(man_best_tau) > best_tau:
+        best_tau = float(man_best_tau)
+        if man_best_step is not None:
+            best_step = int(man_best_step)
+        print(
+            f"[online-v2] Restored verified best from manifest: best_tau={best_tau:.4f} @ step {best_step}",
+            flush=True,
+        )
+    return best_tau, best_step
 
 
 def build_resume_fingerprint(args: argparse.Namespace) -> dict:
@@ -937,6 +1005,17 @@ def train_online(args: argparse.Namespace) -> None:
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     meta_path = out_dir / "run_meta.json"
+    if args.resume is not None and meta_path.exists():
+        try:
+            prev_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(prev_meta, dict):
+                if meta["init_weights"] is None and prev_meta.get("init_weights") is not None:
+                    meta["init_weights"] = prev_meta["init_weights"]
+                if meta["init_weights_sha256"] is None and prev_meta.get("init_weights_sha256") is not None:
+                    meta["init_weights_sha256"] = prev_meta["init_weights_sha256"]
+                meta["initial_started_at"] = prev_meta.get("initial_started_at", prev_meta.get("started_at"))
+        except Exception:
+            pass
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # 1. Load Frozen 27B Teacher
@@ -1057,9 +1136,9 @@ def train_online(args: argparse.Namespace) -> None:
         saved_fp = state.get("config_fingerprint")
         if saved_fp is not None and normalize_resume_fingerprint(saved_fp, resume_fp) != resume_fp:
             raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={saved_fp} vs current={resume_fp}")
-        raw_drafter.load_state_dict(state["model"])
+        raw_drafter.load_state_dict(state.pop("model"))
         try:
-            opt.load_state_dict(state["optimizer"])
+            opt.load_state_dict(state.pop("optimizer"))
         except ValueError as e:
             print(f"[online-v2] warning skipping optimizer resume due to param-group/format mismatch ({e}); continuing with fresh AdamW state", flush=True)
             if isinstance(opt, MasterWeightAdamW):
@@ -1070,32 +1149,13 @@ def train_online(args: argparse.Namespace) -> None:
         total_teacher_tokens = int(state.get("total_teacher_tokens", 0))
         total_draft_tokens = int(state.get("total_draft_tokens", 0))
         elapsed_offset = float(state.get("elapsed_sec", 0.0))
+        del state
+        import gc
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-        manifest_file = out_dir / "manifest.json"
-        best_ckpt_file = out_dir / "best.safetensors"
-        if manifest_file.exists() and best_ckpt_file.exists():
-            try:
-                man_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-                files_list = man_data.get("files") or []
-                best_entry = next(
-                    (f for f in files_list if isinstance(f, dict) and f.get("path") == "best.safetensors"),
-                    None,
-                )
-                recorded_sha = best_entry.get("sha256") if best_entry else None
-                man_summary = man_data.get("summary") or {}
-                man_best_tau = man_summary.get("best_tau")
-                man_best_step = man_summary.get("best_step")
-                if recorded_sha and recorded_sha == sha256_file(best_ckpt_file) and man_best_tau is not None:
-                    if float(man_best_tau) > best_tau:
-                        best_tau = float(man_best_tau)
-                        if man_best_step is not None:
-                            best_step = int(man_best_step)
-                        print(
-                            f"[online-v2] Restored verified best from manifest: best_tau={best_tau:.4f} @ step {best_step}",
-                            flush=True,
-                        )
-            except Exception as _me:
-                print(f"[online-v2] warning verifying existing manifest/best: {_me}", flush=True)
+        best_tau, best_step = verify_resume_best_manifest(out_dir, best_tau, best_step)
         print(f"[online-v2] Resumed from {args.resume} at step {start_step} (best_tau={best_tau:.3f} @ step {best_step})", flush=True)
     if start_step > 0 and metrics_path.exists():
         for _line in metrics_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -1455,9 +1515,9 @@ def train_online(args: argparse.Namespace) -> None:
         # Step 0 baseline validation (warm-start reference + save baseline weights as best)
         if start_step == 0 and args.eval_every > 0:
             v0, dom_v0, _ = run_validation(0, best_so_far=None)
+            best_path = save_weights(raw_drafter.state_dict(), best_path)
             best_tau = v0
             best_step = 0
-            best_path = save_weights(raw_drafter.state_dict(), best_path)
             write_manifest(
                 out_dir,
                 cfg,
@@ -1466,7 +1526,7 @@ def train_online(args: argparse.Namespace) -> None:
                     "completed_step": completed_step,
                     "last_step": completed_step,
                     "best_step": best_step,
-                    "last_loss": last_loss,
+                    "last_loss": _finite_or_none(last_loss),
                     "best_tau": best_tau,
                     "domain_val_tau": dom_v0,
                     "total_teacher_tokens": total_teacher_tokens,
@@ -1684,9 +1744,9 @@ def train_online(args: argparse.Namespace) -> None:
             if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps):
                 val_tau, dom_val_tau, _ = run_validation(step, best_so_far=best_tau)
                 if val_tau > best_tau:
+                    best_path = save_weights(raw_drafter.state_dict(), out_dir / "best.safetensors")
                     best_tau = val_tau
                     best_step = step
-                    best_path = save_weights(raw_drafter.state_dict(), out_dir / "best.safetensors")
                     write_manifest(
                         out_dir,
                         cfg,
@@ -1695,7 +1755,7 @@ def train_online(args: argparse.Namespace) -> None:
                             "completed_step": completed_step,
                             "last_step": completed_step,
                             "best_step": best_step,
-                            "last_loss": last_loss,
+                            "last_loss": _finite_or_none(last_loss),
                             "best_tau": best_tau,
                             "domain_val_tau": dom_val_tau,
                             "total_teacher_tokens": total_teacher_tokens,
@@ -1775,7 +1835,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "completed_step": completed_step,
                 "last_step": completed_step,
                 "best_step": best_step,
-                "last_loss": last_loss,
+                "last_loss": _finite_or_none(last_loss),
                 "best_tau": best_tau,
                 "total_teacher_tokens": total_teacher_tokens,
                 "total_draft_tokens": total_draft_tokens,
@@ -1809,7 +1869,7 @@ def train_online(args: argparse.Namespace) -> None:
                         "completed_step": completed_step,
                         "last_step": completed_step,
                         "best_step": best_step,
-                        "last_loss": last_loss,
+                        "last_loss": _finite_or_none(last_loss),
                         "best_tau": best_tau,
                         "total_teacher_tokens": total_teacher_tokens,
                         "total_draft_tokens": total_draft_tokens,

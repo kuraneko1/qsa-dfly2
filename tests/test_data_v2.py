@@ -31,6 +31,7 @@ from train_dfly2_online import (  # noqa: E402
     MasterWeightAdamW,
     StratifiedTokenStream,
     _atomic_torch_save,
+    _finite_or_none,
     build_optimizer_param_groups,
     build_resume_fingerprint,
     clip_and_step_optimizer,
@@ -38,6 +39,7 @@ from train_dfly2_online import (  # noqa: E402
     normalize_resume_fingerprint,
     rclone_upload_file,
     sort_domains_by_length,
+    verify_resume_best_manifest,
 )
 
 
@@ -848,3 +850,193 @@ def test_resume_fingerprint_legacy_compat_and_atomic_save_cleanup(tmp_path, monk
         _atomic_torch_save({"x": 1}, target_pt)
     assert not target_pt.exists()
     assert not target_pt.with_suffix(".pt.tmp").exists()
+
+
+def test_verify_resume_best_manifest_and_finite_or_none(tmp_path):
+    assert _finite_or_none(float("nan")) is None
+    assert _finite_or_none(float("inf")) is None
+    assert _finite_or_none(float("-inf")) is None
+    assert _finite_or_none(1.25) == 1.25
+
+    assert verify_resume_best_manifest(tmp_path, 2.0, 50) == (2.0, 50)
+
+    best_p = tmp_path / "best.safetensors"
+    save_weights({"w": torch.ones(2, 2)}, best_p)
+    with pytest.raises(RuntimeError, match="without"):
+        verify_resume_best_manifest(tmp_path, 2.0, 50)
+
+    write_manifest(tmp_path, DFly2Config(), {"best_tau": 2.9, "best_step": 300}, None)
+    assert verify_resume_best_manifest(tmp_path, 2.5, 250) == (2.9, 300)
+
+    best_p.write_bytes(b"corrupted-generation")
+    with pytest.raises(RuntimeError, match="sha256"):
+        verify_resume_best_manifest(tmp_path, 2.5, 250)
+
+
+def test_async_gdrive_uploader_same_ms_batches_do_not_collide(tmp_path, monkeypatch):
+    import threading
+    import train_dfly2_online as tdo
+
+    stage_dir = tmp_path / "tmp_stage"
+    src_b = tmp_path / "best.safetensors"
+    src_m = tmp_path / "manifest.json"
+    src_b.write_bytes(b"weights")
+    src_m.write_text('{"ok": true}', encoding="utf-8")
+
+    started = threading.Event()
+    gate = threading.Event()
+    seen: list[tuple[bool, str | None]] = []
+
+    def _blocking_upload(local_path, gdrive_dest, remote_name=None, timeout_sec=None):
+        seen.append((Path(local_path).exists(), remote_name))
+        if len(seen) == 1:
+            started.set()
+            gate.wait(timeout=2.0)
+        return True
+
+    monkeypatch.setattr(tdo.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(tdo, "rclone_upload_file", _blocking_upload)
+
+    uploader = AsyncGDriveUploader("gdrive:dummy", stage_dir)
+    uploader.submit([(src_b, "best.safetensors")], best_step_tag=100)
+    assert started.wait(timeout=2.0)
+    uploader.submit([(src_b, "best.safetensors")], best_step_tag=200)
+    uploader.submit([(src_b, "best.safetensors"), (src_m, "manifest.json")], best_step_tag=300)
+    gate.set()
+    uploader.wait_idle()
+
+    assert len(seen) == 3
+    assert all(existed for existed, _ in seen)
+    assert uploader.last_uploaded_best_step == 300
+    assert list(stage_dir.glob("*")) == []
+
+
+def test_master_weight_state_dict_cpu_isolated_and_modal_final_commit_retries(tmp_path, monkeypatch):
+    import importlib
+    import types
+
+    lin = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    opt = MasterWeightAdamW(build_optimizer_param_groups(lin), lr=1e-3)
+    sd = opt.state_dict()
+    mw_saved = sd["master_weights"][0]
+    assert mw_saved.device.type == "cpu"
+    mw_snap = mw_saved.clone()
+
+    lin.weight.grad = torch.ones_like(lin.weight)
+    clip_and_step_optimizer(opt, lin, torch.tensor(1.0), max_norm=100.0)
+    assert torch.equal(mw_saved, mw_snap)
+    assert not torch.equal(opt._pairs[0][1].cpu(), mw_snap)
+
+    class _FakeImage:
+        @classmethod
+        def from_registry(cls, *a, **kw):
+            return cls()
+
+        def apt_install(self, *a, **kw):
+            return self
+
+        def run_commands(self, *a, **kw):
+            return self
+
+        def pip_install(self, *a, **kw):
+            return self
+
+        def add_local_dir(self, *a, **kw):
+            return self
+
+    class _FakeApp:
+        def __init__(self, *a, **kw):
+            pass
+
+        def function(self, *a, **kw):
+            return lambda fn: fn
+
+        def local_entrypoint(self, *a, **kw):
+            return lambda fn: fn
+
+    class _FakeVol:
+        def commit(self):
+            pass
+
+    class _FakeVolume:
+        @staticmethod
+        def from_name(*a, **kw):
+            return _FakeVol()
+
+    class _FakeSecret:
+        @staticmethod
+        def from_dict(d):
+            return d
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Image = _FakeImage
+    fake_modal.App = _FakeApp
+    fake_modal.Volume = _FakeVolume
+    fake_modal.Secret = _FakeSecret
+
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.delitem(sys.modules, "modal_train_phase5", raising=False)
+    for k in (
+        "HF_HOME", "TORCHINDUCTOR_CACHE_DIR", "TORCHINDUCTOR_FX_GRAPH_CACHE",
+        "TORCHINDUCTOR_AUTOGRAD_CACHE", "TRITON_CACHE_DIR", "PYTHONPATH",
+        "PYTHONUNBUFFERED", "HF_XET_HIGH_PERFORMANCE", "PYTORCH_CUDA_ALLOC_CONF",
+    ):
+        monkeypatch.setenv(k, "")
+
+    try:
+        mtp = importlib.import_module("modal_train_phase5")
+        monkeypatch.setattr(mtp, "_VOL_ROOT", tmp_path / "vol")
+        monkeypatch.setattr(mtp.time, "sleep", lambda *_: None)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (12, 0))
+        monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_120"])
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda *_: "Fake RTX PRO 6000")
+
+        calls = 0
+
+        def _always_fail_commit():
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("commit down")
+
+        monkeypatch.setattr(mtp.vol, "commit", _always_fail_commit)
+
+        def _make_popen(rc: int):
+            class _FakeProc:
+                def __init__(self, *a, **kw):
+                    self.stdout = iter(["[step 00001/1] loss=1.0\n"])
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return rc
+
+                def terminate(self):
+                    pass
+
+                def kill(self):
+                    pass
+
+            return _FakeProc
+
+        # Case A: rc=0, _summarize_run_result succeeds -> final commit failure retries 3x and raises
+        run_ok_dir = tmp_path / "vol" / "runs" / "smoke-commit-ok"
+        run_ok_dir.mkdir(parents=True, exist_ok=True)
+        (run_ok_dir / "manifest.json").write_text(
+            json.dumps({"summary": {"status": "done", "completed_step": 1, "best_step": 1, "best_tau": 2.5}}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(mtp.subprocess, "Popen", _make_popen(0))
+        with pytest.raises(RuntimeError, match="Final Modal Volume commit failed"):
+            mtp._execute_train(run_id="smoke-commit-ok", steps=1, no_warm_start=True, is_smoke=True)
+        assert calls == 4
+
+        # Case B: rc=1 -> commit still retried 3x best-effort, original child error preserved
+        calls = 0
+        monkeypatch.setattr(mtp.subprocess, "Popen", _make_popen(1))
+        with pytest.raises(RuntimeError, match="exited with code 1"):
+            mtp._execute_train(run_id="smoke-commit-fail", steps=1, no_warm_start=True, is_smoke=True)
+        assert calls == 4
+    finally:
+        sys.modules.pop("modal_train_phase5", None)

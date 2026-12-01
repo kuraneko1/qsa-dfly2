@@ -165,6 +165,9 @@ def _resolve_warm_start_path(warm_dir: Path, warm_start_gdrive: str) -> tuple[Pa
     return warm_dir / f"warm_{key}.safetensors", True
 
 
+_VOL_ROOT = Path("/vol")
+
+
 def _execute_train(
     run_id: str = "dfly2-p5",
     steps: int = 1500,
@@ -196,16 +199,33 @@ def _execute_train(
     is_smoke: bool = False,
 ) -> dict:
     """Shared container body for smoke and full runs with periodic Volume commits."""
-    def _commit_volume(trigger: str) -> bool:
-        tc0 = time.time()
-        try:
-            vol.commit()
-            print(f"[modal] vol.commit OK (trigger={trigger}, elapsed={time.time() - tc0:.1f}s)", flush=True)
-            return True
-        except Exception as ce:
-            print(f"[modal] warning vol.commit failed (trigger={trigger}): {ce}", flush=True)
-            return False
+    def _commit_volume(trigger: str, *, retries: int = 1, raise_on_error: bool = False) -> bool:
+        last_err: Exception | None = None
+        for attempt in range(1, max(1, retries) + 1):
+            tc0 = time.time()
+            try:
+                vol.commit()
+                att_str = f", attempt={attempt}" if attempt > 1 else ""
+                print(
+                    f"[modal] vol.commit OK (trigger={trigger}{att_str}, elapsed={time.time() - tc0:.1f}s)",
+                    flush=True,
+                )
+                return True
+            except Exception as ce:
+                last_err = ce
+                print(
+                    f"[modal] warning vol.commit failed (trigger={trigger}, attempt={attempt}/{retries}): {ce}",
+                    flush=True,
+                )
+                if attempt < retries:
+                    time.sleep(min(2.0 * attempt, 5.0))
+        if raise_on_error and last_err is not None:
+            raise RuntimeError(
+                f"Final Modal Volume commit failed after {retries} attempts (trigger={trigger}): {last_err}"
+            ) from last_err
+        return False
 
+    body_failed = False
     try:
         import torch
 
@@ -224,11 +244,11 @@ def _execute_train(
                 f"Blackwell sm_120 verification failed: cc={cc}, torch={torch.__version__}, arches={arches}"
             )
 
-        cache_hf = Path("/vol/cache/huggingface")
-        cache_ind = Path("/vol/cache/torchinductor")
-        cache_tri = Path("/vol/cache/triton")
-        warm_dir = Path("/vol/warmstart")
-        out_dir = Path("/vol/runs") / run_id
+        cache_hf = _VOL_ROOT / "cache" / "huggingface"
+        cache_ind = _VOL_ROOT / "cache" / "torchinductor"
+        cache_tri = _VOL_ROOT / "cache" / "triton"
+        warm_dir = _VOL_ROOT / "warmstart"
+        out_dir = _VOL_ROOT / "runs" / run_id
         for d in (cache_hf, cache_ind, cache_tri, warm_dir, out_dir):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -398,8 +418,11 @@ def _execute_train(
             train_steps_observed=train_steps_observed,
             is_smoke=is_smoke,
         )
+    except BaseException:
+        body_failed = True
+        raise
     finally:
-        _commit_volume("finally")
+        _commit_volume("finally", retries=3, raise_on_error=(not body_failed))
 
 
 @app.function(
