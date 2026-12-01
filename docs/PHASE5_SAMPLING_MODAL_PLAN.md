@@ -75,3 +75,15 @@ modal run scripts/modal_train_phase5.py --steps 1500
 
 ### Stage 3: 次期改善テーマ
 - 長文外挿（`--max-pos-offset 65536`＋長文実文書評価）、`T=1.0, top_k=20, top_p=0.95` での `ja_think` 追加生成、Thinking-ON 向け 48K ドラフト語彙の再集計。
+- **IKISUGI 連携について**: 現在 Z170 上で MLA 化作業に使用中のため `/home/ryu/projects/IKISUGI` への反映は Stage 2 前まで保留とし、独立に動作する Stage 0（`--smoke`）を先に通す。
+
+---
+
+## 5. RTX PRO 6000（`sm_120`）向け追加最適化（反映済み）
+
+1. **Blackwell `cu128` + `sm_120` ロック**: `scripts/modal_train_phase5.py` で `torch`（`--index-url https://download.pytorch.org/whl/cu128`）を先行固定し、`-c /tmp/torch-constraints.txt` で後続依存が `cu126` へ上書きするリスクを遮断。ビルド時に `torch.cuda.get_arch_list()` 内の `sm_120` 対応を検証。
+2. **コンパイルキャッシュ再利用**: `TORCHINDUCTOR_FX_GRAPH_CACHE=1` と `TORCHINDUCTOR_AUTOGRAD_CACHE=1` を `/vol/cache/torchinductor` と併用し、Modal 再起動間のグラフ再コンパイル時間を短縮。
+3. **GDDR7 帯域削減**:
+   - `src/qsa_dfly2/fast_ops.py`: `gather_block_kv_fixed` で `[H_kv, S, D]` を先に 1 回だけ `SHD` 転置してから `index_select` し、巨大な `[A, H_kv, K, D]` 中間コピーなしに直接 SDPA `BSHD` ストライドを生成。
+   - `scripts/modal_train_phase5.py`: `--chunk-blocks 128`（`anchor_batch=128` 1 回分）を既定化し、248K 語彙 `lm_head` の読み出し回数を半減。
+   - `scripts/train_dfly2_online.py`: `torch.set_float32_matmul_precision("high")` を設定し、`val_cache` 構築時の 27B 教師実行を長さソート＋`teacher_batch` バッチ化で 2 倍高速化。

@@ -70,25 +70,20 @@ image = (
         "mv /tmp/rc/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && "
         "chmod 0755 /usr/local/bin/rclone && rm -rf /tmp/rc /tmp/rc.zip"
     )
-    .pip_install(
-        "torch",
-        "torchao",
-        "accelerate>=1.0",
-        "transformers>=5.0",
-        "datasets",
-        "safetensors",
-        "huggingface_hub",
-        "flash-linear-attention",
-        "pyyaml",
-        "einops",
-        "pyarrow",
-        "hf_transfer",
-        extra_index_url="https://download.pytorch.org/whl/cu128",
+    .pip_install("torch", index_url="https://download.pytorch.org/whl/cu128")
+    .run_commands(
+        "python3 -c 'import torch; print(f\"torch=={torch.__version__}\")' > /tmp/torch-constraints.txt && "
+        "pip install --no-cache-dir -c /tmp/torch-constraints.txt "
+        "--extra-index-url https://download.pytorch.org/whl/cu128 "
+        "torchao 'accelerate>=1.0' 'transformers>=5.0' datasets safetensors huggingface_hub "
+        "flash-linear-attention pyyaml einops pyarrow hf_transfer"
     )
     .run_commands("pip install --no-cache-dir --only-binary=:all: causal-conv1d || true")
     .run_commands(
         "python3 -c 'import torch, torchao, accelerate, transformers, datasets, safetensors, fla; "
-        "print(\"MODAL_IMAGE_DEPS_OK\", torch.__version__, torch.version.cuda, "
+        "arches = torch.cuda.get_arch_list(); "
+        "assert any(\"120\" in a or \"12.0\" in a for a in arches), f\"missing sm_120 in {arches}\"; "
+        "print(\"MODAL_IMAGE_DEPS_OK\", torch.__version__, torch.version.cuda, arches, "
         "\"accel\", accelerate.__version__, \"tf\", transformers.__version__)'"
     )
     .add_local_dir(
@@ -119,6 +114,7 @@ def _execute_train(
     warmup_steps: int = 80,
     teacher_batch: int = 2,
     anchor_batch: int = 128,
+    chunk_blocks: int = 128,
     loss_mode: str = "topk",
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
@@ -144,6 +140,8 @@ def _execute_train(
 
         os.environ["HF_HOME"] = str(cache_hf)
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache_ind)
+        os.environ["TORCHINDUCTOR_FX_GRAPH_CACHE"] = "1"
+        os.environ["TORCHINDUCTOR_AUTOGRAD_CACHE"] = "1"
         os.environ["TRITON_CACHE_DIR"] = str(cache_tri)
         os.environ["PYTHONPATH"] = "/app/src"
         os.environ["PYTHONUNBUFFERED"] = "1"
@@ -183,7 +181,7 @@ def _execute_train(
             "--anchors-per-seq", "1024",
             "--anchor-batch", str(anchor_batch),
             "--teacher-batch", str(teacher_batch),
-            "--chunk-blocks", "64",
+            "--chunk-blocks", str(chunk_blocks),
             "--loss-mode", loss_mode,
             "--topk", "128",
             "--dpace-target", dpace_target,
@@ -321,7 +319,7 @@ def _print_dry_run(cfg: dict, smoke: bool) -> None:
     print(f"TIMEOUT / WALLCAP : modal timeout={timeout_min}m | trainer --max-wall-min={cfg['max_wall_min']:.0f}m")
     print(f"RUN_ID / STEPS    : {cfg['run_id']} / {cfg['steps']} (eval_every={cfg['eval_every']}, save_every={cfg['save_every']}, val_samples={cfg['val_samples']})")
     print(f"OPT / LR / WD     : lr={cfg['lr']}, wd={cfg['weight_decay']} (no_decay norms/bias/gates/mask), warmup={cfg['warmup_steps']}")
-    print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, 1024 anchors/seq")
+    print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, chunk_blocks={cfg['chunk_blocks']}, 1024 anchors/seq")
     print(f"DATA_MIX          : v2 (Thinking-ON, ja_nothink_weight={cfg['ja_nothink_weight']}, max_pos_offset={cfg['max_pos_offset']})")
     print(f"LOSS / EVAL       : {cfg['loss_mode']} dpace_target={cfg['dpace_target']} t_topk={cfg['teacher_top_k']} t_topp={cfg['teacher_top_p']} | select={cfg['select_metric']} (T=1.0 k=20 p=0.95)")
     print(f"WARM_START        : {'DISABLED' if cfg['no_warm_start'] else cfg['warm_start_gdrive']}")
@@ -344,6 +342,7 @@ def main(
     warmup_steps: int = 80,
     teacher_batch: int = 2,
     anchor_batch: int = 128,
+    chunk_blocks: int = 128,
     loss_mode: str = "topk",
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
@@ -371,6 +370,7 @@ def main(
         warmup_steps=warmup_steps,
         teacher_batch=teacher_batch,
         anchor_batch=anchor_batch,
+        chunk_blocks=chunk_blocks,
         loss_mode=loss_mode,
         teacher_top_k=teacher_top_k,
         teacher_top_p=teacher_top_p,
@@ -409,6 +409,7 @@ if __name__ == "__main__":
     ap.add_argument("--warmup-steps", type=int, default=80)
     ap.add_argument("--teacher-batch", type=int, default=2)
     ap.add_argument("--anchor-batch", type=int, default=128)
+    ap.add_argument("--chunk-blocks", type=int, default=128)
     ap.add_argument("--loss-mode", default="topk")
     ap.add_argument("--teacher-top-k", type=int, default=0)
     ap.add_argument("--teacher-top-p", type=float, default=1.0)

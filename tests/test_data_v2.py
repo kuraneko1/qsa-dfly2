@@ -18,6 +18,7 @@ from qsa_dfly2.fast_ops import (  # noqa: E402
     _lk_dpace_from_logits_lean,
     _topk_dpace_from_logits,
     fast_chunked_lk_dpace_loss,
+    gather_block_kv_fixed,
     greedy_chain_metrics,
     sampling_acceptance_metrics,
 )
@@ -509,3 +510,52 @@ def test_stratified_stream_timeout_and_resume_fingerprint(monkeypatch):
     )
     changed = argparse.Namespace(**(vars(base) | {"loss_mode": "exact", "reinit_mtp_fusion": True}))
     assert build_resume_fingerprint(base) != build_resume_fingerprint(changed)
+
+
+def test_gather_block_kv_fixed_matches_naive_bshd():
+    torch.manual_seed(17)
+    h_kv, seq_len, head_dim = 4, 32, 16
+    n_anchors, max_top_k, block_size = 6, 4, 4
+    k_seq = torch.randn(h_kv, seq_len, head_dim)
+    v_seq = torch.randn(h_kv, seq_len, head_dim)
+    anchors = torch.tensor([5, 6, 11, 15, 20, 29], dtype=torch.long)
+    top_blocks = torch.tensor(
+        [
+            [0, 1, -1, -1],
+            [1, 0, -1, -1],
+            [2, 0, 1, -1],
+            [3, 1, 0, -1],
+            [2, 4, 5, 1],
+            [6, 7, 3, 2],
+        ],
+        dtype=torch.int32,
+    )
+
+    ctx_k, ctx_v, ctx_mask = gather_block_kv_fixed(
+        k_seq, v_seq, top_blocks, anchors, max_top_k_blocks=max_top_k, block_size=block_size,
+    )
+    assert ctx_k.shape == (n_anchors, h_kv, (max_top_k + 1) * block_size, head_dim)
+    assert ctx_v.shape == ctx_k.shape
+    assert ctx_mask.shape == (n_anchors, 1, 1, (max_top_k + 1) * block_size)
+    assert ctx_k.transpose(1, 2).is_contiguous()
+    assert ctx_v.transpose(1, 2).is_contiguous()
+
+    # Exact parity against original H_kv-first gather formulation
+    row = anchors - 1
+    current = row // block_size
+    ranked = top_blocks.long().masked_fill(top_blocks.long() == current.unsqueeze(1), -1)
+    blocks = torch.cat((ranked, current.unsqueeze(1)), dim=1)
+    tok_idx = (blocks.unsqueeze(-1) * block_size + torch.arange(block_size)).reshape(n_anchors, -1)
+    ref_valid = (tok_idx >= 0) & (tok_idx <= row.unsqueeze(1)) & (tok_idx < seq_len)
+    safe = tok_idx.clamp(0, seq_len - 1).reshape(-1)
+    ref_k = k_seq.index_select(1, safe).view(h_kv, n_anchors, -1, head_dim).transpose(0, 1).contiguous()
+    ref_v = v_seq.index_select(1, safe).view(h_kv, n_anchors, -1, head_dim).transpose(0, 1).contiguous()
+    assert torch.equal(ctx_k, ref_k)
+    assert torch.equal(ctx_v, ref_v)
+    assert torch.equal(ctx_mask, ref_valid.unsqueeze(1).unsqueeze(2))
+
+    # Parity under SDPA attention with non-contiguous BHSD (BSHD) stride
+    q = torch.randn(n_anchors, h_kv, 3, head_dim)
+    out_bshd = torch.nn.functional.scaled_dot_product_attention(q, ctx_k, ctx_v, attn_mask=ctx_mask)
+    out_ref = torch.nn.functional.scaled_dot_product_attention(q, ref_k, ref_v, attn_mask=ctx_mask)
+    assert torch.allclose(out_bshd, out_ref, atol=1e-6, rtol=1e-5)

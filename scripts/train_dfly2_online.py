@@ -675,6 +675,7 @@ def train_online(args: argparse.Namespace) -> None:
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     run_id = (args.run_id or "").strip() or f"{args.out_dir.name}-{int(time.time())}"
 
     out_dir: Path = args.out_dir
@@ -1001,17 +1002,19 @@ def train_online(args: argparse.Namespace) -> None:
         print(f"[online-v2] greedy eval restricted to draft vocab {args.eval_draft_vocab} ({int(draft_vocab_mask.sum())} ids)", flush=True)
     val_per_dom = max(1, args.val_samples // len(DOMAINS))
     val_cache: dict[str, list[dict]] = {d: [] for d in DOMAINS}
-    print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs)...", flush=True)
+    val_tb = max(1, min(2, args.teacher_batch))
+    print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs, teacher_batch={val_tb})...", flush=True)
     for dom in DOMAINS:
         seen_hashes: set[str] = set()
         max_draws = val_per_dom * 4
         draws = 0
         warned_dup = False
-        while len(val_cache[dom]) < val_per_dom:
+        dom_rows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        while len(dom_rows) < val_per_dom:
             seq_cpu, msk_cpu, doc_cpu = val_stream.next_seq(dom)
             draws += 1
             seq_h = hashlib.sha1(seq_cpu.numpy().tobytes()).hexdigest()
-            rem_need = val_per_dom - len(val_cache[dom])
+            rem_need = val_per_dom - len(dom_rows)
             if seq_h in seen_hashes:
                 if draws <= max_draws - rem_need:
                     continue
@@ -1019,19 +1022,24 @@ def train_online(args: argparse.Namespace) -> None:
                     print(f"[online-v2] warning: held-out '{dom}' yielded duplicate row after {draws} draws", flush=True)
                     warned_dup = True
             seen_hashes.add(seq_h)
-            sample_gpu = run_teacher_on_gpu(seq_cpu)
-            val_cache[dom].append(
-                {
-                    "input_ids": sample_gpu["input_ids"].cpu().pin_memory(),
-                    "anchor_mask": msk_cpu.pin_memory(),
-                    "doc_id": doc_cpu.pin_memory(),
-                    "last_hidden": sample_gpu["last_hidden"].cpu().pin_memory(),
-                    "ks": [k.cpu().pin_memory() for k in sample_gpu["ks"]],
-                    "vs": [v.cpu().pin_memory() for v in sample_gpu["vs"]],
-                    "tops": [t.cpu().pin_memory() for t in sample_gpu["tops"]],
-                }
-            )
-            del sample_gpu
+            dom_rows.append((seq_cpu, msk_cpu, doc_cpu))
+        dom_rows.sort(key=lambda r: int(r[0].shape[0]))
+        for vi in range(0, len(dom_rows), val_tb):
+            grp = dom_rows[vi : vi + val_tb]
+            samples_gpu = run_teacher_batch_on_gpu([r[0] for r in grp])
+            for sample_gpu, (_, msk_cpu, doc_cpu) in zip(samples_gpu, grp):
+                val_cache[dom].append(
+                    {
+                        "input_ids": sample_gpu["input_ids"].cpu().pin_memory(),
+                        "anchor_mask": msk_cpu.pin_memory(),
+                        "doc_id": doc_cpu.pin_memory(),
+                        "last_hidden": sample_gpu["last_hidden"].cpu().pin_memory(),
+                        "ks": [k.cpu().pin_memory() for k in sample_gpu["ks"]],
+                        "vs": [v.cpu().pin_memory() for v in sample_gpu["vs"]],
+                        "tops": [t.cpu().pin_memory() for t in sample_gpu["tops"]],
+                    }
+                )
+            del samples_gpu
     if v2:
         val_stream.close()
     torch.cuda.empty_cache()

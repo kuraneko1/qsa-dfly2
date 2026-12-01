@@ -55,9 +55,11 @@ def gather_block_kv_fixed(
     valid = (tok_idx >= 0) & (tok_idx <= row.unsqueeze(1)) & (tok_idx < seq_len)
     safe_idx = tok_idx.clamp(0, seq_len - 1)
 
+    k_shd = k_seq.transpose(0, 1).contiguous()
+    v_shd = v_seq.transpose(0, 1).contiguous()
     flat_idx = safe_idx.reshape(-1)
-    ctx_k = k_seq.index_select(1, flat_idx).view(h_kv, n_anchors, n_tok, head_dim).transpose(0, 1).contiguous()
-    ctx_v = v_seq.index_select(1, flat_idx).view(h_kv, n_anchors, n_tok, head_dim).transpose(0, 1).contiguous()
+    ctx_k = k_shd.index_select(0, flat_idx).view(n_anchors, n_tok, h_kv, head_dim).transpose(1, 2)
+    ctx_v = v_shd.index_select(0, flat_idx).view(n_anchors, n_tok, h_kv, head_dim).transpose(1, 2)
     ctx_valid_mask = valid.unsqueeze(1).unsqueeze(2)  # [A, 1, 1, (K_max + 1) * B]
     return ctx_k, ctx_v, ctx_valid_mask
 
