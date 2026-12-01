@@ -1,0 +1,368 @@
+{
+  "forced_ids": 289,
+  "max_real_id": 248076,
+  "domain_weights": {
+    "ja_think": 0.22,
+    "ja_nothink": 0.18,
+    "code": 0.22,
+    "math": 0.13,
+    "general": 0.13,
+    "agent": 0.1,
+    "multilingual": 0.02
+  },
+  "streams": {
+    "ja_think": {
+      "docs": 2725,
+      "tokens": 9053799
+    },
+    "takenoko": {
+      "docs": 10043,
+      "tokens": 9934293
+    },
+    "mero_code": {
+      "docs": 2460,
+      "tokens": 15597886
+    },
+    "mero_math": {
+      "docs": 1570,
+      "tokens": 11171339
+    },
+    "mero_general": {
+      "docs": 1970,
+      "tokens": 6363446
+    },
+    "whittle_code": {
+      "docs": 396,
+      "tokens": 975139
+    },
+    "whittle_argmax_code": {
+      "docs": 396,
+      "tokens": 975139
+    },
+    "whittle_agent": {
+      "docs": 870,
+      "tokens": 139698
+    },
+    "whittle_argmax_agent": {
+      "docs": 870,
+      "tokens": 139698
+    },
+    "whittle_math": {
+      "docs": 489,
+      "tokens": 638642
+    },
+    "whittle_argmax_math": {
+      "docs": 489,
+      "tokens": 638642
+    },
+    "whittle_general": {
+      "docs": 245,
+      "tokens": 272602
+    },
+    "whittle_argmax_general": {
+      "docs": 245,
+      "tokens": 272602
+    },
+    "dao_general": {
+      "docs": 5817,
+      "tokens": 14939140
+    },
+    "dao_multilingual": {
+      "docs": 616,
+      "tokens": 818416
+    },
+    "dao_code": {
+      "docs": 605,
+      "tokens": 3410350
+    },
+    "jonas_general": {
+      "docs": 968,
+      "tokens": 1938617
+    },
+    "jonas_math": {
+      "docs": 856,
+      "tokens": 486058
+    },
+    "jonas_code": {
+      "docs": 1315,
+      "tokens": 2115313
+    },
+    "ukisai": {
+      "docs": 4000,
+      "tokens": 25386958
+    }
+  },
+  "heldout": {
+    "current(draft_vocab_48k.txt, n=48128)": {
+      "agent": {
+        "tokens": 13050384,
+        "coverage": 0.93294,
+        "tau_cap_g3": 3.621,
+        "tau_cap_g5": 5.102
+      },
+      "argmax(whittle)": {
+        "tokens": 993013,
+        "coverage": 0.92245
+      },
+      "code": {
+        "tokens": 11215233,
+        "coverage": 0.94463,
+        "tau_cap_g3": 3.689,
+        "tau_cap_g5": 5.264
+      },
+      "general": {
+        "tokens": 12313348,
+        "coverage": 0.91456,
+        "tau_cap_g3": 3.528,
+        "tau_cap_g5": 4.902
+      },
+      "ja_nothink": {
+        "tokens": 4975083,
+        "coverage": 0.63628,
+        "tau_cap_g3": 2.362,
+        "tau_cap_g5": 2.731
+      },
+      "ja_prompt(copy)": {
+        "tokens": 118434,
+        "coverage": 0.75385
+      },
+      "ja_think": {
+        "tokens": 4572564,
+        "coverage": 0.76376,
+        "tau_cap_g3": 2.865,
+        "tau_cap_g5": 3.62
+      },
+      "math": {
+        "tokens": 5970989,
+        "coverage": 0.93974,
+        "tau_cap_g3": 3.659,
+        "tau_cap_g5": 5.186
+      },
+      "multilingual": {
+        "tokens": 403109,
+        "coverage": 0.70248,
+        "tau_cap_g3": 2.825,
+        "tau_cap_g5": 3.703
+      }
+    },
+    "v2 n=32768": {
+      "agent": {
+        "tokens": 13050384,
+        "coverage": 0.9566,
+        "tau_cap_g3": 3.763,
+        "tau_cap_g5": 5.448
+      },
+      "argmax(whittle)": {
+        "tokens": 993013,
+        "coverage": 0.95473
+      },
+      "code": {
+        "tokens": 11215233,
+        "coverage": 0.96423,
+        "tau_cap_g3": 3.8,
+        "tau_cap_g5": 5.527
+      },
+      "general": {
+        "tokens": 12313348,
+        "coverage": 0.93799,
+        "tau_cap_g3": 3.657,
+        "tau_cap_g5": 5.198
+      },
+      "ja_nothink": {
+        "tokens": 4975083,
+        "coverage": 0.98895,
+        "tau_cap_g3": 3.936,
+        "tau_cap_g5": 5.844
+      },
+      "ja_prompt(copy)": {
+        "tokens": 118434,
+        "coverage": 0.98428
+      },
+      "ja_think": {
+        "tokens": 4572564,
+        "coverage": 0.97607,
+        "tau_cap_g3": 3.865,
+        "tau_cap_g5": 5.682
+      },
+      "math": {
+        "tokens": 5970989,
+        "coverage": 0.99301,
+        "tau_cap_g3": 3.959,
+        "tau_cap_g5": 5.899
+      },
+      "multilingual": {
+        "tokens": 403109,
+        "coverage": 0.82064,
+        "tau_cap_g3": 3.16,
+        "tau_cap_g5": 4.237
+      }
+    },
+    "v2 n=40960": {
+      "agent": {
+        "tokens": 13050384,
+        "coverage": 0.96928,
+        "tau_cap_g3": 3.83,
+        "tau_cap_g5": 5.599
+      },
+      "argmax(whittle)": {
+        "tokens": 993013,
+        "coverage": 0.96404
+      },
+      "code": {
+        "tokens": 11215233,
+        "coverage": 0.97424,
+        "tau_cap_g3": 3.854,
+        "tau_cap_g5": 5.651
+      },
+      "general": {
+        "tokens": 12313348,
+        "coverage": 0.95532,
+        "tau_cap_g3": 3.75,
+        "tau_cap_g5": 5.409
+      },
+      "ja_nothink": {
+        "tokens": 4975083,
+        "coverage": 0.9929,
+        "tau_cap_g3": 3.959,
+        "tau_cap_g5": 5.899
+      },
+      "ja_prompt(copy)": {
+        "tokens": 118434,
+        "coverage": 0.98576
+      },
+      "ja_think": {
+        "tokens": 4572564,
+        "coverage": 0.9828,
+        "tau_cap_g3": 3.903,
+        "tau_cap_g5": 5.768
+      },
+      "math": {
+        "tokens": 5970989,
+        "coverage": 0.99544,
+        "tau_cap_g3": 3.973,
+        "tau_cap_g5": 5.934
+      },
+      "multilingual": {
+        "tokens": 403109,
+        "coverage": 0.8558,
+        "tau_cap_g3": 3.302,
+        "tau_cap_g5": 4.508
+      }
+    },
+    "v2 n=48128": {
+      "agent": {
+        "tokens": 13050384,
+        "coverage": 0.97715,
+        "tau_cap_g3": 3.872,
+        "tau_cap_g5": 5.695
+      },
+      "argmax(whittle)": {
+        "tokens": 993013,
+        "coverage": 0.97049
+      },
+      "code": {
+        "tokens": 11215233,
+        "coverage": 0.9809,
+        "tau_cap_g3": 3.891,
+        "tau_cap_g5": 5.737
+      },
+      "general": {
+        "tokens": 12313348,
+        "coverage": 0.96636,
+        "tau_cap_g3": 3.811,
+        "tau_cap_g5": 5.55
+      },
+      "ja_nothink": {
+        "tokens": 4975083,
+        "coverage": 0.99505,
+        "tau_cap_g3": 3.971,
+        "tau_cap_g5": 5.929
+      },
+      "ja_prompt(copy)": {
+        "tokens": 118434,
+        "coverage": 0.9868
+      },
+      "ja_think": {
+        "tokens": 4572564,
+        "coverage": 0.9869,
+        "tau_cap_g3": 3.926,
+        "tau_cap_g5": 5.823
+      },
+      "math": {
+        "tokens": 5970989,
+        "coverage": 0.99689,
+        "tau_cap_g3": 3.982,
+        "tau_cap_g5": 5.955
+      },
+      "multilingual": {
+        "tokens": 403109,
+        "coverage": 0.87683,
+        "tau_cap_g3": 3.397,
+        "tau_cap_g5": 4.699
+      }
+    },
+    "v2 n=65536": {
+      "agent": {
+        "tokens": 13050384,
+        "coverage": 0.98932,
+        "tau_cap_g3": 3.939,
+        "tau_cap_g5": 5.852
+      },
+      "argmax(whittle)": {
+        "tokens": 993013,
+        "coverage": 0.98037
+      },
+      "code": {
+        "tokens": 11215233,
+        "coverage": 0.99006,
+        "tau_cap_g3": 3.942,
+        "tau_cap_g5": 5.86
+      },
+      "general": {
+        "tokens": 12313348,
+        "coverage": 0.98219,
+        "tau_cap_g3": 3.899,
+        "tau_cap_g5": 5.758
+      },
+      "ja_nothink": {
+        "tokens": 4975083,
+        "coverage": 0.99755,
+        "tau_cap_g3": 3.986,
+        "tau_cap_g5": 5.965
+      },
+      "ja_prompt(copy)": {
+        "tokens": 118434,
+        "coverage": 0.99931
+      },
+      "ja_think": {
+        "tokens": 4572564,
+        "coverage": 0.99267,
+        "tau_cap_g3": 3.958,
+        "tau_cap_g5": 5.9
+      },
+      "math": {
+        "tokens": 5970989,
+        "coverage": 0.99855,
+        "tau_cap_g3": 3.991,
+        "tau_cap_g5": 5.979
+      },
+      "multilingual": {
+        "tokens": 403109,
+        "coverage": 0.91527,
+        "tau_cap_g3": 3.57,
+        "tau_cap_g5": 5.051
+      }
+    }
+  },
+  "final": {
+    "size": 48128,
+    "id_ranges": {
+      "0-255": 256,
+      "256-151642": 40123,
+      "151643-199999": 4006,
+      "200000-248043": 3710,
+      "248044+": 33
+    },
+    "out": "configs/draft_vocab/draft_vocab_48k_v2.txt"
+  }
+}
