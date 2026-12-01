@@ -210,7 +210,8 @@ def _execute_train(
         os.environ["TRITON_CACHE_DIR"] = str(cache_tri)
         os.environ["PYTHONPATH"] = "/app/src"
         os.environ["PYTHONUNBUFFERED"] = "1"
-        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+        os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
         b64_rc = os.environ.get("RCLONE_CONF_B64", "").strip()
         if b64_rc:

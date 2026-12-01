@@ -78,6 +78,30 @@ def _repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     return x[:, :, None, :, :].expand(b, h, n_rep, s, d).reshape(b, h * n_rep, s, d)
 
 
+def _gqa_sdpa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+    n_kv: int,
+    n_rep: int,
+) -> torch.Tensor:
+    """Run non-causal GQA SDPA via query-head folding so fused BF16 kernels run without KV expansion."""
+    if n_rep > 1 and (
+        attn_mask is None
+        or (attn_mask.ndim == 4 and attn_mask.shape[1] == 1 and attn_mask.shape[2] == 1)
+    ):
+        bsz, _, l_q, head_dim = q.shape
+        q_folded = q.reshape(bsz, n_kv, n_rep * l_q, head_dim)
+        out = F.scaled_dot_product_attention(
+            q_folded, k, v, attn_mask=attn_mask, is_causal=False, enable_gqa=False
+        )
+        return out.reshape(bsz, n_kv * n_rep, l_q, head_dim)
+    return F.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_mask, is_causal=False, enable_gqa=(n_rep > 1)
+    )
+
+
 class DFly2GQAAttention(nn.Module):
     """Block-parallel attention that directly shares paired QSA layer GQA KV."""
 
@@ -136,9 +160,7 @@ class DFly2GQAAttention(nn.Module):
             )
             attn_mask = torch.cat((ctx_valid_mask, blk_valid), dim=-1)
 
-        out = F.scaled_dot_product_attention(
-            q, k_all, v_all, attn_mask=attn_mask, is_causal=False, enable_gqa=(self.n_rep > 1)
-        )
+        out = _gqa_sdpa(q, k_all, v_all, attn_mask, self.n_kv, self.n_rep)
         out = out.transpose(1, 2).reshape(bsz, l_blk, self.n_q * self.head_dim)
         if gate is not None:
             out = out * torch.sigmoid(gate)
@@ -274,9 +296,7 @@ class IntraBlockCorrection(nn.Module):
                 q, cos_blk[:, :, 1:], sin_blk[:, :, 1:], self.cfg.rope_dim
             )
 
-            ctx_attn = F.scaled_dot_product_attention(
-                q, ctx_k, ctx_v, attn_mask=ctx_valid_mask, is_causal=False, enable_gqa=(self.n_rep > 1)
-            )
+            ctx_attn = _gqa_sdpa(q, ctx_k, ctx_v, ctx_valid_mask, self.n_kv, self.n_rep)
 
             k_pre, v_pre = self.precompute_block_kv(h_blk, cos_blk, sin_blk)
             q_idx = torch.arange(1, l_blk, device=h_blk.device).unsqueeze(1)
@@ -325,11 +345,7 @@ class IntraBlockCorrection(nn.Module):
             q = self.q_norm(q).transpose(1, 2)
             q = apply_partial_rope(q, cos_k, sin_k, self.cfg.rope_dim)
 
-            k_ctx = _repeat_kv(ctx_k, self.n_rep)
-            v_ctx = _repeat_kv(ctx_v, self.n_rep)
-            ctx_attn = F.scaled_dot_product_attention(
-                q, k_ctx, v_ctx, attn_mask=ctx_valid_mask, is_causal=False
-            )
+            ctx_attn = _gqa_sdpa(q, ctx_k, ctx_v, ctx_valid_mask, self.n_kv, self.n_rep)
             pre_attn = F.scaled_dot_product_attention(
                 q,
                 k_pre_rep[:, :, : slot_idx + 1],

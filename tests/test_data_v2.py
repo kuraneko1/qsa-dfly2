@@ -22,7 +22,7 @@ from qsa_dfly2.fast_ops import (  # noqa: E402
     greedy_chain_metrics,
     sampling_acceptance_metrics,
 )
-from qsa_dfly2.model import DFly2Config, DFly2Drafter  # noqa: E402
+from qsa_dfly2.model import DFly2Config, DFly2Drafter, _gqa_sdpa  # noqa: E402
 from train_dfly2 import save_weights, write_manifest  # noqa: E402
 from train_dfly2_online import (  # noqa: E402
     StratifiedTokenStream,
@@ -581,3 +581,51 @@ def test_save_weights_atomic_and_cleans_tmp(tmp_path, monkeypatch):
 
     assert not (tmp_path / "best.safetensors.tmp").exists()
     assert torch.equal(st_torch.load_file(str(out_path))["w"], sd_init["w"])
+
+
+def test_gqa_sdpa_folded_matches_reference_forward_and_backward():
+    torch.manual_seed(123)
+    bsz, n_kv, n_rep, l_q, l_k, head_dim = 2, 4, 6, 6, 32, 16
+    n_q = n_kv * n_rep
+    grad_out = torch.randn(bsz, n_q, l_q, head_dim, dtype=torch.float32)
+
+    q_base = torch.randn(bsz, n_q, l_q, head_dim, dtype=torch.float32)
+    k_base = torch.randn(bsz, n_kv, l_k, head_dim, dtype=torch.float32)
+    v_base = torch.randn(bsz, n_kv, l_k, head_dim, dtype=torch.float32)
+
+    mask_4d = torch.ones(bsz, 1, 1, l_k, dtype=torch.bool)
+    mask_4d[0, :, :, 17:] = False
+    mask_4d[1, :, :, 25:] = False
+
+    for bshd in (False, True):
+        q_ref = q_base.clone().requires_grad_(True)
+        k_ref = k_base.clone().requires_grad_(True)
+        v_ref = v_base.clone().requires_grad_(True)
+        out_ref = torch.nn.functional.scaled_dot_product_attention(
+            q_ref, k_ref, v_ref, attn_mask=mask_4d, is_causal=False, enable_gqa=True,
+        )
+        out_ref.backward(grad_out)
+
+        q_fold = q_base.clone().requires_grad_(True)
+        if bshd:
+            k_fold = k_base.transpose(1, 2).contiguous().transpose(1, 2).detach().requires_grad_(True)
+            v_fold = v_base.transpose(1, 2).contiguous().transpose(1, 2).detach().requires_grad_(True)
+        else:
+            k_fold = k_base.clone().requires_grad_(True)
+            v_fold = v_base.clone().requires_grad_(True)
+        out_fold = _gqa_sdpa(q_fold, k_fold, v_fold, mask_4d, n_kv=n_kv, n_rep=n_rep)
+        out_fold.backward(grad_out)
+
+        assert torch.allclose(out_fold, out_ref, atol=1e-6, rtol=1e-5)
+        assert torch.allclose(q_fold.grad, q_ref.grad, atol=1e-5, rtol=1e-4)
+        assert torch.allclose(k_fold.grad, k_ref.grad, atol=1e-5, rtol=1e-4)
+        assert torch.allclose(v_fold.grad, v_ref.grad, atol=1e-5, rtol=1e-4)
+
+    # Fallback path when attn_mask has non-singleton query dim (B, 1, L_q, L_k)
+    mask_q = torch.ones(bsz, 1, l_q, l_k, dtype=torch.bool)
+    mask_q[:, :, 3:, 20:] = False
+    out_ref_q = torch.nn.functional.scaled_dot_product_attention(
+        q_base, k_base, v_base, attn_mask=mask_q, is_causal=False, enable_gqa=True,
+    )
+    out_fb_q = _gqa_sdpa(q_base, k_base, v_base, mask_q, n_kv=n_kv, n_rep=n_rep)
+    assert torch.allclose(out_fb_q, out_ref_q, atol=1e-6, rtol=1e-5)
