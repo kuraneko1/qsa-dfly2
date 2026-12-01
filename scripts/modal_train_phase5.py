@@ -23,6 +23,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -164,6 +165,9 @@ def _resolve_warm_start_path(warm_dir: Path, warm_start_gdrive: str) -> tuple[Pa
     return warm_dir / f"warm_{key}.safetensors", True
 
 
+_VOL_ROOT = Path("/vol")
+
+
 def _execute_train(
     run_id: str = "dfly2-p5",
     steps: int = 1500,
@@ -180,6 +184,10 @@ def _execute_train(
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
     ja_nothink_weight: float = 0.0,
+    ja_think_hf_id: str = "higa2515/ja-think-qwen38-27b",
+    ja_think_revision: str = "",
+    seed: int = 5001,
+    optimizer_precision: str = "fp32_master",
     dpace_target: str = "overlap",
     select_metric: str = "sampling_tau",
     reinit_mtp_fusion: bool = False,
@@ -191,6 +199,33 @@ def _execute_train(
     is_smoke: bool = False,
 ) -> dict:
     """Shared container body for smoke and full runs with periodic Volume commits."""
+    def _commit_volume(trigger: str, *, retries: int = 1, raise_on_error: bool = False) -> bool:
+        last_err: Exception | None = None
+        for attempt in range(1, max(1, retries) + 1):
+            tc0 = time.time()
+            try:
+                vol.commit()
+                att_str = f", attempt={attempt}" if attempt > 1 else ""
+                print(
+                    f"[modal] vol.commit OK (trigger={trigger}{att_str}, elapsed={time.time() - tc0:.1f}s)",
+                    flush=True,
+                )
+                return True
+            except Exception as ce:
+                last_err = ce
+                print(
+                    f"[modal] warning vol.commit failed (trigger={trigger}, attempt={attempt}/{retries}): {ce}",
+                    flush=True,
+                )
+                if attempt < retries:
+                    time.sleep(min(2.0 * attempt, 5.0))
+        if raise_on_error and last_err is not None:
+            raise RuntimeError(
+                f"Final Modal Volume commit failed after {retries} attempts (trigger={trigger}): {last_err}"
+            ) from last_err
+        return False
+
+    body_failed = False
     try:
         import torch
 
@@ -209,11 +244,11 @@ def _execute_train(
                 f"Blackwell sm_120 verification failed: cc={cc}, torch={torch.__version__}, arches={arches}"
             )
 
-        cache_hf = Path("/vol/cache/huggingface")
-        cache_ind = Path("/vol/cache/torchinductor")
-        cache_tri = Path("/vol/cache/triton")
-        warm_dir = Path("/vol/warmstart")
-        out_dir = Path("/vol/runs") / run_id
+        cache_hf = _VOL_ROOT / "cache" / "huggingface"
+        cache_ind = _VOL_ROOT / "cache" / "torchinductor"
+        cache_tri = _VOL_ROOT / "cache" / "triton"
+        warm_dir = _VOL_ROOT / "warmstart"
+        out_dir = _VOL_ROOT / "runs" / run_id
         for d in (cache_hf, cache_ind, cache_tri, warm_dir, out_dir):
             d.mkdir(parents=True, exist_ok=True)
 
@@ -236,6 +271,11 @@ def _execute_train(
 
         warm_path = warm_dir / "best.safetensors"
         resume_ckpt = out_dir / "checkpoints" / "resume_state.pt"
+        if not is_smoke and not resume_ckpt.exists() and (out_dir / "best.safetensors").exists():
+            raise RuntimeError(
+                f"Refusing to overwrite existing {out_dir / 'best.safetensors'} without {resume_ckpt}; "
+                f"choose a new --run-id or clean {out_dir} first."
+            )
         if not no_warm_start and not resume_ckpt.exists():
             if not warm_start_gdrive:
                 if not warm_path.exists():
@@ -251,7 +291,7 @@ def _execute_train(
                     tmp_warm = warm_path.with_suffix(".safetensors.tmp")
                     subprocess.run(["rclone", "copyto", warm_start_gdrive, str(tmp_warm)], check=True)
                     os.replace(tmp_warm, warm_path)
-                    vol.commit()
+                    _commit_volume("warmstart")
 
         cmd = [
             sys.executable,
@@ -277,6 +317,9 @@ def _execute_train(
             "--teacher-top-p", str(teacher_top_p),
             "--domain-loss-balance", "equal",
             "--ja-nothink-weight", str(ja_nothink_weight),
+            "--ja-think-hf-id", ja_think_hf_id,
+            "--ja-think-revision", ja_think_revision,
+            "--optimizer-precision", optimizer_precision,
             "--select-metric", select_metric,
             "--eval-temperature", "1.0",
             "--eval-top-k", "20",
@@ -292,7 +335,7 @@ def _execute_train(
             "--save-every", str(save_every),
             "--val-samples", str(val_samples),
             "--max-wall-min", str(max_wall_min),
-            "--seed", "5001",
+            "--seed", str(seed),
             "--data-mix", "v2",
             "--compile",
         ]
@@ -309,31 +352,63 @@ def _execute_train(
         print(f"[modal] starting: {' '.join(cmd)}", flush=True)
         last_commit = time.time()
         train_steps_observed = 0
-        with log_path.open("ab") as log_f:
-            proc = subprocess.Popen(
-                cmd,
-                cwd="/app",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                log_f.write(line.encode("utf-8", errors="replace"))
-                log_f.flush()
-                if "[step " in line and "] loss=" in line:
-                    train_steps_observed += 1
-                now = time.time()
-                if ("[step 00001/" in line) or ("[ckpt] " in line) or (now - last_commit >= 900.0):
-                    try:
-                        vol.commit()
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        proc: subprocess.Popen[str] | None = None
+
+        def _on_sigterm(signum, frame):
+            print(f"[modal] received signal {signum}; terminating trainer subprocess...", flush=True)
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                except Exception:
+                    pass
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        try:
+            with log_path.open("ab") as log_f:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd="/app",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    log_f.write(line.encode("utf-8", errors="replace"))
+                    log_f.flush()
+                    if "[step " in line and "] loss=" in line:
+                        train_steps_observed += 1
+                    now = time.time()
+                    trig = None
+                    if "[step 00001/" in line:
+                        trig = "step1"
+                    elif "[ckpt] " in line:
+                        trig = "ckpt"
+                    elif now - last_commit >= 900.0:
+                        trig = "periodic"
+                    if trig is not None and _commit_volume(trig):
                         last_commit = now
-                    except Exception as ce:
-                        print(f"[modal] warning periodic vol.commit failed: {ce}", flush=True)
-            rc = proc.wait()
+                rc = proc.wait()
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                except Exception:
+                    pass
+            signal.signal(signal.SIGTERM, prev_sigterm)
         if rc != 0:
             raise RuntimeError(f"train_dfly2_online.py exited with code {rc}")
         return _summarize_run_result(
@@ -343,8 +418,11 @@ def _execute_train(
             train_steps_observed=train_steps_observed,
             is_smoke=is_smoke,
         )
+    except BaseException:
+        body_failed = True
+        raise
     finally:
-        vol.commit()
+        _commit_volume("finally", retries=3, raise_on_error=(not body_failed))
 
 
 @app.function(
@@ -412,10 +490,10 @@ def _print_dry_run(cfg: dict, smoke: bool) -> None:
     print(f"APP / VOLUME      : {APP_NAME} / {VOLUME_NAME} -> /vol")
     print(f"GPU / CONTAINER   : RTX-PRO-6000 + 4vCPU + 32GiB (~${EST_TOTAL_USD_PER_HR:.2f}/hr = ${RTX_PRO_6000_GPU_USD_PER_HR:.2f} GPU + ${CONTAINER_OVERHEAD_USD_PER_HR:.2f} CPU/RAM)")
     print(f"TIMEOUT / WALLCAP : modal timeout={timeout_min}m | trainer --max-wall-min={cfg['max_wall_min']:.0f}m")
-    print(f"RUN_ID / STEPS    : {cfg['run_id']} / {cfg['steps']} (eval_every={cfg['eval_every']}, save_every={cfg['save_every']}, val_samples={cfg['val_samples']})")
-    print(f"OPT / LR / WD     : lr={cfg['lr']}, wd={cfg['weight_decay']} (no_decay norms/bias/gates/mask), warmup={cfg['warmup_steps']}")
+    print(f"RUN_ID / STEPS    : {cfg['run_id']} / {cfg['steps']} (eval_every={cfg['eval_every']}, save_every={cfg['save_every']}, val_samples={cfg['val_samples']}, seed={cfg['seed']})")
+    print(f"OPT / LR / WD     : lr={cfg['lr']}, wd={cfg['weight_decay']} (no_decay norms/bias/gates/mask), warmup={cfg['warmup_steps']}, opt_prec={cfg['optimizer_precision']}")
     print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, chunk_blocks={cfg['chunk_blocks']}, 1024 anchors/seq")
-    print(f"DATA_MIX          : v2 (Thinking-ON, ja_nothink_weight={cfg['ja_nothink_weight']}, max_pos_offset={cfg['max_pos_offset']})")
+    print(f"DATA_MIX          : v2 (Thinking-ON, ja_think={cfg['ja_think_hf_id']}@{cfg['ja_think_revision'] or 'main'}, ja_nothink_weight={cfg['ja_nothink_weight']}, max_pos_offset={cfg['max_pos_offset']})")
     print(f"LOSS / EVAL       : {cfg['loss_mode']} dpace_target={cfg['dpace_target']} t_topk={cfg['teacher_top_k']} t_topp={cfg['teacher_top_p']} | select={cfg['select_metric']} (T=1.0 k=20 p=0.95)")
     print(f"WARM_START        : {'DISABLED' if cfg['no_warm_start'] else cfg['warm_start_gdrive']}")
     print(f"GDRIVE_DEST       : {cfg['gdrive_dest'] or 'Modal Volume only (/vol/runs/' + cfg['run_id'] + ')'}")
@@ -446,6 +524,10 @@ def main(
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
     ja_nothink_weight: float = 0.0,
+    ja_think_hf_id: str = "higa2515/ja-think-qwen38-27b",
+    ja_think_revision: str = "",
+    seed: int = 5001,
+    optimizer_precision: str = "fp32_master",
     dpace_target: str = "overlap",
     select_metric: str = "sampling_tau",
     reinit_mtp_fusion: bool = False,
@@ -474,6 +556,10 @@ def main(
         teacher_top_k=teacher_top_k,
         teacher_top_p=teacher_top_p,
         ja_nothink_weight=ja_nothink_weight,
+        ja_think_hf_id=ja_think_hf_id,
+        ja_think_revision=ja_think_revision,
+        seed=seed,
+        optimizer_precision=optimizer_precision,
         dpace_target=dpace_target,
         select_metric=select_metric,
         reinit_mtp_fusion=reinit_mtp_fusion,
@@ -488,8 +574,8 @@ def main(
         return
     if "HF_TOKEN" not in _LOCAL_SECRET_KEYS:
         raise RuntimeError("HF_TOKEN missing in environment and ~/.cache/huggingface/token; refusing to allocate GPU")
-    if (not no_warm_start) and warm_start_gdrive and ("RCLONE_CONF_B64" not in _LOCAL_SECRET_KEYS):
-        print("[modal] warning: RCLONE_CONF_B64 not set locally; assuming /vol/warmstart/best.safetensors already exists on Volume", flush=True)
+    if (not no_warm_start) and warm_start_gdrive and (not warm_start_gdrive.startswith("/vol/")) and ("RCLONE_CONF_B64" not in _LOCAL_SECRET_KEYS):
+        print("[modal] warning: RCLONE_CONF_B64 not set locally; assuming cached warm-start file already exists on Volume", flush=True)
     res = run_smoke.remote(**cfg) if smoke else run_train.remote(**cfg)
     print(f"[modal] finished: {res}")
 
@@ -513,6 +599,10 @@ if __name__ == "__main__":
     ap.add_argument("--teacher-top-k", type=int, default=0)
     ap.add_argument("--teacher-top-p", type=float, default=1.0)
     ap.add_argument("--ja-nothink-weight", type=float, default=0.0)
+    ap.add_argument("--ja-think-hf-id", default="higa2515/ja-think-qwen38-27b")
+    ap.add_argument("--ja-think-revision", default="")
+    ap.add_argument("--seed", type=int, default=5001)
+    ap.add_argument("--optimizer-precision", choices=["fp32_master", "bf16"], default="fp32_master")
     ap.add_argument("--dpace-target", default="overlap")
     ap.add_argument("--select-metric", default="sampling_tau")
     ap.add_argument("--reinit-mtp-fusion", action="store_true")
