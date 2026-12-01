@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Generate On-Policy Japanese <think> corpus from official Qwen/Qwen3.8-27B via vLLM V1 Continuous Streaming.
+"""Generate On-Policy Japanese (<think> / NoThink) corpus from Qwen/Qwen3.8-27B via vLLM V1 Continuous Streaming.
 
 Design principles (max throughput on RTX PRO 6000 Blackwell 96GB, zero real-time data loss):
   1. ZERO real-time filtering/dropping: every generated completion is saved verbatim with full
-     metadata (finish_reason, has_think_close, n_prompt_tokens, n_comp_tokens, n_think_tokens,
+     metadata (mode, finish_reason, has_think_close, n_prompt_tokens, n_comp_tokens, n_think_tokens,
      n_answer_tokens, tail_compress_ratio, temperature). Offline post-processing handles selection.
-  2. Ultra-long thinking native: default max_tokens=65536, max_model_len=69632, kv_cache_dtype=fp8
-     (~1.26M token KV pool on 96GB G4), max_num_seqs=128 + max_num_batched_tokens=16384 to prevent
-     KV preemption stalls while maintaining full decode throughput.
-  3. Two-tier real-time loop detection via engine.abort_request():
+  2. Aligned with DFly2 16K context: default max_tokens=16384, max_model_len=20480, kv_cache_dtype=fp8,
+     max_num_seqs=128 + max_num_batched_tokens=16384, RequestOutputKind.DELTA to avoid O(N^2) string joins.
+  3. Supports `--mode think` (default) and `--mode nothink` (`enable_thinking=False`) for paired JA NoThink data.
+  4. Two-tier real-time loop detection via engine.abort_request():
        - exact_loop_abort: repeated token period (4..128 tok x4 consecutive) or 32-gram >= 6x in last 512 tok.
-       - soft_loop_abort : paraphrased/counting runaway via zlib compression ratio (<0.14, or <0.20 & uniq4 <0.22)
+       - soft_loop_abort : paraphrased/counting runaway via zlib compression ratio (<0.06, or <0.20 & uniq4 <0.25)
          on tail 4096 chars / 1024 tokens (checked every 512 tok after 2048 tok).
      Aborted records are NOT dropped; they are saved with finish_reason="exact_loop_abort" / "soft_loop_abort".
-  4. Async background Google Drive upload per completed shard (zero GPU idle stalls) +
-     60-second real-time telemetry ([progress] tok/s, VRAM GB, active seqs, stop/loop rates).
+  5. Cross-VM prompt pool & shard resume via Google Drive (`prompts_pool.json` + `shard_*.jsonl`) plus
+     async background Google Drive upload per completed shard.
 """
 from __future__ import annotations
 
@@ -169,6 +169,108 @@ def query_gpu_vram_gb() -> float:
         return 0.0
 
 
+class OutputAccumulator:
+    """Accumulates either DELTA or CUMULATIVE vLLM streaming outputs without O(N^2) text joins."""
+
+    def __init__(self, delta_mode: bool) -> None:
+        self.delta_mode = delta_mode
+        self.token_ids: list[int] = []
+        self._text_parts: list[str] = []
+        self._text_full: str = ""
+
+    def update(self, new_token_ids: list[int] | tuple[int, ...], new_text: str) -> int:
+        if self.delta_mode:
+            if new_token_ids:
+                self.token_ids.extend(new_token_ids)
+            if new_text:
+                self._text_parts.append(new_text)
+            return len(new_token_ids)
+        delta = max(0, len(new_token_ids) - len(self.token_ids))
+        self.token_ids = list(new_token_ids)
+        self._text_full = new_text
+        return delta
+
+    @property
+    def text(self) -> str:
+        if not self.delta_mode:
+            return self._text_full
+        if not self._text_parts:
+            return ""
+        if len(self._text_parts) > 1:
+            self._text_parts = ["".join(self._text_parts)]
+        return self._text_parts[0]
+
+    def tail_text(self, max_chars: int = 4096) -> str:
+        if max_chars <= 0:
+            return ""
+        if not self.delta_mode:
+            return self._text_full[-max_chars:]
+        if not self._text_parts:
+            return ""
+        if len(self._text_parts) == 1:
+            return self._text_parts[0][-max_chars:]
+        chunks: list[str] = []
+        need = max_chars
+        for part in reversed(self._text_parts):
+            chunks.append(part)
+            need -= len(part)
+            if need <= 0:
+                break
+        chunks.reverse()
+        return "".join(chunks)[-max_chars:]
+
+
+def split_think_and_count(
+    text: str,
+    comp_ids: list[int],
+    mode: str,
+    think_close_tid: int | None,
+    encode_fn=None,
+) -> tuple[bool, str, str, int, int]:
+    """Split completion into (has_think_close, thinking, answer, n_think_toks, n_ans_toks)."""
+    if mode == "nothink":
+        return False, "", text.strip(), 0, len(comp_ids)
+    has_think_close = "</think>" in text
+    if has_think_close:
+        parts = text.split("</think>", 1)
+        thinking = parts[0].replace("<think>", "").strip()
+        answer = parts[1].strip()
+    else:
+        thinking = text.replace("<think>", "").strip()
+        answer = ""
+
+    if think_close_tid is not None and think_close_tid in comp_ids:
+        idx_close = comp_ids.index(think_close_tid)
+        n_think_toks = idx_close + 1
+        n_ans_toks = len(comp_ids) - n_think_toks
+    elif has_think_close:
+        if encode_fn is not None:
+            n_think_toks = len(encode_fn(thinking))
+        else:
+            n_think_toks = 0
+        n_ans_toks = max(0, len(comp_ids) - n_think_toks)
+    else:
+        n_think_toks = len(comp_ids)
+        n_ans_toks = 0
+    return has_think_close, thinking, answer, n_think_toks, n_ans_toks
+
+
+def try_restore_remote_file(gdrive_dest: str, filename: str, dst_path: Path) -> bool:
+    """Try pulling an existing artifact from Google Drive for cross-VM resume."""
+    if not gdrive_dest:
+        return False
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(
+        ["rclone", "copyto", f"{gdrive_dest}/{filename}", str(dst_path)],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode == 0 and dst_path.exists() and dst_path.stat().st_size > 0:
+        return True
+    dst_path.unlink(missing_ok=True)
+    return False
+
+
 def rclone_copy(src: Path, gdrive_dest: str, unlink_after: bool = False) -> bool:
     if not gdrive_dest:
         return True
@@ -239,13 +341,14 @@ def main() -> None:
     p.add_argument("--gdrive-dest", type=str, default="gdrive:qsa-dfly2-archive/ja-think-qwen38-27b")
     p.add_argument("--num-prompts", type=int, default=30000)
     p.add_argument("--shard-size", type=int, default=500)
-    p.add_argument("--max-tokens", type=int, default=65536)
-    p.add_argument("--max-model-len", type=int, default=69632)
+    p.add_argument("--max-tokens", type=int, default=16384)
+    p.add_argument("--max-model-len", type=int, default=20480)
     p.add_argument("--max-num-seqs", type=int, default=128)
     p.add_argument("--max-num-batched-tokens", type=int, default=16384)
     p.add_argument("--queue-depth", type=int, default=256)
     p.add_argument("--kv-cache-dtype", type=str, default="fp8", choices=["fp8", "auto"])
     p.add_argument("--greedy-ratio", type=float, default=0.15)
+    p.add_argument("--mode", type=str, default="think", choices=["think", "nothink"])
     p.add_argument("--quantization", type=str, default="fp8", choices=["fp8", "none"])
     p.add_argument("--gpu-mem-util", type=float, default=0.93)
     p.add_argument("--log-interval-sec", type=float, default=60.0)
@@ -259,8 +362,10 @@ def main() -> None:
             raise RuntimeError(f"FATAL: rclone preflight failed: {r.stderr.strip()}")
         print(f"[gdrive-preflight] OK: {args.gdrive_dest}", flush=True)
 
-    # 1. Collect or reload deterministic prompt pool
+    # 1. Collect or reload deterministic prompt pool (including cross-VM resume from Drive)
     pool_path = args.out_dir / "prompts_pool.json"
+    if not pool_path.exists() and try_restore_remote_file(args.gdrive_dest, "prompts_pool.json", pool_path):
+        print(f"[prompts] restored prompts_pool.json from {args.gdrive_dest}", flush=True)
     if pool_path.exists():
         pool = json.loads(pool_path.read_text(encoding="utf-8"))
         print(f"[prompts] reloaded {len(pool)} prompts from {pool_path}", flush=True)
@@ -288,7 +393,7 @@ def main() -> None:
     already_done = total_prompts - len(remaining_pool)
     n_shards_est = (total_prompts + args.shard_size - 1) // args.shard_size
     print(
-        f"[gen] model={args.model_id} quant={args.quantization} kv={args.kv_cache_dtype} "
+        f"[gen] model={args.model_id} mode={args.mode} quant={args.quantization} kv={args.kv_cache_dtype} "
         f"prompts={total_prompts} remaining={len(remaining_pool)} already_done={already_done} "
         f"shards={n_shards_est} max_tokens={args.max_tokens} max_model_len={args.max_model_len} "
         f"max_num_seqs={args.max_num_seqs} greedy={args.greedy_ratio:.2f} loop_guard=exact+zlib filter=NONE(save_all)",
@@ -301,6 +406,14 @@ def main() -> None:
     # 3. Initialize vLLM V1 Continuous Streaming Engine
     from transformers import AutoTokenizer
     from vllm import EngineArgs, LLMEngine, SamplingParams
+
+    try:
+        from vllm.sampling_params import RequestOutputKind
+
+        _delta_kind = RequestOutputKind.DELTA
+    except Exception:
+        _delta_kind = None
+    use_delta = _delta_kind is not None
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
     think_close_ids = tokenizer.encode("</think>", add_special_tokens=False)
@@ -327,18 +440,22 @@ def main() -> None:
     print(f"[vllm] loaded {args.model_id} in {time.time() - t_load:.1f}s vram={vram_gb:.1f}GB", flush=True)
 
     stop_ids = [tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else None
+    extra_sp = {"output_kind": _delta_kind} if use_delta else {}
     sp_sample = SamplingParams(
         temperature=0.6,
         top_p=0.95,
         top_k=20,
         max_tokens=args.max_tokens,
         stop_token_ids=stop_ids,
+        **extra_sp,
     )
     sp_greedy = SamplingParams(
         temperature=0.0,
         max_tokens=args.max_tokens,
         stop_token_ids=stop_ids,
+        **extra_sp,
     )
+    print(f"[vllm] output_kind={'DELTA' if use_delta else 'CUMULATIVE'}", flush=True)
 
     # 4. Continuous streaming loop with real-time loop guard (zero tail-latency!)
     rng_s = random.Random(args.seed + 7919)
@@ -347,7 +464,8 @@ def main() -> None:
 
     pending_idx = 0
     in_flight: dict[str, tuple[dict, float]] = {}  # req_id -> (item, temp)
-    prev_tok_len: dict[str, int] = {}
+    accumulators: dict[str, OutputAccumulator] = {}
+    prompt_ids_map: dict[str, list[int]] = {}
     next_exact_chk: dict[str, int] = {}
     next_soft_chk: dict[str, int] = {}
 
@@ -375,16 +493,21 @@ def main() -> None:
             msgs = [{"role": "user", "content": item["prompt"]}]
             try:
                 p_str = tokenizer.apply_chat_template(
-                    msgs, tokenize=False, add_generation_prompt=True, enable_thinking=True
+                    msgs, tokenize=False, add_generation_prompt=True, enable_thinking=(args.mode == "think")
                 )
-            except TypeError:
+            except TypeError as exc:
+                if args.mode == "nothink":
+                    raise RuntimeError(
+                        "Tokenizer apply_chat_template does not support enable_thinking=False for --mode nothink"
+                    ) from exc
                 p_str = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             is_greedy = rng_s.random() < args.greedy_ratio
             sp = sp_greedy if is_greedy else sp_sample
             req_id = f"req_{pending_idx}_{item['id']}"
             engine.add_request(req_id, p_str, sp)
             in_flight[req_id] = (item, sp.temperature)
-            prev_tok_len[req_id] = 0
+            accumulators[req_id] = OutputAccumulator(delta_mode=use_delta)
+            prompt_ids_map[req_id] = tokenizer.encode(p_str, add_special_tokens=False)
             next_exact_chk[req_id] = 1024
             next_soft_chk[req_id] = 2048
 
@@ -425,40 +548,27 @@ def main() -> None:
         shard_loop_cnt = 0
         shard_t0 = time.time()
 
-    def _finalize_record(rid: str, out, comp, finish_reason: str, comp_ratio: float | None = None) -> None:
+    def _finalize_record(rid: str, out, finish_reason: str, comp_ratio: float | None = None) -> None:
         nonlocal total_saved, total_stop, total_trunc, total_exact_loop, total_soft_loop
         nonlocal shard_gen_toks, shard_stop_cnt, shard_loop_cnt
         item, temp = in_flight.pop(rid)
-        prev_tok_len.pop(rid, None)
+        acc = accumulators.pop(rid)
+        p_ids_fallback = prompt_ids_map.pop(rid, [])
         next_exact_chk.pop(rid, None)
         next_soft_chk.pop(rid, None)
 
-        prompt_ids = list(out.prompt_token_ids)
-        comp_ids = list(comp.token_ids)
+        prompt_ids = list(out.prompt_token_ids) if getattr(out, "prompt_token_ids", None) else p_ids_fallback
+        comp_ids = acc.token_ids
         input_ids = prompt_ids + comp_ids
         loss_mask = [False] * len(prompt_ids) + [True] * len(comp_ids)
-        text = comp.text
-        has_think_close = "</think>" in text
-        thinking, answer = "", text
-        if has_think_close:
-            parts = text.split("</think>", 1)
-            thinking = parts[0].replace("<think>", "").strip()
-            answer = parts[1].strip()
-        else:
-            thinking = text.replace("<think>", "").strip()
-            answer = ""
-
-        # Compute exact think/answer token split when </think> is a single token
-        if think_close_tid is not None and think_close_tid in comp_ids:
-            idx_close = comp_ids.index(think_close_tid)
-            n_think_toks = idx_close + 1
-            n_ans_toks = len(comp_ids) - n_think_toks
-        elif has_think_close:
-            n_think_toks = len(tokenizer.encode(thinking, add_special_tokens=False))
-            n_ans_toks = max(0, len(comp_ids) - n_think_toks)
-        else:
-            n_think_toks = len(comp_ids)
-            n_ans_toks = 0
+        text = acc.text
+        has_think_close, thinking, answer, n_think_toks, n_ans_toks = split_think_and_count(
+            text,
+            comp_ids,
+            mode=args.mode,
+            think_close_tid=think_close_tid,
+            encode_fn=lambda s: tokenizer.encode(s, add_special_tokens=False),
+        )
 
         ratio = comp_ratio if comp_ratio is not None else calc_tail_compress_ratio(text, max_chars=4096)
 
@@ -478,6 +588,7 @@ def main() -> None:
             "id": item["id"],
             "source": item["source"],
             "model": args.model_id,
+            "mode": args.mode,
             "temperature": temp,
             "finish_reason": finish_reason,
             "has_think_close": has_think_close,
@@ -507,16 +618,18 @@ def main() -> None:
             rid = out.request_id
             if rid not in in_flight or not out.outputs:
                 continue
+            if getattr(out, "prompt_token_ids", None):
+                prompt_ids_map[rid] = list(out.prompt_token_ids)
             comp = out.outputs[0]
-            cur_len = len(comp.token_ids)
-            delta = max(0, cur_len - prev_tok_len.get(rid, 0))
+            acc = accumulators[rid]
+            delta = acc.update(comp.token_ids, comp.text)
             if delta:
-                prev_tok_len[rid] = cur_len
                 total_gen_tokens += delta
                 window_gen_tokens += delta
+            cur_len = len(acc.token_ids)
 
             if out.finished:
-                _finalize_record(rid, out, comp, str(comp.finish_reason or "unknown"))
+                _finalize_record(rid, out, str(comp.finish_reason or "unknown"))
                 continue
 
             # Real-time loop guard (runs periodically without slowing decode)
@@ -524,11 +637,11 @@ def main() -> None:
             measured_ratio: float | None = None
             if cur_len >= next_exact_chk.get(rid, 1024):
                 next_exact_chk[rid] = cur_len + 256
-                if detect_exact_loop(comp.token_ids):
+                if detect_exact_loop(acc.token_ids):
                     aborted_reason = "exact_loop_abort"
             if not aborted_reason and cur_len >= next_soft_chk.get(rid, 2048):
                 next_soft_chk[rid] = cur_len + 512
-                is_soft, measured_ratio = detect_soft_loop(comp.text, comp.token_ids)
+                is_soft, measured_ratio = detect_soft_loop(acc.tail_text(4096), acc.token_ids)
                 if is_soft:
                     aborted_reason = "soft_loop_abort"
 
@@ -537,7 +650,7 @@ def main() -> None:
                     engine.abort_request(rid)
                 except Exception:
                     pass
-                _finalize_record(rid, out, comp, aborted_reason, comp_ratio=measured_ratio)
+                _finalize_record(rid, out, aborted_reason, comp_ratio=measured_ratio)
 
         now = time.time()
         if now - t_last_log >= args.log_interval_sec:
@@ -567,6 +680,8 @@ def main() -> None:
     manifest = {
         "status": "done",
         "model": args.model_id,
+        "mode": args.mode,
+        "output_kind": "delta" if use_delta else "cumulative",
         "quantization": args.quantization,
         "kv_cache_dtype": args.kv_cache_dtype,
         "max_tokens": args.max_tokens,

@@ -10,12 +10,20 @@ export PATH="$HOME/.local/bin:$PATH"
 SESSION="${SESSION:-ja-think-gen}"
 RUN_ID="${RUN_ID:-ja-think-gen}"
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3.8-27B}"
-NUM_PROMPTS="${NUM_PROMPTS:-10000}"
+MODE="${MODE:-think}"
+NUM_PROMPTS="${NUM_PROMPTS:-30000}"
 SHARD_SIZE="${SHARD_SIZE:-500}"
-MAX_TOKENS="${MAX_TOKENS:-3072}"
-GREEDY_RATIO="${GREEDY_RATIO:-0.30}"
+MAX_TOKENS="${MAX_TOKENS:-16384}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-20480}"
+GREEDY_RATIO="${GREEDY_RATIO:-0.15}"
 QUANTIZATION="${QUANTIZATION:-fp8}"
-GDRIVE_DEST="${GDRIVE_DEST:-gdrive:qsa-dfly2-archive/ja-think-qwen38-27b}"
+if [ -z "${GDRIVE_DEST:-}" ]; then
+  if [ "${MODE}" = "nothink" ]; then
+    GDRIVE_DEST="gdrive:qsa-dfly2-archive/ja-nothink-qwen38-27b"
+  else
+    GDRIVE_DEST="gdrive:qsa-dfly2-archive/ja-think-qwen38-27b"
+  fi
+fi
 
 REPO_DIR="$HOME/projects/qsa-dfly2"
 LOCAL_RUN_DIR="${REPO_DIR}/runs/${RUN_ID}"
@@ -24,12 +32,12 @@ LOG="${LOCAL_RUN_DIR}/launch.log"
 
 if [ "${1:-}" = "--dry-run" ]; then
   cat << SUMMARY
-=== Japanese <think> On-Policy Generator (Colab G4 vLLM FP8) Dry-Run ===
-SESSION      : ${SESSION}
-MODEL_ID     : ${MODEL_ID} (quantization=${QUANTIZATION})
-NUM_PROMPTS  : ${NUM_PROMPTS} (shard_size=${SHARD_SIZE}, max_tokens=${MAX_TOKENS}, greedy_ratio=${GREEDY_RATIO})
-GDRIVE_DEST  : ${GDRIVE_DEST}
-EST_TIME/CCU : ~35-50 min (~6-9 CCU on G4 96GB Blackwell)
+=== Japanese (${MODE}) On-Policy Generator (Colab G4 vLLM FP8) Dry-Run ===
+SESSION       : ${SESSION}
+MODEL_ID      : ${MODEL_ID} (mode=${MODE}, quantization=${QUANTIZATION})
+NUM_PROMPTS   : ${NUM_PROMPTS} (shard_size=${SHARD_SIZE}, greedy_ratio=${GREEDY_RATIO})
+CONTEXT       : max_tokens=${MAX_TOKENS}, max_model_len=${MAX_MODEL_LEN}
+GDRIVE_DEST   : ${GDRIVE_DEST}
 SUMMARY
   exit 0
 fi
@@ -187,11 +195,13 @@ if "${HF_TOKEN}":
 cmd = [
     "python3", "/content/qsa-dfly2/scripts/gen_ja_think_vllm.py",
     "--model-id", "${MODEL_ID}",
+    "--mode", "${MODE}",
     "--out-dir", "${REMOTE_DIR}",
     "--gdrive-dest", "${GDRIVE_DEST}",
     "--num-prompts", "${NUM_PROMPTS}",
     "--shard-size", "${SHARD_SIZE}",
     "--max-tokens", "${MAX_TOKENS}",
+    "--max-model-len", "${MAX_MODEL_LEN}",
     "--greedy-ratio", "${GREEDY_RATIO}",
     "--quantization", "${QUANTIZATION}",
 ]
