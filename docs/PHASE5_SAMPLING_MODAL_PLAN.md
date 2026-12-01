@@ -1,6 +1,6 @@
 # Phase 5 設計・検証・Modal RTX-PRO-6000 実行計画（Sampling T=1.0 / Thinking-ON 本番整合）
 
-本ドキュメントは、実運用推論プロファイルに完全整合させた DFly2 Phase 5 学習計画および `main`（`04c0d99`, `d3bdef6`, `f153830`）の実装監査ポイントをまとめたレビュー用計画書です。
+本ドキュメントは、実運用推論プロファイルに完全整合させた DFly2 Phase 5 学習計画、PR #3 レビュー（Codex AstraHigh / Neon High）で指摘された P0/P1 修正内容、および本番エンジン連携ゲートをまとめた計画書です。
 
 ---
 
@@ -8,84 +8,70 @@
 
 | 項目 | 本番設定 | 備考 |
 |---|---|---|
-| **ターゲットモデル** | `higa2515/Qwen3.8-27B-QSA-BF16`（実機推論は Q4_K_M / FP8 等） | 64 層（GDN 48 + QSA 16、`interval=4`）、`paired_layers=(51, 55, 59)`、$\gamma=5$ |
+| **ターゲットモデル** | `higa2515/Qwen3.8-27B-QSA-BF16`（全語彙サイズ `248,320`） | 64 層（GDN 48 + QSA 16、`interval=4`）、`paired_layers=(51, 55, 59)`、$\gamma=5$ |
 | **思考モード** | **Thinking ON**（`enable_thinking=True`, `reasoning_effort="xhigh"`） | 本番運用は `<think>...</think>` あり（NoThink は原則使わない） |
 | **デコード設定** | `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0` | **Greedy（`T=0.0`）は原則不使用** |
-| **ドラフト語彙制約** | `configs/draft_vocab/draft_vocab_48k_v2.txt`（48K ショートリスト） | 学習はフル 15 万語彙、推論／検証時に 48K マスク適用 |
+| **ドラフト語彙制約** | `configs/draft_vocab/draft_vocab_48k_v2.txt`（48,128 語ショートリスト） | 学習はフル語彙（248,320）、推論／検証時に 48K マスク適用 |
 
 ---
 
-## 2. `main` に反映済みの実装と監査対象（`04c0d99`, `d3bdef6`, `f153830`）
+## 2. PR #3 レビュー指摘への修正済み事項と監査対象
 
 1. **`src/qsa_dfly2/fast_ops.py`**
-   - `_filtered_sampling_probs`: `temperature` スケーリング → 任意 `vocab_mask` → `top_k` → softmax → `top_p`（累積確立切断＋再正規化、vLLM/HF 標準順 `top_k -> top_p`）。
-   - `sampling_acceptance_metrics`: 上記フィルタ適用後の Teacher 分布 $p$ と Drafter 分布 $q$（48K `draft_vocab_mask` 付き）の確率重なり $\alpha_k = \sum \min(p_k, q_k)$ と期待受理長 $\tau = 1 + \sum_{k=1}^\gamma \prod_{j \le k} \alpha_j$ を算出。
-   - `_topk_dpace_from_logits` / `_lk_dpace_from_logits_lean` / `fast_chunked_lk_dpace_loss`:
-     - `dpace_target="overlap"`（Sampling 実運用向け既定）、`"teacher_argmax"`、`"data"` の切替に対応。
-     - `teacher_top_k` / `teacher_top_p` オプションにより、Teacher の `top_k=20, top_p=0.95` 切断分布上での蒸留実験も可能。
-   - `maybe_enable_fp8_teacher(granularity="per_row")`: `torchao` の `PerRow()` 量子化を優先使用（右パディング入りバッチの量子化誤差隔離）。
+   - `_filtered_sampling_probs`: `temperature` → 任意 `vocab_mask` → `top_k=20` → softmax → `top_p=0.95` → 再正規化。
+   - `sampling_acceptance_metrics(..., return_shortlist_mass=True)`: 48K マスク下の期待受理長 $\tau$（teacher-forced proxy）に加え、48K ショートリスト内の Teacher 確率質量 `shortlist_mass`（`v48k_mass`）を記録。
+   - `maybe_enable_fp8_teacher(granularity="per_row")`: `16` 倍数次元ガード（`in_features % 16 == 0 and out_features % 16 == 0`）と未量子化テンソル再量子化防止を追加し、実効量子化方式 `_fp8_teacher_granularity_used` を `run_meta.json` へ記録。
 2. **`src/qsa_dfly2/data_v2.py`**
-   - `has_valid_anchor(msk, gamma=5)`: インデックス `>= 1` に連続 $\gamma + 1$ トークンの生成区間がある文書のみ保持。
-   - `Source.key_fn`＋`iter_docs`: `conv(row, tok)` 前に `is_heldout` 判定して `split="val"` を高速化（学習・検証 1% 厳密分離）。
-   - `make_sources(ja_nothink_weight=0.0)` / `build_domain_streams`: 既定 `ja_nothink_weight=0.0`（`ja` ドメインは自前 `ja-think-qwen38-27b` 100%）、その他 `code`（`whittle_code`, `dao_code`, `mero_code`, `jonas_code`）、`math`（`whittle_math`, `mero_math`, `jonas_math`）、`en`（`dao_en`, `mero_en`, `jonas_en`, `whittle_en`, `ukisai`）を均等層別。
-3. **`scripts/train_dfly2_online.py`**
-   - `build_optimizer_param_groups`: 1D パラメータ、`norm`、`bias`、`inj_gate`、`mask_emb` を `weight_decay=0.0` に分離し、2D 行列重みのみ `--weight-decay 0.01` を適用（旧 1 グループ `resume_state.pt` 読込時のフォールバックあり）。
-   - `sort_domains_by_length`: ステップ内の 4 ドメインをバケット長でソートし、`teacher_batch=2` の交差パディングを最小化。
-   - `domain_chunk_divisor`: `--domain-loss-balance equal` で各ドメインの有効勾配重みをチャンク数に依存せず均等化。
-   - `_load_mtp_fusion_from_hf`（`--reinit-mtp-fusion` 対応）: `model.safetensors.index.json` / shard から直接 `mtp.*` 融合重みを取得可能。
-   - `run_validation`: `sampling_tau`（`--eval-temperature 1.0 --eval-top-k 20 --eval-top-p 0.95`＋`--eval-draft-vocab`）を主選定指標（`--select-metric sampling_tau`）とし、`greedy_tau` / `oracle_greedy_tau` / `teacher_data_agree` / `raw_val_tau` を併記。
+   - `has_valid_anchor(msk, gamma=5)` による連続 $\gamma + 1$ トークン保証、`Source.key_fn` による `split="val"` トークン化前除外。
+   - `conv_think_messages`: 空 `<think>\n\n</think>`（`reasoning == ""`）を除外し、`role == "system"` がある場合はプロンプトに保持。
+   - `make_sources(ja_nothink_weight=...)`: Python API の後方互換既定値は `0.4`（`build_domain_streams` 含む）、Trainer CLI / Modal / Colab の既定値は `0.0`（`ja_think` 100%）。
+3. **`scripts/train_dfly2_online.py` & `scripts/train_dfly2.py`**
+   - **Step 0 `best.safetensors` 保存**: Step 0 baseline 評価直後に `best.safetensors` を保存し、`best_step` を追跡（悪化時に最終重みで上書きしない）。
+   - **安全な再開・保存**: `_atomic_torch_save`、`build_resume_fingerprint` による A/B 設定不一致時の誤再開防止、`weights_only=False` 明示、Step ループの `--max-wall-min` 予算上限停止、`StratifiedTokenStream.next_seq(timeout=120s)` タイムアウト。
+   - **Manifest 競合解消**: `write_manifest` から `.gdrive_stage`, `checkpoints`, `cache`, `*.tmp` を除外し、`gdrive_uploader.wait_idle()` の後に最終 `write_manifest` を実行。最終 Drive アップロード失敗時は例外送出。
+   - **Validation 重複抑制 & `--reinit-mtp-fusion` 修正**: `val_cache` 構築時の同一文書重複除去（SHA1 ハッシュ）、`--reinit-mtp-fusion` 時の `inj_gate.zero_()` リセット＋`mtp.*` 不在時エラー化。
+   - **最適化・損失**: `build_optimizer_param_groups`（1D / Norm / Bias / `inj_gate` / `mask_emb` は `weight_decay=0.0`）、`sort_domains_by_length`、`domain_chunk_divisor` (`equal`)、`dpace_target="overlap"`、`select_metric="sampling_tau"`。
 4. **`scripts/modal_train_phase5.py`**
-   - **GPU**: Modal `RTX-PRO-6000`（96GB Blackwell, ~$3.03/hr）、`cpu=8`, `memory=65536`, `timeout=8h`。
-   - **コンテナイメージ**: `nvidia/cuda:12.8.1-devel-ubuntu24.04` + Python 3.12 + PyTorch (`cu128`) + `transformers>=5.0`, `datasets`, `safetensors`, `torchao`, `flash-linear-attention`, `hf_transfer`, `rclone`。
-   - **永続ストレージ**: Modal Volume `dfly2-phase5`（`/vol`）に `HF_HOME=/vol/cache/huggingface`, `TORCHINDUCTOR_CACHE_DIR=/vol/cache/torchinductor`, `TRITON_CACHE_DIR=/vol/cache/triton`, `/vol/warmstart/best.safetensors`, `/vol/runs/{run_id}` を保存。`finally: vol.commit()` 保証＋`checkpoints/resume_state.pt` 存在時の自動レジューム。
-   - **認証情報**: ローカルの `HF_TOKEN` と base64 化 `~/.config/rclone/rclone.conf` を `modal.Secret.from_dict` でランタイム注入（イメージ焼き込みなし）。
+   - **GPU & 実コスト**: Modal `RTX-PRO-6000` (96GB) + `cpu=4` + `memory=32768`（実効合計 **約 $3.48/時** = GPU $3.03 + CPU/RAM 約 $0.45）。
+   - **イメージ依存修正**: `accelerate>=1.0` を明示し、`torch` + `torchao` + `transformers>=5.0` 等を単一 `pip_install(..., extra_index_url=cu128)` で統一解決、イメージビルド時に `import torch, torchao, accelerate, transformers, datasets, safetensors, fla` を検証。
+   - **予算上限＆定期永続化**: スモーク用 `run_smoke`（`timeout=45m` / `--max-wall-min 35` / `warmup_steps=10`、上限約 $2.61）と本番用 `run_train`（`timeout=6h` / `--max-wall-min 330`、上限約 $20.88）を分離。stdout 監視で Step 1 / 各 eval / 15 分ごとに `vol.commit()` 実行＋`warm_path` アトミック保存＋起動前 `HF_TOKEN` 事前検証。
 5. **`scripts/gen_ja_think_vllm.py` & `colab/launch_gen_ja_think.sh`**
-   - `--temperature 1.0 --top-p 0.95 --top-k 20 --greedy-ratio 0.0`、`RequestOutputKind.DELTA`（`OutputAccumulator`）、`16384`/`20480` コンテキスト長、Drive 経由 `prompts_pool.json` 跨ぎ VM 再開に対応。
+   - `T=1.0, top_p=0.95, top_k=20, greedy_ratio=0.0`、`reasoning_effort="xhigh"` 明示、レコード単位の `top_p`/`top_k`/`reasoning_effort` メタ記録、`RequestOutputKind.DELTA`、`16384`/`20480`、Drive 経由跨ぎ VM 再開。
 
 ---
 
-## 3. Modal 段階的実行計画（Starter 無料枠 $30/月 以内）
+## 3. Hard Gates（進行条件）
 
-### Stage 0: 20-step スモークテスト＆キャッシュ構築（目安 ~$0.6）
+- **Stage 0（`--smoke`）開始前条件**: 上記コード修正＋CPU テスト通過（達成）。ただし既存 `ja_think`（5,000 行）は主に旧 `T=0.6` 生成であり、1% held-out は約 27 件（`val_samples=16` でドメインあたり 4 文書、`32` で 8 文書）である点に留意。
+- **Stage 2（1500-step 本番学習）開始前の必須ゲート**:
+  1. **【最重大】本番推論エンジン（`IKISUGI`）側の `T=1.0` Speculative Sampling 対応確認**:
+     公開版 `IKISUGI` `main`（`deed563`, `engine/src/qsa27b/qsa27b_engine.cu:1924-1947`）では `do_sample == true`（`temperature > 0`）時に DFly2 分岐（`else if (dfly2.loaded)`）を通らずターゲット単独 1 トークン生成となる。Stage 2 の前に本番エンジン側で **Thinking ON / `xhigh`・`T=1.0, top_k=20, top_p=0.95` で DFly2 提案・Speculative Sampling 検証（棄却時残差分布再サンプル込み）が動作すること** を必ず確認する。
+  2. **真の逐次自己回帰受理長の検証**:
+     学習中の `sampling_tau` は Teacher-Forced 代理指標（2 手目以降も記録 prefix 依存）のため、Stage 1 末尾までに **`IntraBlockCorrection.forward_slot` を使った逐次ロールアウト評価** または実エンジン上で同一プロンプト・複数 seed の実受理長（`tau`）と `tok/s` を warm-start と直接比較する。
+
+---
+
+## 4. Modal 段階的実行計画（Starter 無料枠 $30/月 以内）
+
+### Stage 0: 20-step スモークテスト＆キャッシュ構築（実効 ~$0.8–$1.2）
 ```bash
 modal run scripts/modal_train_phase5.py --smoke
 ```
-- **目的**: Blackwell (`sm_120`) + Modal 環境で PyTorch cu128 / `torchao` PerRow FP8 / `flash-linear-attention` / `torch.compile` が正常動作するか検証。
-- Phase 4 `best.safetensors` から warm-start し、Step 0 / 10 / 20 でベースラインの `sampling_tau`・ドメイン別内訳・`t_T` / `t_D` / Peak VRAM を確認。
-- 同時に `/vol/cache` に 27B モデルと compile キャッシュを構築。
+- **確認項目**: 依存読込・`fp8_teacher_granularity_used == "per_row"`・Step 0/10/20 の `sampling_tau` と `v48k_mass`・`t_T` / `t_D` / Peak VRAM・全 wall time・`dfly2-phase5` Volume キャッシュ再利用。
 
-### Stage 1: 短時間アブレーション（各 20–50 steps、目安 ~$0.3–$0.4 / run）
-Stage 0 でキャッシュ済み Volume を使い、以下を比較（1 実験ずつ少額で確認）：
-1. **A1（Nucleus 蒸留比較）**: 既定（フル分布 + Top-K 128 近似） vs `--teacher-top-k 20 --teacher-top-p 0.95`（本番の選択範囲内だけに集中させる効果検証） vs `--loss-mode exact`。
-2. **A2（スループット比較）**: 現行（`teacher_batch=2`, `anchor_batch=128`） vs `--teacher-batch 4 --anchor-batch 256`（96GB VRAM 空き余裕を活用した高速化余地の測定）。
-3. **A3（初期化・MTP 結合比較）**: Phase 4 warm-start そのまま vs `--reinit-mtp-fusion`（`inj_*` 再初期化）。
+### Stage 1: 短時間アブレーション（各 30 step, `--warmup-steps 10`, 目安 ~$0.4–$0.6 / run）
+Stage 0 のキャッシュ上で以下のみに絞って比較（`--teacher-batch 4` は可変長 `v2` バケットのパディング増で非効率なため対象外）：
+1. **A1（損失比較）**: 既定（未切断 Teacher `T=1.0` + `topk=128` 近似） vs `--loss-mode exact`（全語彙厳密 KL+TV の速度・VRAM・`sampling_tau` 差を確認）。
+   ※ `--teacher-top-k 20 --teacher-top-p 0.95` は推論時に Drafter へ再度 `top_p=0.95` を掛けると二重切断になりやすいため既定採用は避け、必要時の参考比較に留める。
+2. **A2（MTP 初期化比較、任意）**: Phase 4 `best.safetensors` そのまま vs `--reinit-mtp-fusion`（`inj_gate=0` リセット込み）。
+3. **Stage 1 末尾チェック**: 上記 IKISUGI `T=1.0` エンジン対応＋`forward_slot` 実ロールアウト評価で warm-start 比の受理長向上を確認して Stage 2 へ Go 判定。
 
-### Stage 2: Phase 5 本番 1500-step 学習（目安 ~$16）
-Stage 1 で最も `sampling_tau` と安定性が高かった設定で完走させる：
-- `--steps 1500 --eval-every 100 --save-every 250 --val-samples 32`
-- `--lr 8e-5 --weight-decay 0.01 (no_decay 分離) --warmup-steps 80`（cosine decay 10%）
-- `--dpace-target overlap --select-metric sampling_tau --domain-loss-balance equal`
-- `--eval-draft-vocab /app/configs/draft_vocab/draft_vocab_48k_v2.txt`
-- 合計見積：**Stage 0 ($0.6) + Stage 1 (~$1.5) + Stage 2 ($16) ≒ $18〜$19**（$30 無料枠内）。
+### Stage 2: Phase 5 本番 1500-step 学習（実効 ~5.5–6.0 時間 / 約 **$19–$21**）
+```bash
+modal run scripts/modal_train_phase5.py --steps 1500
+```
+- Hard timeout `6h`（上限 ~$20.88）、Trainer 側 `--max-wall-min 330`（5.5h 到達で正常中断＋`resume_state.pt` 原子保存）。
+- 合計見積：**Stage 0 (~$1) + Stage 1 (~$1.5) + Stage 2 (~$20) ≒ $22.5**（$30 枠内）。
 
-### Stage 3: Phase 5 完了後の次期精度改善テーマ
-- **長文外挿**: `--max-pos-offset 65536` を有効にした後半ファインチューニング。
-- **実自己回帰評価**: `IntraBlockCorrection.forward_slot` を使った逐次ロールアウトでの `sampling_tau` 実測（Teacher Forcing `forward_parallel` との乖離把握と Scheduled Sampling 検討）。
-- **JA `<think>` データ増強**: JA ドメインが遅れる場合、`T=1.0, top_k=20, top_p=0.95` 設定で `higa2515/ja-think-qwen38-27b` を追生成（現状 5,000 行は主に旧 `T=0.6` / `greedy 0.15` 生成）。
-
----
-
-## 4. Codex AstraHigh & Neon High へのレビュー観点（Q1–Q5）
-
-本 PR のコメントにて、以下の 5 観点から具体的な指摘（**P0: 実行前必須修正 / P1: 精度・安全性上の重要懸念 / P2: 改善提案**）および **Go / No-Go 判定** を求めます：
-
-- **Q1（Speculative Sampling 数学・損失・評価の妥当性）**:
-  `_filtered_sampling_probs`・`sampling_acceptance_metrics` の確率式（`top_k=20 -> top_p=0.95` 順序、48K マスク適用位置）および `dpace_target="overlap"` / `--teacher-top-k 20 --teacher-top-p 0.95` の妥当性。`_topk_dpace_from_logits`（`topk=128` 近似）との整合性、`forward_parallel` 評価と実推論 `forward_slot` 逐次生成の差（Exposure Bias）への影響。
-- **Q2（データミックス・Thinking-ON 整合・テンプレート）**:
-  `ja_nothink_weight=0.0`（`ja_think` 100%、現状 ~5,000 行は旧 `T=0.6` 生成）のエポック繰り返し／過学習リスク、および `code`/`math`/`en` 全ソース（`whittle`, `dao`, `mero`, `jonas`, `ukisai`）において Thinking ON・公式チャットテンプレート・トークン境界の不整合や偏りがないか。特に再トークナイズ系（`mero`, `ukisai`）の悪影響有無。
-- **Q3（最適化・モデル構造・短文／長文学習）**:
-  `build_optimizer_param_groups` の対象分け漏れ有無（`DFly2Drafter` / `IntraBlockCorrection` 全パラメータ確認）、Phase 4 チェックポイントから `lr=8e-5` warm-start する際の妥当性、`domain_loss_balance="equal"` 時のドメイン間バランス、`fp8_teacher` (`per_row`) と 48K `draft_vocab_48k_v2.txt`（Thinking ON 時および日本語トークン含むカバレッジ）の懸念点。
-- **Q4（Modal `RTX-PRO-6000` 実行スクリプトの信頼性・コスト・依存関係）**:
-  `scripts/modal_train_phase5.py` における依存バージョン互換（`cuda:12.8.1` + `torch` cu128 + `torchao` + `flash-linear-attention` + `transformers>=5.0`）、`torch.compile` 静的/動的バケット長（`1024..16384`）で再コンパイル多発・キャッシュ肥大化や timeout が起きないか、Volume `commit` / `resume` / `rclone` / `HF_TOKEN` 周りの失敗モード。
-- **Q5（総合判定とアクションリスト）**:
-  Stage 0（`--smoke`）に進んでよいかの **Go / No-Go**、および P0 / P1 / P2 優先度別の推奨対応。
+### Stage 3: 次期改善テーマ
+- 長文外挿（`--max-pos-offset 65536`＋長文実文書評価）、`T=1.0, top_k=20, top_p=0.95` での `ja_think` 追加生成、Thinking-ON 向け 48K ドラフト語彙の再集計。

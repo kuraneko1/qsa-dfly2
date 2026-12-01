@@ -182,18 +182,26 @@ def _first_user_key(row: dict, msg_key: str) -> str | None:
 
 
 def conv_think_messages(source: str, msg_key: str = "messages") -> Callable[[dict, object], Doc | None]:
-    """meromorphic / ukisai: first user turn + first assistant turn with an inline think block."""
+    """meromorphic / ukisai: optional system + first user turn + first assistant turn with non-empty think block."""
     def _conv(row: dict, tok) -> Doc | None:
         msgs = row.get(msg_key) or []
+        sys_msg = next(
+            (m.get("content") for m in msgs if m.get("role") == "system" and isinstance(m.get("content"), str) and m.get("content").strip()),
+            None,
+        )
         user = next((m.get("content") for m in msgs if m.get("role") == "user"), None)
         ans = next((m.get("content") for m in msgs if m.get("role") == "assistant"), None)
         if not user or not ans:
             return None
         reasoning, answer = split_think(ans)
-        if reasoning is None:
+        if not reasoning:
             return None
+        if sys_msg:
+            xhigh = REASONING_INSTRUCTIONS.get("xhigh", "")
+            if xhigh and sys_msg.strip().startswith(xhigh):
+                sys_msg = sys_msg.strip()[len(xhigh):].strip() or None
         key = _first_user_key(row, msg_key) or hashlib.sha1(user.encode("utf-8", "ignore")).hexdigest()
-        return encode_chat(tok, key, source, user, reasoning, answer, think=True)
+        return encode_chat(tok, key, source, user, reasoning, answer, think=True, system=sys_msg)
     return _conv
 
 

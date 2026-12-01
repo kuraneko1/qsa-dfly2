@@ -10,14 +10,11 @@ Usage:
   /home/ryu/.local/share/uv/tools/modal/bin/python3 scripts/modal_train_phase5.py --smoke --dry-run
   modal run scripts/modal_train_phase5.py --smoke --dry-run
 
-  # 20-step RTX PRO 6000 smoke verification (~$0.50-$0.80):
+  # 20-step RTX PRO 6000 smoke verification (45m hard timeout, ~35m wall cap):
   modal run scripts/modal_train_phase5.py --smoke
 
-  # Full 1500-step Phase 5 run (~$16):
+  # Full 1500-step Phase 5 run (6h hard timeout, ~5.5h wall cap):
   modal run scripts/modal_train_phase5.py
-
-  # Nucleus-filtered distillation A/B test:
-  modal run scripts/modal_train_phase5.py --smoke --run-id dfly2-p5-nucleus --teacher-top-k 20 --teacher-top-p 0.95
 """
 from __future__ import annotations
 
@@ -26,6 +23,7 @@ import base64
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import modal
@@ -33,10 +31,13 @@ import modal
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "qsa-dfly2-phase5"
 VOLUME_NAME = "dfly2-phase5"
-RTX_PRO_6000_USD_PER_HR = 3.03
+RTX_PRO_6000_GPU_USD_PER_HR = 3.03
+CONTAINER_OVERHEAD_USD_PER_HR = 0.45  # 4 vCPU + 32 GiB RAM
+EST_TOTAL_USD_PER_HR = RTX_PRO_6000_GPU_USD_PER_HR + CONTAINER_OVERHEAD_USD_PER_HR
 
 app = modal.App(APP_NAME)
 vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+_LOCAL_SECRET_KEYS: list[str] = []
 
 
 def _build_runtime_secrets() -> list[modal.Secret]:
@@ -53,6 +54,8 @@ def _build_runtime_secrets() -> list[modal.Secret]:
     if rc_file.is_file():
         env_dict["RCLONE_CONF_B64"] = base64.b64encode(rc_file.read_bytes()).decode("ascii")
 
+    _LOCAL_SECRET_KEYS.clear()
+    _LOCAL_SECRET_KEYS.extend(sorted(env_dict.keys()))
     return [modal.Secret.from_dict(env_dict)] if env_dict else []
 
 
@@ -67,20 +70,27 @@ image = (
         "mv /tmp/rc/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && "
         "chmod 0755 /usr/local/bin/rclone && rm -rf /tmp/rc /tmp/rc.zip"
     )
-    .run_commands("pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu128")
     .pip_install(
+        "torch",
+        "torchao",
+        "accelerate>=1.0",
         "transformers>=5.0",
         "datasets",
         "safetensors",
         "huggingface_hub",
-        "torchao",
         "flash-linear-attention",
         "pyyaml",
         "einops",
         "pyarrow",
         "hf_transfer",
+        extra_index_url="https://download.pytorch.org/whl/cu128",
     )
     .run_commands("pip install --no-cache-dir --only-binary=:all: causal-conv1d || true")
+    .run_commands(
+        "python3 -c 'import torch, torchao, accelerate, transformers, datasets, safetensors, fla; "
+        "print(\"MODAL_IMAGE_DEPS_OK\", torch.__version__, torch.version.cuda, "
+        "\"accel\", accelerate.__version__, \"tf\", transformers.__version__)'"
+    )
     .add_local_dir(
         str(REPO_ROOT / "src" / "qsa_dfly2"),
         remote_path="/app/src/qsa_dfly2",
@@ -98,16 +108,7 @@ image = (
 )
 
 
-@app.function(
-    gpu="RTX-PRO-6000",
-    cpu=8,
-    memory=65536,
-    timeout=8 * 3600,
-    image=image,
-    volumes={"/vol": vol},
-    secrets=RUNTIME_SECRETS,
-)
-def run_train(
+def _execute_train(
     run_id: str = "dfly2-p5",
     steps: int = 1500,
     eval_every: int = 100,
@@ -126,11 +127,12 @@ def run_train(
     select_metric: str = "sampling_tau",
     reinit_mtp_fusion: bool = False,
     max_pos_offset: int = 0,
+    max_wall_min: float = 330.0,
     warm_start_gdrive: str = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors",
     gdrive_dest: str = "",
     no_warm_start: bool = False,
 ) -> dict:
-    """Execute online DFly2 distillation on Modal RTX PRO 6000 with Volume caching."""
+    """Shared container body for smoke and full runs with periodic Volume commits."""
     try:
         cache_hf = Path("/vol/cache/huggingface")
         cache_ind = Path("/vol/cache/torchinductor")
@@ -162,7 +164,9 @@ def run_train(
             if not os.environ.get("RCLONE_CONFIG"):
                 raise RuntimeError("RCLONE_CONF_B64 missing; cannot pull warm_start_gdrive")
             print(f"[modal] downloading warm start -> {warm_path}", flush=True)
-            subprocess.run(["rclone", "copyto", warm_start_gdrive, str(warm_path)], check=True)
+            tmp_warm = warm_path.with_suffix(".safetensors.tmp")
+            subprocess.run(["rclone", "copyto", warm_start_gdrive, str(tmp_warm)], check=True)
+            os.replace(tmp_warm, warm_path)
             vol.commit()
 
         cmd = [
@@ -203,6 +207,7 @@ def run_train(
             "--eval-every", str(eval_every),
             "--save-every", str(save_every),
             "--val-samples", str(val_samples),
+            "--max-wall-min", str(max_wall_min),
             "--seed", "5001",
             "--data-mix", "v2",
             "--compile",
@@ -218,6 +223,7 @@ def run_train(
 
         log_path = out_dir / "train.log"
         print(f"[modal] starting: {' '.join(cmd)}", flush=True)
+        last_commit = time.time()
         with log_path.open("ab") as log_f:
             proc = subprocess.Popen(
                 cmd,
@@ -233,12 +239,45 @@ def run_train(
                 sys.stdout.flush()
                 log_f.write(line.encode("utf-8", errors="replace"))
                 log_f.flush()
+                now = time.time()
+                if ("[step 00001/" in line) or ("[eval " in line) or (now - last_commit >= 900.0):
+                    try:
+                        vol.commit()
+                        last_commit = now
+                    except Exception as ce:
+                        print(f"[modal] warning periodic vol.commit failed: {ce}", flush=True)
             rc = proc.wait()
         if rc != 0:
             raise RuntimeError(f"train_dfly2_online.py exited with code {rc}")
         return {"run_id": run_id, "steps": steps, "out_dir": str(out_dir), "status": "ok"}
     finally:
         vol.commit()
+
+
+@app.function(
+    gpu="RTX-PRO-6000",
+    cpu=4,
+    memory=32768,
+    timeout=45 * 60,
+    image=image,
+    volumes={"/vol": vol},
+    secrets=RUNTIME_SECRETS,
+)
+def run_smoke(**kwargs) -> dict:
+    return _execute_train(**kwargs)
+
+
+@app.function(
+    gpu="RTX-PRO-6000",
+    cpu=4,
+    memory=32768,
+    timeout=6 * 3600,
+    image=image,
+    volumes={"/vol": vol},
+    secrets=RUNTIME_SECRETS,
+)
+def run_train(**kwargs) -> dict:
+    return _execute_train(**kwargs)
 
 
 def _resolve_params(
@@ -248,7 +287,9 @@ def _resolve_params(
     eval_every: int,
     save_every: int,
     val_samples: int,
-) -> tuple[str, int, int, int, int]:
+    warmup_steps: int,
+    max_wall_min: float,
+) -> tuple[str, int, int, int, int, int, float]:
     if smoke:
         if run_id == "dfly2-p5":
             run_id = "dfly2-p5-smoke"
@@ -260,16 +301,24 @@ def _resolve_params(
             save_every = 20
         if val_samples == 32:
             val_samples = 16
-    return run_id, steps, eval_every, save_every, val_samples
+        if warmup_steps == 80:
+            warmup_steps = 10
+        if max_wall_min < 0.0:
+            max_wall_min = 35.0
+    elif max_wall_min < 0.0:
+        max_wall_min = 330.0
+    return run_id, steps, eval_every, save_every, val_samples, warmup_steps, max_wall_min
 
 
-def _print_dry_run(cfg: dict) -> None:
+def _print_dry_run(cfg: dict, smoke: bool) -> None:
     est_hours = (cfg["steps"] * 12.7) / 3600.0
-    est_usd = est_hours * RTX_PRO_6000_USD_PER_HR
-    compile_note = " + ~$0.40 cold compile (~8m)" if cfg["steps"] <= 50 else " (incl. ~8m compile)"
+    est_usd = est_hours * EST_TOTAL_USD_PER_HR
+    timeout_min = 45 if smoke else 360
+    compile_note = " + ~$0.46 cold compile (~8m)" if cfg["steps"] <= 50 else " (incl. ~8m compile)"
     print("=== Modal Phase 5 RTX-PRO-6000 Dry-Run Config ===")
     print(f"APP / VOLUME      : {APP_NAME} / {VOLUME_NAME} -> /vol")
-    print(f"GPU               : RTX-PRO-6000 (96GB Blackwell, ${RTX_PRO_6000_USD_PER_HR:.2f}/hr)")
+    print(f"GPU / CONTAINER   : RTX-PRO-6000 + 4vCPU + 32GiB (~${EST_TOTAL_USD_PER_HR:.2f}/hr = ${RTX_PRO_6000_GPU_USD_PER_HR:.2f} GPU + ${CONTAINER_OVERHEAD_USD_PER_HR:.2f} CPU/RAM)")
+    print(f"TIMEOUT / WALLCAP : modal timeout={timeout_min}m | trainer --max-wall-min={cfg['max_wall_min']:.0f}m")
     print(f"RUN_ID / STEPS    : {cfg['run_id']} / {cfg['steps']} (eval_every={cfg['eval_every']}, save_every={cfg['save_every']}, val_samples={cfg['val_samples']})")
     print(f"OPT / LR / WD     : lr={cfg['lr']}, wd={cfg['weight_decay']} (no_decay norms/bias/gates/mask), warmup={cfg['warmup_steps']}")
     print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, 1024 anchors/seq")
@@ -277,8 +326,8 @@ def _print_dry_run(cfg: dict) -> None:
     print(f"LOSS / EVAL       : {cfg['loss_mode']} dpace_target={cfg['dpace_target']} t_topk={cfg['teacher_top_k']} t_topp={cfg['teacher_top_p']} | select={cfg['select_metric']} (T=1.0 k=20 p=0.95)")
     print(f"WARM_START        : {'DISABLED' if cfg['no_warm_start'] else cfg['warm_start_gdrive']}")
     print(f"GDRIVE_DEST       : {cfg['gdrive_dest'] or 'Modal Volume only (/vol/runs/' + cfg['run_id'] + ')'}")
-    print(f"SECRETS_DETECTED  : {', '.join(RUNTIME_SECRETS[0].env_dict.keys()) if RUNTIME_SECRETS and hasattr(RUNTIME_SECRETS[0], 'env_dict') else ('configured' if RUNTIME_SECRETS else 'none (HF_TOKEN needed for gated repos)')}")
-    print(f"EST_GPU_COST      : ~${est_usd:.2f}{compile_note}")
+    print(f"SECRETS_DETECTED  : {', '.join(_LOCAL_SECRET_KEYS) if _LOCAL_SECRET_KEYS else 'none (HF_TOKEN missing!)'}")
+    print(f"EST_TOTAL_COST    : ~${est_usd:.2f}{compile_note} (hard timeout ceiling ~${(timeout_min / 60.0) * EST_TOTAL_USD_PER_HR:.2f})")
 
 
 @app.local_entrypoint()
@@ -303,12 +352,13 @@ def main(
     select_metric: str = "sampling_tau",
     reinit_mtp_fusion: bool = False,
     max_pos_offset: int = 0,
+    max_wall_min: float = -1.0,
     warm_start_gdrive: str = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors",
     gdrive_dest: str = "",
     no_warm_start: bool = False,
 ) -> None:
-    run_id, steps, eval_every, save_every, val_samples = _resolve_params(
-        smoke, run_id, steps, eval_every, save_every, val_samples,
+    run_id, steps, eval_every, save_every, val_samples, warmup_steps, max_wall_min = _resolve_params(
+        smoke, run_id, steps, eval_every, save_every, val_samples, warmup_steps, max_wall_min,
     )
     cfg = dict(
         run_id=run_id,
@@ -329,14 +379,19 @@ def main(
         select_metric=select_metric,
         reinit_mtp_fusion=reinit_mtp_fusion,
         max_pos_offset=max_pos_offset,
+        max_wall_min=max_wall_min,
         warm_start_gdrive=warm_start_gdrive,
         gdrive_dest=gdrive_dest,
         no_warm_start=no_warm_start,
     )
     if dry_run:
-        _print_dry_run(cfg)
+        _print_dry_run(cfg, smoke=smoke)
         return
-    res = run_train.remote(**cfg)
+    if "HF_TOKEN" not in _LOCAL_SECRET_KEYS:
+        raise RuntimeError("HF_TOKEN missing in environment and ~/.cache/huggingface/token; refusing to allocate GPU")
+    if (not no_warm_start) and warm_start_gdrive and ("RCLONE_CONF_B64" not in _LOCAL_SECRET_KEYS):
+        print("[modal] warning: RCLONE_CONF_B64 not set locally; assuming /vol/warmstart/best.safetensors already exists on Volume", flush=True)
+    res = run_smoke.remote(**cfg) if smoke else run_train.remote(**cfg)
     print(f"[modal] finished: {res}")
 
 
@@ -362,6 +417,7 @@ if __name__ == "__main__":
     ap.add_argument("--select-metric", default="sampling_tau")
     ap.add_argument("--reinit-mtp-fusion", action="store_true")
     ap.add_argument("--max-pos-offset", type=int, default=0)
+    ap.add_argument("--max-wall-min", type=float, default=-1.0)
     ap.add_argument("--warm-start-gdrive", default="gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors")
     ap.add_argument("--gdrive-dest", default="")
     ap.add_argument("--no-warm-start", action="store_true")
@@ -369,6 +425,11 @@ if __name__ == "__main__":
     if not ns.dry_run:
         print("Use 'modal run scripts/modal_train_phase5.py ...' to execute remotely, or pass --dry-run.", file=sys.stderr)
         sys.exit(2)
-    r_id, st, ev, sv, vs = _resolve_params(ns.smoke, ns.run_id, ns.steps, ns.eval_every, ns.save_every, ns.val_samples)
-    cfg = vars(ns) | {"run_id": r_id, "steps": st, "eval_every": ev, "save_every": sv, "val_samples": vs}
-    _print_dry_run(cfg)
+    r_id, st, ev, sv, vs, wu, mw = _resolve_params(
+        ns.smoke, ns.run_id, ns.steps, ns.eval_every, ns.save_every, ns.val_samples, ns.warmup_steps, ns.max_wall_min,
+    )
+    cfg = vars(ns) | {
+        "run_id": r_id, "steps": st, "eval_every": ev, "save_every": sv,
+        "val_samples": vs, "warmup_steps": wu, "max_wall_min": mw,
+    }
+    _print_dry_run(cfg, smoke=ns.smoke)

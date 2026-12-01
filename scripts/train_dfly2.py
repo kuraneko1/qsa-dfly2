@@ -108,9 +108,14 @@ def write_manifest(out_dir: Path, cfg: DFly2Config, summary: dict[str, Any], mir
 
     files = []
     for p in sorted(out_dir.rglob("*")):
-        if p.is_file() and p.parent.name != "cache" and p.name != "manifest.json":
-            rel = str(p.relative_to(out_dir))
-            files.append({"path": rel, "bytes": p.stat().st_size, "sha256": sha256_file(p)})
+        if not p.is_file():
+            continue
+        rel = p.relative_to(out_dir)
+        if any(part in {"cache", ".gdrive_stage", "checkpoints"} for part in rel.parts):
+            continue
+        if p.name == "manifest.json" or p.name.endswith(".tmp"):
+            continue
+        files.append({"path": str(rel), "bytes": p.stat().st_size, "sha256": sha256_file(p)})
 
     manifest = {
         "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

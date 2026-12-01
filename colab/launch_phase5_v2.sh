@@ -366,7 +366,7 @@ nohup python3 "${REPO_DIR}/scripts/monitor_webui.py" \
   --remote-dir "${REMOTE_DIR}" \
   --host 127.0.0.1 --port 8765 --token "${WEBUI_TOKEN}" \
   > /tmp/monitor_webui.log 2>&1 < /dev/null &
-notify "gpu_ready" "DFly2 ${RUN_ID} 学習起動" "Phase 5 v2 (${STEPS} steps, greedy_tau評価) を開始しました"
+notify "gpu_ready" "DFly2 ${RUN_ID} 学習起動" "Phase 5 v2 (${STEPS} steps, ${SELECT_METRIC}評価) を開始しました"
 
 # 6. Safe Watcher (verifies RUN_EXEC_ID + step >= STEPS + mandatory SHA256 BEFORE colab stop)
 EXEC_FAILS=0
