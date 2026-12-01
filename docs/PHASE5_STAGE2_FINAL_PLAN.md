@@ -45,8 +45,8 @@ Stage 2 本学習の起動前に、**Astra High / Opus 5.5 Xhigh / Neon High** �
    - `sampling_tau` 推移：Step 0 **`2.7399`** → Step 50 `2.7744` → Step 100 `2.7986` → Step 150 `2.8200` → Step 200 `2.8406` → **Step 250 `2.8429` (`+0.1030`)**
      - ドメイン別（Step 0 → 250）: `math`: `3.2443 → 3.3655 (+0.1212)` / `code`: `2.5140 → 2.5477 (+0.0337)` / `en`: `3.1497 → 3.3079 (+0.1582)` / `ja`: `2.0518 → 2.1504 (+0.0986)`
      - スロット別受理率（Step 250）: `[0.7093, 0.5893, 0.5029, 0.4429, 0.3964]`（`greedy_tau=2.9536`, `v48k_mass=0.9876`）
-   - 重み（`best.safetensors`, `2,810,849,232 bytes`, SHA256 `8015d4a3a3818a5c5a465ff50cdd5593d2898650a6d4dbc1e5e3bdc277a11b99`）はローカル・Google Drive・Modal Volume（`/vol/runs/dfly2-p5-pilot/best.safetensors`）の 3 箇所で回収・照合済み。
-   - **漸近線分析の示唆**: 累積学習率（$\sum \text{lr}$）補正後の曲線では `math`/`en`/`code` はまだほぼ線形で未飽和である一方、`ja` のみ旧 `T=0.6` 5,000 件データの天井（`~2.23`）が見え始めていたため、先に `T=1.0` JA コーパス拡充を実施した。
+   - Step 250 重み（`best.safetensors`, `2,810,849,232 bytes`, SHA256 `8015d4a3a3818a5c5a465ff50cdd5593d2898650a6d4dbc1e5e3bdc277a11b99`）について、Round 1 レビュー時に Drive 側へ Step 50 旧重み（`ccdc5bcd…`）が残留していた不具合と Volume `.gdrive_stage` の `8.4 GB` 孤児を検知・掃除した上で、Step 250 重みを Drive へ再アップロード＆SHA256 完全一致を再確認済み（ローカル / Modal Volume / Drive の 3 箇所整合完了）。
+   - **漸近線分析の示唆**: 累積学習率（$\sum \text{lr}$）補正後の曲線では `math`/`en`/`code` はまだほぼ線形で未飽和である一方、`ja` のみ旧 `T=0.6` 5,000 件データの天井（`~2.23`）が見え始めていた（併せて BF16 純更新による小 LR 領域での丸め停滞も一因と判明）ため、`T=1.0` JA コーパス拡充と FP32 Master Weight オプティマイザ導入の両輪で Stage 2 に臨む。
 
 ---
 
@@ -76,9 +76,9 @@ Colab G4 上で公式 `Qwen/Qwen3.8-27B` FP8（vLLM V1, `T=1.0, top_p=0.95, top_
 
 ## 4. Stage 2 最終実行計画（`1,500 step` / リアルタイム監視＆任意途中停止前提）
 
-### 4.1 起動コマンド
+### 4.1 起動コマンド（`--detach` ＋ Modal Volume 専念）
 ```bash
-modal run scripts/modal_train_phase5.py \
+modal run --detach scripts/modal_train_phase5.py \
   --run-id dfly2-p5 \
   --steps 1500 \
   --eval-every 50 \
@@ -87,40 +87,49 @@ modal run scripts/modal_train_phase5.py \
   --lr 5e-5 \
   --warmup-steps 50 \
   --loss-mode exact \
+  --optimizer-precision fp32_master \
   --seed 5002 \
   --ja-think-hf-id higa2515/ja-think-qwen38-27b-t10 \
-  --warm-start-gdrive /vol/runs/dfly2-p5-pilot/best.safetensors \
-  --gdrive-dest gdrive:qsa-dfly2-archive/dfly2-p5
+  --ja-think-revision 251b6754b122d9390a52bbb43c5cd798cf119d12 \
+  --warm-start-gdrive /vol/runs/dfly2-p5-pilot/best.safetensors
 ```
+- **Google Drive 同期を外した理由**: Round 1 で Drive 実効帯域が `≲2.1 MB/s` と遅く 2.81 GB 転送が途中タイムアウト／最終不整合を起こしやすい実測が得られたため、Stage 2 は最も高速・堅牢な **Modal Volume（`/vol/runs/dfly2-p5`）専念** で実行し、完走／停止後に手元へ `modal volume get dfly2-phase5 runs/dfly2-p5/best.safetensors` → `sha256sum` 照合 → `rclone copyto` で安全に Drive アーカイブする。
+- **端末切断・スリープ対策**: `--detach` 指定によりローカル端末が切れても 3 時間の Modal ランが落ちない（`modal app logs <app-id>` でリアルタイム監視）。
 
-### 4.2 設定根拠・リソース予算・途中停止時の挙動
+### 4.2 Round 1 三者レビュー（Astra High / Opus 5.5 Xhigh / Neon High）からの修正反映
+Round 1 全員 Conditional Go の P1/P2 指摘を受け、以下をすべて実装・検証済み：
+1. **BF16 小 LR 丸め消失の解消（`MasterWeightAdamW`）**: Pilot 実重み解析で `lr=5e-6` 時に 87.9% の要素が half-ULP 以下で動けなくなる問題に対し、AdamW 更新のみ FP32 Master Copy 上で行う `--optimizer-precision fp32_master` を実装（Forward/Backward/`Float8Linear`/`torch.compile` グラフ無変更、VRAM `+11.2 GB` → Peak 約 **`60 GB / 95 GB`**、速度差 `~9 ms/step`）。
+2. **Drive 非同期パイプライン堅牢化（コード側修正）**: `AsyncGDriveUploader` のステージング先を `/vol` からコンテナローカル `/tmp` へ分離（`vol.commit()` 競合根絶）、`_pending` 上書き時に旧ファイルを `unlink`、`best.safetensors` 失敗時は後続 `manifest.json` を送らないバッチ abort、サイズ比例タイムアウト（`max(300, bytes / 1.5e6)`）、`stopped` 時の Drive 同期対応＋最終失敗時の `upload_failed` 例外クラッシュ回避を実装。
+3. **非有限（NaN/Inf）勾配・損失ガード**: `clip_and_step_optimizer` で厳密 FP32 勾配ノルムと損失の `isfinite` を判定し、非有限時は `opt.step()` をスキップして `[warn]` 出力（5 回連続時のみ異常終了）。`[step ...]` ログにも `lr` と `gnorm` を追加。
+4. **途中停止・上書き防止・再開整合**:
+   - `modal_train_phase5.py` に `resume_state.pt` なしで既存 `best.safetensors` を上書きしないガードを追加。
+   - `vol.commit()` 完了時に `[modal] vol.commit OK (trigger=..., elapsed=...s)` を出力し、`SIGTERM` 捕捉時にトレーナー子プロセス終了待ち→`finally: vol.commit()` を実行。
+   - `build_resume_fingerprint` へ `ja_think_revision`・`optimizer_precision`・`seed` を追加（旧 checkpoint 互換補完付き `normalize_resume_fingerprint` 実装）。再開時の `best_tau`/`best_step` を SHA256 照合済み `manifest.json` から復元し、`metrics.jsonl` 破損行は行単位で skip。`--resume` 時は `train_seed = seed + start_step * 997` とした。
+   - HF Dataset を `--ja-think-revision 251b6754b122d9390a52bbb43c5cd798cf119d12` で固定し、`run_meta.json` に `init_weights_sha256` 等を記録。`_atomic_torch_save` の失敗時 `.tmp` 削除も追加。
+
+### 4.3 設定根拠・リソース予算・監視／停止手順
 - **初期化とシード分離**:
-  - Pilot 完了重み `/vol/runs/dfly2-p5-pilot/best.safetensors` から warm-start し、`--seed 5002` を指定することで Pilot（`seed=5001`）の先頭 250 step と同じ順序・同一データ列を踏み直すことを防ぐ（`split="val"` も `1%` ハッシュ分離のため学習データとのリークなし）。
-  - Pilot では `val_samples=32` 評価が安定して 2.1s で完了した。Stage 2 では新 JA データの 99 件 held-out のうち 8 件（4 ドメイン × 各 8 件 = 計 32 件）で各 eval を行う（Step 0 で基準 `best_tau` を必ず測定・保存する）。
-- **学習率・損失**:
-  - `--loss-mode exact`（全 248,320 語彙 KL+TV、D-PACE `alpha=0.5`, `dpace_target="overlap"`, `equal` ドメイン勾配均等化）。
-  - `--lr 5e-5`（`warmup=50` → cosine 下限 `5e-6`, `steps=1500`）。Optimizer 状態は新データ切替（特に JA `T=1.0` 大幅拡充）に合わせてリセットし、`warmup=50` で安全に立ち上げる。
-- **リアルタイム監視＆途中停止対応**:
-  - ユーザーによるリアルタイムログ監視および任意タイミングでの途中停止を前提とし、**`--eval-every 50`** を設定する（`1 eval ≈ 2.1s`、全 30 回でも合計 `+63s` / 約 `+$0.06` の極小オーバーヘッド）。
-  - これにより **約 5.5 分ごと** に 4 ドメインの `sampling_tau` / `greedy_tau` / `domain_sampling_tau` が出力され、スコア更新時は即座に `best.safetensors` 原子保存 → `manifest.json` 原子更新 → `vol.commit()` → Google Drive 非同期アップロードが走る。
-  - `--save-every 250` により約 27 分ごとに `checkpoints/resume_state.pt` も原子保存＋`vol.commit()` される。
-  - **途中停止（`modal app stop` / Ctrl+C 等）時の留意点**:
-    - 現状の `train_dfly2_online.py` には `SIGTERM`/`SIGINT` を捕捉して即座に重み保存するカスタムハンドラはなく、`modal app stop` でコンテナが即停止した場合は進行中ステップおよび最終 `finally:` の `final.safetensors` 保存はスキップされる。
-    - ただし直前の `[ckpt]` 出力時点（最大 50 step = 約 5.5 分前）の `best.safetensors` と `manifest.json` はすでに `vol.commit()` 済み（かつ Drive 送信済み）であるため、改善途中の最良モデルは失われない。
+  - Pilot 完了重み `/vol/runs/dfly2-p5-pilot/best.safetensors` から warm-start し、`--seed 5002` を指定（注意：`shuffle(buffer_size=512)` による読込順変更のためファイル数の少ない小ソースでは一部重複し得る）。
+  - `val_stream` は `seed+7` を使うため、Stage 2（`seed=5002`＋新 `ja-think-t10`）の検証 32 文書は Pilot（`seed=5001`）と異なる。したがって Stage 2 Step 0 のスコアと Pilot Step 250 の直接比較は不可。各ドメイン 8 文書（計 32 件）は 32 GiB ホスト RAM 内で固定比較でき、Stage 2 完了後には新 `ja` held-out 全 99 件等による事後拡大評価を実施する。
+- **リアルタイム監視＆任意途中停止手順**:
+  - **監視コマンド**: `modal app logs <app-id>`（`--eval-every 50` により約 5.5 分ごとに 4 ドメイン評価・改善時 `[ckpt]` 保存・`[modal] vol.commit OK` が出力される。eval 本体は `~2.1s`、best 更新時は保存・SHA256 含め `9–14s`／回、全 30 回で計 **約 5〜7 分 / `~$0.3〜$0.4`**）。
+  - **第一手段（グレースフル停止 — 推奨）**:
+    ```bash
+    modal container list
+    modal container exec <container-id> touch /vol/runs/dfly2-p5/STOP
+    ```
+    同一コンテナ内のファイルシステムに直接作成するため即座に検知され、進行中 step の境界で `final.safetensors`・`resume_state.pt`・`manifest.json (status="stopped")` を保存し、`[modal] vol.commit OK (trigger=finally)` を完了して正常終了（exit 0）する（※コンテナ外からの `modal volume put` は稼働コンテナが `vol.reload()` しないため使わないこと）。
+  - **緊急手段（強制停止）**:
+    ログ上で **`[modal] vol.commit OK (trigger=ckpt)`**（または `periodic`）を確認した直後に `modal app stop <app-id>` を実行する（直近 `best.safetensors` は保全されるが、未保存分の `resume_state.pt` までは進まない）。
 - **所要時間・費用見積（Modal Starter `$30/月` 枠）**:
-  - 実効レート約 `$3.48/時`（`RTX-PRO-6000` + `4vCPU` + `32GiB`）、約 `6.6–7.0 s/step` ベースで **1,500 step 完走時 約 2.8–3.0 時間 / 実効約 `$9.7–$10.5`**（Modal timeout `360m`、Trainer `--max-wall-min 330m`、Peak VRAM ~`48.6 GB`）。途中停止した場合はその時点までの分のみ課金。
+  - 実効レート約 `$3.48/時`（`RTX-PRO-6000` + `4vCPU` + `32GiB`）、`6.6–7.0 s/step` ＋ モデル読込・eval/ckpt 込みで **1,500 step 完走時 約 2.9–3.1 時間 / 実効約 `$10〜$11`**（Modal timeout `360m`、Trainer `--max-wall-min 330m`、Peak VRAM 約 **`60 GB / 95 GB`**）。途中停止した場合はその時点までの分のみ課金。
 - **意図的保留事項（本計画の範囲外）**:
   - 本番推論エンジン `IKISUGI`（Z170）の `T=1.0` Speculative Sampling 対応および `forward_slot` 実ロールアウト / 実機ベンチは、Z170 上の別タスク（MLA 化）完了後に別フェーズとして実施する。
 
 ---
 
-## 5. 三者レビュー（Astra High / Opus 5.5 Xhigh / Neon High）重点確認事項
+## 5. Round 2 再レビュー確認事項（Go / No-Go 最終判定）
 
-1. **学習コード全体の健全性（`946d85c..HEAD`）**:
-   - [`src/qsa_dfly2/model.py`](../src/qsa_dfly2/model.py)、[`src/qsa_dfly2/fast_ops.py`](../src/qsa_dfly2/fast_ops.py)、[`src/qsa_dfly2/data_v2.py`](../src/qsa_dfly2/data_v2.py)、[`scripts/train_dfly2_online.py`](../scripts/train_dfly2_online.py)、[`scripts/train_dfly2.py`](../scripts/train_dfly2.py)、[`scripts/modal_train_phase5.py`](../scripts/modal_train_phase5.py) に P0/P1 バグ・メモリリーク・数値不整合・再開破損リスクが残っていないか。
-2. **リアルタイム監視・任意途中停止の安全性**:
-   - `eval_every=50`、`save_every=250`、`vol.commit()`、`AsyncGDriveUploader`、`SIGTERM` 非捕捉時の挙動を含め、ユーザーの運用（「途中で止めるなら途中で止める」）に対して十分な安全性・可観測性があるか（起動前に直すべき P0/P1 改善点がないか）。
-3. **ハイパーパラメータ・データ設計の妥当性**:
-   - `steps=1500, lr=5e-5, warmup=50, seed=5002, exact`、Pilot `best.safetensors` からの warm-start（optimizer リセット）、`ja-think-t10`（`reasoning_effort=low`）と他ドメイン（`xhigh`）の混在、Option B（`daocloud_ja.jsonl` 除外）の妥当性、`val_samples=32` の統計的妥当性。
-4. **最終判定（Go / Conditional Go / No-Go）**:
-   - Stage 2 起動前に解消必須の P0/P1 があるかを明記すること。
+1. Round 1 の P1/P2 指摘（特に `MasterWeightAdamW` の正確性・勾配クリッピング・`torch.compile`/`Float8Linear` 互換性、`/tmp` ステージング・`AsyncGDriveUploader` の fail-fast、非有限勾配スキップ、停止・上書きガード・再開整合、計画書記載の正確性）が適切に解消されているか。
+2. 追加修正で新たな P0/P1 が混入していないか。
+3. **Stage 2 起動（`modal run --detach ...`）の最終判定（Go / Conditional Go / No-Go）**。

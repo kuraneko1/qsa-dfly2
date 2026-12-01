@@ -66,6 +66,7 @@ from train_dfly2 import (
     init_drafter_from_bundle,
     mirror_file,
     save_weights,
+    sha256_file,
     write_manifest,
 )
 
@@ -107,7 +108,15 @@ def verify_hf_write_access(repo_id: str, prefix: str) -> None:
 def verify_gdrive_access(gdrive_dest: str) -> None:
     """Verify rclone + gdrive remote works BEFORE loading 27B model."""
     import subprocess
-    r = subprocess.run(["rclone", "mkdir", gdrive_dest], capture_output=True, text=True)
+    try:
+        r = subprocess.run(
+            ["rclone", "mkdir", "--timeout=60s", "--contimeout=30s", "--retries=2", gdrive_dest],
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"FATAL: --gdrive-dest '{gdrive_dest}' preflight timed out after 60s") from exc
     if r.returncode != 0:
         raise RuntimeError(f"FATAL: --gdrive-dest '{gdrive_dest}' failed preflight: {r.stderr.strip()}")
     print(f"[gdrive-preflight] OK: verified write access to {gdrive_dest}", flush=True)
@@ -117,11 +126,12 @@ def rclone_upload_file(
     src: Path,
     gdrive_dest: str,
     remote_name: str | None = None,
-    timeout_sec: float = 300.0,
+    timeout_sec: float | None = None,
 ) -> bool:
     import subprocess
     if not src.exists():
         return False
+    eff_timeout = max(300.0, src.stat().st_size / 1.5e6) if timeout_sec is None else float(timeout_sec)
     dst_name = remote_name or src.name
     try:
         r = subprocess.run(
@@ -137,10 +147,10 @@ def rclone_upload_file(
             ],
             capture_output=True,
             text=True,
-            timeout=timeout_sec,
+            timeout=eff_timeout,
         )
     except subprocess.TimeoutExpired:
-        print(f"[gdrive] warning: upload {dst_name} timed out after {timeout_sec:.0f}s", flush=True)
+        print(f"[gdrive] warning: upload {dst_name} timed out after {eff_timeout:.0f}s", flush=True)
         return False
     if r.returncode == 0:
         print(f"[gdrive] uploaded {dst_name} -> {gdrive_dest}/{dst_name}", flush=True)
@@ -175,10 +185,17 @@ class AsyncGDriveUploader:
         if not staged:
             return
         with self._lock:
+            old_pending = self._pending
             self._pending = (staged, best_step_tag)
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, daemon=True)
                 self._thread.start()
+        if old_pending is not None:
+            for old_path, _ in old_pending[0]:
+                try:
+                    old_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _run(self) -> None:
         while True:
@@ -188,10 +205,17 @@ class AsyncGDriveUploader:
             if not item:
                 return
             batch, best_step_tag = item
+            aborted = False
             for local_path, remote_name in batch:
                 try:
+                    if aborted:
+                        continue
                     ok = rclone_upload_file(local_path, self.gdrive_dest, remote_name=remote_name)
-                    if ok and remote_name == "best.safetensors" and best_step_tag is not None:
+                    if not ok:
+                        aborted = True
+                        print(f"[gdrive] warning: aborting remaining uploads in batch after {remote_name} failed", flush=True)
+                        continue
+                    if remote_name == "best.safetensors" and best_step_tag is not None:
                         self.last_uploaded_best_step = best_step_tag
                 finally:
                     try:
@@ -410,7 +434,8 @@ class StratifiedTokenStream:
     def __init__(self, tokenizer, seq_len: int, seed: int = 2026, queue_size: int = 6, data_mix: str = "onpolicy",
                  split: str = "train", val_pct: float = 1.0, buckets: tuple[int, ...] = data_v2.DEFAULT_BUCKETS,
                  gamma: int = 5, local_dir: str | None = None, ja_nothink_weight: float = 0.4,
-                 ja_think_hf_id: str = data_v2.DEFAULT_JA_THINK_HF_ID) -> None:
+                 ja_think_hf_id: str = data_v2.DEFAULT_JA_THINK_HF_ID,
+                 ja_think_revision: str | None = None) -> None:
         self.tokenizer = tokenizer
         self.stats: dict = {}
         self.seq_len = seq_len
@@ -433,6 +458,7 @@ class StratifiedTokenStream:
                 tokenizer, seq_len, gamma=gamma, seed=seed, split=split, val_pct=val_pct,
                 buckets=buckets, local_dir=local_dir, stats=self.stats,
                 ja_nothink_weight=ja_nothink_weight, ja_think_hf_id=ja_think_hf_id,
+                ja_think_revision=ja_think_revision,
             )
         elif data_mix == "onpolicy":
             # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus (all blended at exact seq_len units)
@@ -578,10 +604,127 @@ def build_optimizer_param_groups(model: torch.nn.Module, weight_decay: float = 0
     return groups
 
 
+class MasterWeightAdamW:
+    """Maintain FP32 master copies alongside BF16 model weights so small LR steps never underflow half-ULP."""
+
+    def __init__(self, param_groups: list[dict], lr: float, fused: bool = False) -> None:
+        self._pairs: list[tuple[torch.nn.Parameter, torch.nn.Parameter]] = []
+        self._model_params: list[torch.nn.Parameter] = []
+        self._master_params: list[torch.nn.Parameter] = []
+        master_groups: list[dict] = []
+        for group in param_groups:
+            m_params: list[torch.nn.Parameter] = []
+            for p in group["params"]:
+                self._model_params.append(p)
+                if p.dtype != torch.float32:
+                    mp = torch.nn.Parameter(p.detach().to(torch.float32).clone(), requires_grad=True)
+                    self._pairs.append((p, mp))
+                else:
+                    mp = p
+                m_params.append(mp)
+                self._master_params.append(mp)
+            new_group = {k: v for k, v in group.items() if k != "params"}
+            new_group["params"] = m_params
+            master_groups.append(new_group)
+        self._opt = torch.optim.AdamW(master_groups, lr=lr, fused=fused)
+
+    @property
+    def param_groups(self) -> list[dict]:
+        return self._opt.param_groups
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        for p in self._model_params:
+            if set_to_none:
+                p.grad = None
+            elif p.grad is not None:
+                p.grad.detach_()
+                p.grad.zero_()
+        self._opt.zero_grad(set_to_none=set_to_none)
+
+    def clip_grad_norm_(self, max_norm: float = 1.0) -> torch.Tensor:
+        for p, mp in self._pairs:
+            mp.grad = None if p.grad is None else p.grad.detach().to(torch.float32)
+        return torch.nn.utils.clip_grad_norm_(self._master_params, max_norm)
+
+    def discard_grads(self) -> None:
+        for _, mp in self._pairs:
+            mp.grad = None
+        self.zero_grad(set_to_none=True)
+
+    def step(self) -> None:
+        self._opt.step()
+        with torch.no_grad():
+            for p, mp in self._pairs:
+                p.data.copy_(mp.data)
+                mp.grad = None
+
+    def sync_from_model(self) -> None:
+        with torch.no_grad():
+            for p, mp in self._pairs:
+                mp.data.copy_(p.data.to(torch.float32))
+
+    def state_dict(self) -> dict:
+        return {
+            "format": "fp32_master_adamw_v1",
+            "inner_optimizer": self._opt.state_dict(),
+            "master_weights": [mp.detach().clone() for _, mp in self._pairs],
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        if not isinstance(state, dict) or state.get("format") != "fp32_master_adamw_v1":
+            raise ValueError("incompatible optimizer state format for MasterWeightAdamW")
+        saved_weights = state.get("master_weights") or []
+        if len(saved_weights) != len(self._pairs):
+            raise ValueError(f"master weight count mismatch: {len(saved_weights)} vs {len(self._pairs)}")
+        self._opt.load_state_dict(state["inner_optimizer"])
+        with torch.no_grad():
+            for (p, mp), saved_w in zip(self._pairs, saved_weights):
+                mp.data.copy_(saved_w.to(device=mp.device, dtype=torch.float32))
+                p.data.copy_(mp.data)
+
+
+def clip_and_step_optimizer(
+    opt,
+    model: torch.nn.Module,
+    loss_tensor: torch.Tensor,
+    max_norm: float = 1.0,
+) -> tuple[float, bool]:
+    """Compute exact FP32 grad norm, skip optimizer step on non-finite loss/grad, clip, and step."""
+    loss_finite = bool(torch.isfinite(loss_tensor).all().item())
+    if isinstance(opt, MasterWeightAdamW):
+        grad_norm_t = opt.clip_grad_norm_(max_norm)
+        grad_norm = float(grad_norm_t.item())
+        if not (math.isfinite(grad_norm) and loss_finite):
+            opt.discard_grads()
+            return grad_norm, False
+        opt.step()
+        return grad_norm, True
+
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    if not grads:
+        grad_norm = 0.0
+    else:
+        grad_norm = float(torch.linalg.vector_norm(torch.stack([g.detach().float().norm(2) for g in grads])).item())
+    if not (math.isfinite(grad_norm) and loss_finite):
+        opt.zero_grad(set_to_none=True)
+        return grad_norm, False
+    if grad_norm > max_norm:
+        scale = max_norm / (grad_norm + 1e-6)
+        with torch.no_grad():
+            for g in grads:
+                g.mul_(scale)
+    opt.step()
+    return grad_norm, True
+
+
 def _atomic_torch_save(obj, path: Path) -> None:
     tmp_path = path.with_suffix(path.suffix + ".tmp")
-    torch.save(obj, tmp_path)
-    os.replace(tmp_path, path)
+    try:
+        torch.save(obj, tmp_path)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def build_resume_fingerprint(args: argparse.Namespace) -> dict:
@@ -594,11 +737,25 @@ def build_resume_fingerprint(args: argparse.Namespace) -> dict:
         "teacher_top_p": float(args.teacher_top_p),
         "ja_nothink_weight": float(args.ja_nothink_weight),
         "ja_think_hf_id": str(getattr(args, "ja_think_hf_id", data_v2.DEFAULT_JA_THINK_HF_ID)),
+        "ja_think_revision": str(getattr(args, "ja_think_revision", "")),
+        "optimizer_precision": str(getattr(args, "optimizer_precision", "bf16")),
+        "seed": int(getattr(args, "seed", 2026)),
         "select_metric": str(args.select_metric),
         "reinit_mtp_fusion": bool(args.reinit_mtp_fusion),
         "seq_len": int(args.seq_len),
         "weight_decay": float(args.weight_decay),
     }
+
+
+def normalize_resume_fingerprint(saved_fp: dict, current_fp: dict) -> dict:
+    """Backfill legacy checkpoints missing newly added fingerprint keys while preserving explicit mismatches."""
+    out = dict(saved_fp)
+    out.setdefault("ja_think_hf_id", data_v2.DEFAULT_JA_THINK_HF_ID)
+    out.setdefault("ja_think_revision", "")
+    out.setdefault("optimizer_precision", "bf16")
+    if "seed" not in out and "seed" in current_fp:
+        out["seed"] = current_fp["seed"]
+    return out
 
 
 def _load_mtp_fusion_from_hf(model, lm, model_id: str) -> dict[str, torch.Tensor] | None:
@@ -706,7 +863,8 @@ def train_online(args: argparse.Namespace) -> None:
 
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    gdrive_uploader = AsyncGDriveUploader(args.gdrive_dest, out_dir / ".gdrive_stage") if args.gdrive_dest else None
+    gdrive_stage_dir = Path(tempfile.gettempdir()) / f"dfly2_gdrive_stage_{run_id}"
+    gdrive_uploader = AsyncGDriveUploader(args.gdrive_dest, gdrive_stage_dir) if args.gdrive_dest else None
     ckpt_dir = out_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     metrics_path = out_dir / "metrics.jsonl"
@@ -749,7 +907,11 @@ def train_online(args: argparse.Namespace) -> None:
         "val_pct": args.val_pct,
         "ja_nothink_weight": args.ja_nothink_weight,
         "ja_think_hf_id": args.ja_think_hf_id,
+        "ja_think_revision": args.ja_think_revision,
         "seed": args.seed,
+        "optimizer_precision": args.optimizer_precision,
+        "init_weights": str(args.init_weights) if args.init_weights else None,
+        "init_weights_sha256": None,
         "dpace_target": args.dpace_target,
         "argmax_ce_weight": args.argmax_ce_weight,
         "teacher_temp": args.teacher_temp,
@@ -842,8 +1004,12 @@ def train_online(args: argparse.Namespace) -> None:
     if args.init_weights is not None:
         if not args.init_weights.exists():
             raise FileNotFoundError(f"FATAL: --init-weights file not found: {args.init_weights}")
+        init_sha = sha256_file(args.init_weights)
+        meta["init_weights"] = str(args.init_weights)
+        meta["init_weights_sha256"] = init_sha
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         raw_drafter.load_state_dict(st_load(str(args.init_weights), device=str(device)), strict=True)
-        print(f"[online-v2] Warm-started drafter from {args.init_weights}", flush=True)
+        print(f"[online-v2] Warm-started drafter from {args.init_weights} (sha256={init_sha[:12]}...)", flush=True)
         if args.reinit_mtp_fusion:
             if mtp_fusion is None:
                 raise RuntimeError("--reinit-mtp-fusion requested but mtp.* fusion weights were not found in teacher checkpoint")
@@ -872,11 +1038,12 @@ def train_online(args: argparse.Namespace) -> None:
     else:
         drafter = raw_drafter
 
-    opt = torch.optim.AdamW(
-        build_optimizer_param_groups(raw_drafter, weight_decay=args.weight_decay),
-        lr=args.lr,
-        fused=(device.type == "cuda"),
-    )
+    opt_groups = build_optimizer_param_groups(raw_drafter, weight_decay=args.weight_decay)
+    if args.optimizer_precision == "fp32_master":
+        opt = MasterWeightAdamW(opt_groups, lr=args.lr, fused=(device.type == "cuda"))
+        print("[online-v2] Optimizer: FP32 MasterWeightAdamW (eliminates BF16 small-LR underflow)", flush=True)
+    else:
+        opt = torch.optim.AdamW(opt_groups, lr=args.lr, fused=(device.type == "cuda"))
 
     resume_fp = build_resume_fingerprint(args)
     start_step = max(0, int(args.start_step))
@@ -888,46 +1055,66 @@ def train_online(args: argparse.Namespace) -> None:
     if args.resume is not None and args.resume.exists():
         state = torch.load(args.resume, map_location=device, weights_only=False)
         saved_fp = state.get("config_fingerprint")
-        if saved_fp is not None and saved_fp != resume_fp:
+        if saved_fp is not None and normalize_resume_fingerprint(saved_fp, resume_fp) != resume_fp:
             raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={saved_fp} vs current={resume_fp}")
         raw_drafter.load_state_dict(state["model"])
         try:
             opt.load_state_dict(state["optimizer"])
         except ValueError as e:
-            print(f"[online-v2] warning skipping optimizer resume due to param-group mismatch ({e}); continuing with fresh AdamW state", flush=True)
+            print(f"[online-v2] warning skipping optimizer resume due to param-group/format mismatch ({e}); continuing with fresh AdamW state", flush=True)
+            if isinstance(opt, MasterWeightAdamW):
+                opt.sync_from_model()
         start_step = int(state.get("step", 0))
         best_tau = float(state.get("best_tau", -1.0))
         best_step = int(state.get("best_step", 0))
         total_teacher_tokens = int(state.get("total_teacher_tokens", 0))
         total_draft_tokens = int(state.get("total_draft_tokens", 0))
         elapsed_offset = float(state.get("elapsed_sec", 0.0))
+
+        manifest_file = out_dir / "manifest.json"
+        best_ckpt_file = out_dir / "best.safetensors"
+        if manifest_file.exists() and best_ckpt_file.exists():
+            try:
+                man_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                files_list = man_data.get("files") or []
+                best_entry = next(
+                    (f for f in files_list if isinstance(f, dict) and f.get("path") == "best.safetensors"),
+                    None,
+                )
+                recorded_sha = best_entry.get("sha256") if best_entry else None
+                man_summary = man_data.get("summary") or {}
+                man_best_tau = man_summary.get("best_tau")
+                man_best_step = man_summary.get("best_step")
+                if recorded_sha and recorded_sha == sha256_file(best_ckpt_file) and man_best_tau is not None:
+                    if float(man_best_tau) > best_tau:
+                        best_tau = float(man_best_tau)
+                        if man_best_step is not None:
+                            best_step = int(man_best_step)
+                        print(
+                            f"[online-v2] Restored verified best from manifest: best_tau={best_tau:.4f} @ step {best_step}",
+                            flush=True,
+                        )
+            except Exception as _me:
+                print(f"[online-v2] warning verifying existing manifest/best: {_me}", flush=True)
         print(f"[online-v2] Resumed from {args.resume} at step {start_step} (best_tau={best_tau:.3f} @ step {best_step})", flush=True)
     if start_step > 0 and metrics_path.exists():
-        try:
-            for _line in metrics_path.read_text(encoding="utf-8").splitlines():
-                if not _line.strip():
-                    continue
+        for _line in metrics_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not _line.strip():
+                continue
+            try:
                 _d = json.loads(_line)
-                if args.select_metric == "sampling_tau":
-                    _sel_key = "sampling_tau"
-                elif args.select_metric == "greedy_tau":
-                    _sel_key = "greedy_tau"
-                else:
-                    _sel_key = "mean_tau"
-                if _d.get("phase") == "eval" and _d.get(_sel_key) is not None:
-                    best_tau = max(best_tau, float(_d[_sel_key]))
-                if _d.get("phase") == "train" and int(_d.get("step", 0)) <= start_step:
-                    if total_teacher_tokens == 0 and _d.get("total_teacher_m_tok") is not None:
-                        total_teacher_tokens = int(round(float(_d["total_teacher_m_tok"]) * 1e6))
-                    if elapsed_offset == 0.0 and _d.get("elapsed_sec") is not None:
-                        elapsed_offset = float(_d["elapsed_sec"])
-            print(
-                f"[online-v2] Seamless log resume at step {start_step}: best_tau={best_tau:.4f}, "
-                f"seen={total_teacher_tokens/1e6:.3f}M, elapsed_offset={elapsed_offset:.1f}s",
-                flush=True,
-            )
-        except Exception as _e:
-            print(f"[online-v2] warning restoring metrics history: {_e}", flush=True)
+            except json.JSONDecodeError:
+                continue
+            if _d.get("phase") == "train" and int(_d.get("step", 0)) <= start_step:
+                if total_teacher_tokens == 0 and _d.get("total_teacher_m_tok") is not None:
+                    total_teacher_tokens = int(round(float(_d["total_teacher_m_tok"]) * 1e6))
+                if elapsed_offset == 0.0 and _d.get("elapsed_sec") is not None:
+                    elapsed_offset = float(_d["elapsed_sec"])
+        print(
+            f"[online-v2] Seamless log resume at step {start_step}: best_tau={best_tau:.4f} @ step {best_step}, "
+            f"seen={total_teacher_tokens/1e6:.3f}M, elapsed_offset={elapsed_offset:.1f}s",
+            flush=True,
+        )
 
     # 3. GPU-resident hooks on Teacher QSA layers
     captured_top: dict[int, torch.Tensor] = {}
@@ -1024,12 +1211,15 @@ def train_online(args: argparse.Namespace) -> None:
     v2 = args.data_mix == "v2"
     buckets = tuple(int(x) for x in str(args.seq_buckets).split(",") if x.strip())
     stream_kw = dict(buckets=buckets, gamma=cfg.gamma, local_dir=args.data_local_dir, val_pct=args.val_pct,
-                     ja_nothink_weight=args.ja_nothink_weight, ja_think_hf_id=args.ja_think_hf_id)
-    stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6,
+                     ja_nothink_weight=args.ja_nothink_weight, ja_think_hf_id=args.ja_think_hf_id,
+                     ja_think_revision=(args.ja_think_revision or None))
+    train_seed = args.seed + (start_step * 997 if start_step > 0 else 0)
+    val_seed = args.seed + 7
+    stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=train_seed, queue_size=6,
                                    data_mix=args.data_mix, split="train", **stream_kw)
-    print(f'[online-v2] Data mix: {args.data_mix}', flush=True)
+    print(f'[online-v2] Data mix: {args.data_mix} (train_seed={train_seed}, val_seed={val_seed})', flush=True)
     # v2: validation rows come from the held-out split only (never trained on); legacy: first rows of the stream
-    val_stream = (StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed + 7, queue_size=2,
+    val_stream = (StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=val_seed, queue_size=2,
                                         data_mix="v2", split="val", **stream_kw) if v2 else stream)
     draft_vocab_mask = None
     if args.eval_draft_vocab is not None:
@@ -1252,6 +1442,7 @@ def train_online(args: argparse.Namespace) -> None:
     completed_step = start_step
     stopped_by_flag = False
     failed = False
+    nonfinite_streak = 0
     last_loss = float("nan")
     last_tau, last_slots = 1.0, [0.0] * cfg.gamma
     last_dom_train_tau: dict[str, float] = {}
@@ -1284,6 +1475,11 @@ def train_online(args: argparse.Namespace) -> None:
                 None,
             )
             print(f"[ckpt] saved step 0 baseline best.safetensors (best_tau={best_tau:.4f})", flush=True)
+            if gdrive_uploader is not None:
+                gdrive_uploader.submit(
+                    [(best_path, "best.safetensors"), (out_dir / "manifest.json", "manifest.json")],
+                    best_step_tag=0,
+                )
 
         for step in range(start_step + 1, args.steps + 1):
             if stop_flag.exists():
@@ -1421,8 +1617,18 @@ def train_online(args: argparse.Namespace) -> None:
                 sample_gpu = None
                 del samples_grp
 
-            torch.nn.utils.clip_grad_norm_(raw_drafter.parameters(), 1.0)
-            opt.step()
+            grad_norm, stepped = clip_and_step_optimizer(opt, raw_drafter, accum_loss_t, max_norm=1.0)
+            if not stepped:
+                nonfinite_streak += 1
+                print(
+                    f"[warn] step {step}: non-finite loss={accum_loss_t.item()} grad_norm={grad_norm}; "
+                    f"skipping optimizer step (streak={nonfinite_streak}/5)",
+                    flush=True,
+                )
+                if nonfinite_streak >= 5:
+                    raise RuntimeError("Aborting after 5 consecutive non-finite gradient steps")
+            else:
+                nonfinite_streak = 0
             completed_step = step
             if device.type == "cuda":
                 torch.cuda.synchronize()
@@ -1449,7 +1655,9 @@ def train_online(args: argparse.Namespace) -> None:
                 "run_id": run_id,
                 "step": step,
                 "total_steps": args.steps,
-                "loss": round(last_loss, 5),
+                "loss": round(last_loss, 5) if math.isfinite(last_loss) else None,
+                "grad_norm": round(grad_norm, 4) if math.isfinite(grad_norm) else None,
+                "skipped_step": (not stepped),
                 "mean_tau": round(last_tau, 4),
                 "domain_tau": last_dom_train_tau,
                 "slot_acc": last_slots,
@@ -1464,8 +1672,10 @@ def train_online(args: argparse.Namespace) -> None:
             }
             append_metric(metrics_path, rec, None)
             dstr = " ".join(f"{k}={v:.2f}" for k, v in last_dom_train_tau.items())
+            loss_str = f"{rec['loss']:.4f}" if rec["loss"] is not None else "nan"
+            gn_str = f"{grad_norm:.2f}" if math.isfinite(grad_norm) else "nan"
             print(
-                f"[step {step:05d}/{args.steps}] loss={rec['loss']:.4f} tau={rec['mean_tau']:.3f} ({dstr}) "
+                f"[step {step:05d}/{args.steps}] loss={loss_str} lr={cur_lr:.2e} gnorm={gn_str} tau={rec['mean_tau']:.3f} ({dstr}) "
                 f"draft_tok/s={rec['tok_per_sec']:.0f} (t_T={t_teacher_sum:.1f}s t_D={t_draft_sum:.1f}s) "
                 f"seen={rec['total_teacher_m_tok']:.2f}M vram={vram_gb:.1f}/{peak_vram_gb:.1f}GB",
                 flush=True,
@@ -1522,8 +1732,9 @@ def train_online(args: argparse.Namespace) -> None:
         raise
     finally:
         stream.close()
-        final_path = save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors")
-        if stopped_by_flag and completed_step > start_step:
+        if not failed:
+            save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors")
+        if stopped_by_flag and not failed and completed_step > start_step:
             _atomic_torch_save(
                 {
                     "model": raw_drafter.state_dict(),
@@ -1538,6 +1749,7 @@ def train_online(args: argparse.Namespace) -> None:
                 },
                 ckpt_dir / "resume_state.pt",
             )
+            print(f"[ckpt] saved step {completed_step} resume_state.pt", flush=True)
         # Ensure best.safetensors exists only if no baseline/eval best was saved yet
         best_path = out_dir / "best.safetensors"
         if not failed and not stopped_by_flag and completed_step >= args.steps and not best_path.exists():
@@ -1553,6 +1765,7 @@ def train_online(args: argparse.Namespace) -> None:
         if gdrive_uploader is not None:
             gdrive_uploader.wait_idle()
 
+        gdrive_status = "skipped"
         write_manifest(
             out_dir,
             cfg,
@@ -1569,7 +1782,7 @@ def train_online(args: argparse.Namespace) -> None:
             },
             None,
         )
-        if args.gdrive_dest and final_phase == "done":
+        if args.gdrive_dest and final_phase in ("done", "stopped"):
             already_up = (
                 gdrive_uploader is not None
                 and gdrive_uploader.last_uploaded_best_step == best_step
@@ -1580,15 +1793,35 @@ def train_online(args: argparse.Namespace) -> None:
                     f"[gdrive] best.safetensors (step {best_step}) already uploaded; uploading final manifest.json only",
                     flush=True,
                 )
-            ok_m = rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest, timeout_sec=120.0)
-            if not (ok_b and ok_m):
-                final_phase = "upload_failed"
-                print("[online-v2] ERROR: final Google Drive upload failed; refusing to emit phase=done!", flush=True)
+            ok_m = rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest, timeout_sec=120.0) if ok_b else False
+            if ok_b and ok_m:
+                gdrive_status = "ok"
+            else:
+                gdrive_status = "upload_failed"
+                print("[online-v2] WARNING: final Google Drive upload failed (local/Volume checkpoints remain intact)", flush=True)
+                write_manifest(
+                    out_dir,
+                    cfg,
+                    {
+                        "run_id": run_id,
+                        "status": final_phase,
+                        "gdrive_status": gdrive_status,
+                        "completed_step": completed_step,
+                        "last_step": completed_step,
+                        "best_step": best_step,
+                        "last_loss": last_loss,
+                        "best_tau": best_tau,
+                        "total_teacher_tokens": total_teacher_tokens,
+                        "total_draft_tokens": total_draft_tokens,
+                    },
+                    None,
+                )
 
         append_metric(
             metrics_path,
             {
                 "phase": final_phase,
+                "gdrive_status": gdrive_status,
                 "run_id": run_id,
                 "step": completed_step,
                 "total_steps": args.steps,
@@ -1600,11 +1833,9 @@ def train_online(args: argparse.Namespace) -> None:
         )
         print(
             f"[online-v2] {final_phase.upper()} at step {completed_step}/{args.steps} "
-            f"(run_id={run_id}, best_tau={best_tau:.4f} @ step {best_step}, seen={total_teacher_tokens/1e6:.2f}M tok)",
+            f"(run_id={run_id}, best_tau={best_tau:.4f} @ step {best_step}, seen={total_teacher_tokens/1e6:.2f}M tok, gdrive={gdrive_status})",
             flush=True,
         )
-        if final_phase == "upload_failed":
-            raise RuntimeError("Final Google Drive upload failed!")
 
 
 def main() -> None:
@@ -1641,6 +1872,10 @@ def main() -> None:
                    help="share of takenoko NoThink rows inside JA domain (0.0 = 100%% Thinking-ON)")
     p.add_argument("--ja-think-hf-id", type=str, default=data_v2.DEFAULT_JA_THINK_HF_ID,
                    help="v2: HF dataset ID for Thinking-ON JA corpus (e.g. higa2515/ja-think-qwen38-27b-t10)")
+    p.add_argument("--ja-think-revision", type=str, default="",
+                   help="v2: optional HF git revision/SHA to pin the Thinking-ON JA corpus")
+    p.add_argument("--optimizer-precision", choices=["fp32_master", "bf16"], default="fp32_master",
+                   help="fp32_master keeps FP32 master copies for BF16 weights to prevent small-LR underflow")
     p.add_argument("--seq-buckets", type=str, default="1024,2048,4096,8192,16384",
                    help="v2: row length buckets (each row = one document, right-padded to the smallest bucket that fits, capped at --seq-len)")
     p.add_argument("--val-pct", type=float, default=1.0, help="v2: percent of documents held out for validation (stable hash)")

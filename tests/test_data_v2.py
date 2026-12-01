@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -27,10 +28,14 @@ from qsa_dfly2.model import DFly2Config, DFly2Drafter, _gqa_sdpa  # noqa: E402
 from train_dfly2 import save_weights, write_manifest  # noqa: E402
 from train_dfly2_online import (  # noqa: E402
     AsyncGDriveUploader,
+    MasterWeightAdamW,
     StratifiedTokenStream,
+    _atomic_torch_save,
     build_optimizer_param_groups,
     build_resume_fingerprint,
+    clip_and_step_optimizer,
     domain_chunk_divisor,
+    normalize_resume_fingerprint,
     rclone_upload_file,
     sort_domains_by_length,
 )
@@ -705,3 +710,141 @@ def test_ja_think_hf_id_override_and_resume_fingerprint():
     fp_custom = build_resume_fingerprint(argparse.Namespace(**(vars(base) | {"ja_think_hf_id": custom_id})))
     assert fp_omitted == fp_default
     assert fp_custom != fp_default
+
+
+def test_master_weight_adamw_prevents_bf16_underflow_and_skips_nonfinite():
+    # Plain BF16 AdamW stalls at lr=5e-6 when |w| ~ 0.01 (half-ULP ~ 3.9e-5 > lr), while MasterWeightAdamW moves cleanly
+    w_init = torch.full((4, 4), 0.01, dtype=torch.bfloat16)
+    lin_bf16 = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    lin_master = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    with torch.no_grad():
+        lin_bf16.weight.copy_(w_init)
+        lin_master.weight.copy_(w_init)
+
+    opt_plain = torch.optim.AdamW(build_optimizer_param_groups(lin_bf16), lr=5e-6)
+    opt_master = MasterWeightAdamW(build_optimizer_param_groups(lin_master), lr=5e-6)
+
+    for _ in range(20):
+        opt_plain.zero_grad(set_to_none=True)
+        lin_bf16.weight.grad = torch.ones_like(lin_bf16.weight)
+        opt_plain.step()
+
+        opt_master.zero_grad(set_to_none=True)
+        lin_master.weight.grad = torch.ones_like(lin_master.weight)
+        gnorm, stepped = clip_and_step_optimizer(opt_master, lin_master, torch.tensor(1.0), max_norm=100.0)
+        assert stepped is True and gnorm > 0.0
+
+    # Plain BF16 weight barely/never clears half-ULP at lr=5e-6 over 20 steps
+    assert torch.equal(lin_bf16.weight, w_init)
+    # MasterWeightAdamW accumulates in FP32 across steps and updates the BF16 model weights accurately
+    master_diff = float((opt_master._pairs[0][1].detach() - 0.01).abs().max().item())
+    assert master_diff > 8e-5
+    assert not torch.equal(lin_master.weight, w_init)
+
+    # State dict round-trip preserves exact FP32 master weights
+    saved_sd = opt_master.state_dict()
+    lin_reload = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+    opt_reload = MasterWeightAdamW(build_optimizer_param_groups(lin_reload), lr=5e-6)
+    opt_reload.load_state_dict(saved_sd)
+    assert torch.equal(opt_reload._pairs[0][1], opt_master._pairs[0][1])
+    assert torch.equal(lin_reload.weight, lin_master.weight)
+
+    # Non-finite gradient or loss skips step without corrupting weights
+    snap_bf16 = lin_master.weight.detach().clone()
+    snap_fp32 = opt_master._pairs[0][1].detach().clone()
+    lin_master.weight.grad = torch.full_like(lin_master.weight, float("nan"))
+    gn_nan, stepped_nan = clip_and_step_optimizer(opt_master, lin_master, torch.tensor(1.0), max_norm=1.0)
+    assert stepped_nan is False and not math.isfinite(gn_nan)
+    assert torch.equal(lin_master.weight, snap_bf16)
+    assert torch.equal(opt_master._pairs[0][1], snap_fp32)
+
+    lin_master.weight.grad = torch.ones_like(lin_master.weight)
+    gn_loss_inf, stepped_inf = clip_and_step_optimizer(opt_master, lin_master, torch.tensor(float("inf")), max_norm=1.0)
+    assert stepped_inf is False and math.isfinite(gn_loss_inf)
+    assert torch.equal(lin_master.weight, snap_bf16)
+
+
+def test_async_gdrive_uploader_aborts_manifest_and_cleans_pending(tmp_path, monkeypatch):
+    import train_dfly2_online as tdo
+
+    stage_dir = tmp_path / "tmp_stage"
+    src_b = tmp_path / "best.safetensors"
+    src_m = tmp_path / "manifest.json"
+    src_b.write_bytes(b"weights")
+    src_m.write_text('{"ok": true}', encoding="utf-8")
+
+    # 1. When best.safetensors fails, manifest.json in the same batch must NOT upload and stage files must clean up
+    calls = []
+
+    def _fail_best(local_path, gdrive_dest, remote_name=None, timeout_sec=None):
+        calls.append(remote_name)
+        return remote_name != "best.safetensors"
+
+    monkeypatch.setattr(tdo, "rclone_upload_file", _fail_best)
+    uploader = AsyncGDriveUploader("gdrive:dummy", stage_dir)
+    uploader.submit([(src_b, "best.safetensors"), (src_m, "manifest.json")], best_step_tag=50)
+    uploader.wait_idle()
+    assert calls == ["best.safetensors"]
+    assert uploader.last_uploaded_best_step is None
+    assert list(stage_dir.glob("*")) == []
+
+    # 2. Overwriting _pending unlinks superseded staged files
+    import threading
+    gate = threading.Event()
+    seen2 = []
+
+    def _blocking_upload(local_path, gdrive_dest, remote_name=None, timeout_sec=None):
+        seen2.append(remote_name)
+        if len(seen2) == 1:
+            gate.wait(timeout=2.0)
+        return True
+
+    monkeypatch.setattr(tdo, "rclone_upload_file", _blocking_upload)
+    uploader.submit([(src_b, "best.safetensors")], best_step_tag=100)
+    uploader.submit([(src_b, "best.safetensors")], best_step_tag=150)  # sets _pending (staged 150)
+    assert len(list(stage_dir.glob("*"))) <= 2  # active(100) + pending(150)
+    uploader.submit([(src_b, "best.safetensors")], best_step_tag=200)  # replaces pending(150) -> unlinks 150
+    gate.set()
+    uploader.wait_idle()
+    assert uploader.last_uploaded_best_step == 200
+    assert list(stage_dir.glob("*")) == []
+
+
+def test_resume_fingerprint_legacy_compat_and_atomic_save_cleanup(tmp_path, monkeypatch):
+    base = argparse.Namespace(
+        data_mix="v2", loss_mode="exact", dpace_target="overlap",
+        teacher_top_k=0, teacher_top_p=1.0, ja_nothink_weight=0.0,
+        ja_think_hf_id=dv.DEFAULT_JA_THINK_HF_ID, ja_think_revision="",
+        optimizer_precision="bf16", seed=5001,
+        select_metric="sampling_tau", reinit_mtp_fusion=False, seq_len=8192, weight_decay=0.01,
+    )
+    legacy_saved = {
+        "data_mix": "v2", "loss_mode": "exact", "dpace_target": "overlap",
+        "teacher_top_k": 0, "teacher_top_p": 1.0, "ja_nothink_weight": 0.0,
+        "select_metric": "sampling_tau", "reinit_mtp_fusion": False, "seq_len": 8192, "weight_decay": 0.01,
+    }
+    cur_legacy = build_resume_fingerprint(base)
+    assert normalize_resume_fingerprint(legacy_saved, cur_legacy) == cur_legacy
+
+    cur_fp32_t10 = build_resume_fingerprint(argparse.Namespace(**(vars(base) | {
+        "ja_think_hf_id": "higa2515/ja-think-qwen38-27b-t10",
+        "optimizer_precision": "fp32_master",
+        "seed": 5002,
+    })))
+    assert normalize_resume_fingerprint(legacy_saved, cur_fp32_t10) != cur_fp32_t10
+
+    explicit_saved = build_resume_fingerprint(base)
+    cur_diff_seed = build_resume_fingerprint(argparse.Namespace(**(vars(base) | {"seed": 5002})))
+    assert normalize_resume_fingerprint(explicit_saved, cur_diff_seed) != cur_diff_seed
+
+    target_pt = tmp_path / "resume_state.pt"
+
+    def _boom(*args, **kwargs):
+        Path(args[1]).write_bytes(b"partial")
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(torch, "save", _boom)
+    with pytest.raises(RuntimeError, match="disk full"):
+        _atomic_torch_save({"x": 1}, target_pt)
+    assert not target_pt.exists()
+    assert not target_pt.with_suffix(".pt.tmp").exists()
