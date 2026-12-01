@@ -55,9 +55,11 @@ def gather_block_kv_fixed(
     valid = (tok_idx >= 0) & (tok_idx <= row.unsqueeze(1)) & (tok_idx < seq_len)
     safe_idx = tok_idx.clamp(0, seq_len - 1)
 
+    k_shd = k_seq.transpose(0, 1).contiguous()
+    v_shd = v_seq.transpose(0, 1).contiguous()
     flat_idx = safe_idx.reshape(-1)
-    ctx_k = k_seq.index_select(1, flat_idx).view(h_kv, n_anchors, n_tok, head_dim).transpose(0, 1).contiguous()
-    ctx_v = v_seq.index_select(1, flat_idx).view(h_kv, n_anchors, n_tok, head_dim).transpose(0, 1).contiguous()
+    ctx_k = k_shd.index_select(0, flat_idx).view(n_anchors, n_tok, h_kv, head_dim).transpose(1, 2)
+    ctx_v = v_shd.index_select(0, flat_idx).view(n_anchors, n_tok, h_kv, head_dim).transpose(1, 2)
     ctx_valid_mask = valid.unsqueeze(1).unsqueeze(2)  # [A, 1, 1, (K_max + 1) * B]
     return ctx_k, ctx_v, ctx_valid_mask
 
@@ -399,10 +401,13 @@ def sampling_acceptance_metrics(
     top_k: int = 20,
     top_p: float = 0.95,
     chunk_blocks: int = 64,
-) -> tuple[float, list[float], int]:
+    return_shortlist_mass: bool = False,
+) -> tuple[float, list[float], int] | tuple[float, list[float], int, float]:
     """Speculative-sampling acceptance length under target & draft temperature/top-k/top-p filtering."""
     n_blocks, gamma = draft_hidden.shape[0], draft_hidden.shape[1]
     tot_tau = 0.0
+    mass_sum = 0.0
+    mass_cnt = 0
     slot_acc = torch.zeros(gamma, dtype=torch.float64, device=draft_hidden.device)
     dmask = None if draft_vocab_mask is None else draft_vocab_mask.to(lm_head_weight.device)
     for start in range(0, n_blocks, chunk_blocks):
@@ -422,24 +427,41 @@ def sampling_acceptance_metrics(
             match = t_idx.unsqueeze(-1) == d_idx.unsqueeze(-2)
             q_at_t = (match.float() * q_top.unsqueeze(-2)).sum(dim=-1)
             acc = torch.minimum(p_top, q_at_t).sum(dim=-1)
+            if return_shortlist_mass:
+                mass = (p_top.sum(dim=-1) if dmask is None else (p_top * dmask[t_idx].float()).sum(dim=-1))
+                mass_sum += float(mass.double().sum())
+                mass_cnt += int(mass.numel())
         else:
             p_full = p_top if t_idx is None else torch.zeros_like(t_logits.float()).scatter(-1, t_idx, p_top)
             q_full = q_top if d_idx is None else torch.zeros_like(d_logits.float()).scatter(-1, d_idx, q_top)
             acc = torch.minimum(p_full, q_full).sum(dim=-1)
+            if return_shortlist_mass:
+                mass = (p_full.sum(dim=-1) if dmask is None else (p_full * dmask.float()).sum(dim=-1))
+                mass_sum += float(mass.double().sum())
+                mass_cnt += int(mass.numel())
         acc_d = acc.double()
         slot_acc += acc_d.sum(dim=0)
         tot_tau += float((1.0 + torch.cumprod(acc_d, dim=-1).sum(dim=-1)).sum())
     n = max(1, n_blocks)
-    return tot_tau / n, [round(float(x) / n, 4) for x in slot_acc], n_blocks
+    slots_out = [round(float(x) / n, 4) for x in slot_acc]
+    if return_shortlist_mass:
+        return tot_tau / n, slots_out, n_blocks, (mass_sum / max(1, mass_cnt))
+    return tot_tau / n, slots_out, n_blocks
 
 
 def maybe_enable_fp8_teacher(model: nn.Module, granularity: str = "per_row") -> bool:
-    """Quantize frozen 27B Teacher Linear layers (excluding _qsa_indexer) to W8A8 FP8 on sm_89+, Int8 on sm_80."""
+    """Quantize 16-aligned frozen 27B Teacher Linear layers (excluding _qsa_indexer) to W8A8 FP8 / Int8."""
     if granularity not in ("per_row", "per_tensor"):
         raise ValueError(f"unknown fp8 teacher granularity: {granularity}")
 
     def _teacher_filter(mod: nn.Module, fqn: str) -> bool:
-        return isinstance(mod, nn.Linear) and ("_qsa_indexer" not in fqn)
+        return (
+            isinstance(mod, nn.Linear)
+            and type(mod.weight.data) is torch.Tensor
+            and ("_qsa_indexer" not in fqn)
+            and (mod.in_features % 16 == 0)
+            and (mod.out_features % 16 == 0)
+        )
 
     if torch.cuda.is_available():
         cc = torch.cuda.get_device_capability()
@@ -447,9 +469,11 @@ def maybe_enable_fp8_teacher(model: nn.Module, granularity: str = "per_row") -> 
             try:
                 from torchao.quantization import Int8WeightOnlyConfig, quantize_
                 quantize_(model, Int8WeightOnlyConfig(), filter_fn=_teacher_filter)
+                model._fp8_teacher_granularity_used = "int8_weight_only"
                 print(f"[a100-int8] teacher quantized to W8A16 Int8WeightOnly on sm_{cc[0]}{cc[1]} (indexer kept FP32)", flush=True)
                 return True
             except Exception as e:
+                model._fp8_teacher_granularity_used = "none"
                 print(f"[fp8] teacher W8A8 FP8 skipped on sm_{cc[0]}{cc[1]} & Int8 fallback failed ({e}); using BF16", flush=True)
                 return False
     try:
@@ -475,9 +499,11 @@ def maybe_enable_fp8_teacher(model: nn.Module, granularity: str = "per_row") -> 
                 quantize_(model, Float8DynamicActivationFloat8WeightConfig(), filter_fn=_teacher_filter)
             else:
                 raise
+        model._fp8_teacher_granularity_used = used_gran
         print(f"[fp8] teacher W8A8 FP8 enabled (granularity={used_gran}, _qsa_indexer excluded -> FP32)", flush=True)
         return True
     except Exception as e:
+        model._fp8_teacher_granularity_used = "none"
         print(f"[fp8] teacher W8A8 FP8 skipped ({e})", flush=True)
         return False
 

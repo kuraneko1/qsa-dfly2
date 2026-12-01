@@ -1,6 +1,8 @@
 """CPU unit tests for the Phase 5 data pipeline (src/qsa_dfly2/data_v2.py) and the greedy-aware loss options."""
 from __future__ import annotations
 
+import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -16,13 +18,16 @@ from qsa_dfly2.fast_ops import (  # noqa: E402
     _lk_dpace_from_logits_lean,
     _topk_dpace_from_logits,
     fast_chunked_lk_dpace_loss,
+    gather_block_kv_fixed,
     greedy_chain_metrics,
     sampling_acceptance_metrics,
 )
 from qsa_dfly2.model import DFly2Config, DFly2Drafter  # noqa: E402
+from train_dfly2 import save_weights, write_manifest  # noqa: E402
 from train_dfly2_online import (  # noqa: E402
     StratifiedTokenStream,
     build_optimizer_param_groups,
+    build_resume_fingerprint,
     domain_chunk_divisor,
     sort_domains_by_length,
 )
@@ -398,3 +403,181 @@ def test_make_sources_ja_nothink_weight():
 
     ja_default = dv.make_sources()["ja"]
     assert [(s.name, w) for s, w in ja_default] == [("ja_think", 0.6), ("takenoko", 0.4)]
+
+
+def test_conv_think_messages_rejects_empty_and_preserves_system():
+    tok = CharTok()
+    conv = dv.conv_think_messages("ukisai", msg_key="conversations")
+    # Empty <think>\n\n</think> must be rejected instead of mislabeled Think-ON
+    empty_row = {
+        "trial_name": "t_empty",
+        "conversations": [
+            {"role": "system", "content": "Use tool foo."},
+            {"role": "user", "content": "Run foo"},
+            {"role": "assistant", "content": "<think>\n\n</think>\n\nDone"},
+        ],
+    }
+    assert conv(empty_row, tok) is None
+
+    valid_row = {
+        "trial_name": "t_ok",
+        "conversations": [
+            {"role": "system", "content": "Use tool foo."},
+            {"role": "user", "content": "Run foo"},
+            {"role": "assistant", "content": "<think>Step 1</think>Done"},
+        ],
+    }
+    doc = conv(valid_row, tok)
+    assert doc is not None
+    expected_prompt = tok.encode(dv.render_prompt("Run foo", think=True, system="Use tool foo."))
+    assert doc.ids[: len(expected_prompt)] == expected_prompt
+    assert doc.mask == [False] * len(expected_prompt) + [True] * (len(doc.ids) - len(expected_prompt))
+
+
+def test_write_manifest_excludes_staging_checkpoints_and_tmp(tmp_path: Path):
+    out_dir = tmp_path / "run"
+    out_dir.mkdir()
+    (out_dir / "best.safetensors").write_bytes(b"weights")
+    (out_dir / ".gdrive_stage").mkdir()
+    (out_dir / ".gdrive_stage" / "best.safetensors").write_bytes(b"staging")
+    (out_dir / "checkpoints").mkdir()
+    (out_dir / "checkpoints" / "resume_state.pt").write_bytes(b"ckpt")
+    (out_dir / "checkpoints" / "resume_state.pt.tmp").write_bytes(b"tmp")
+    (out_dir / "extra.tmp").write_bytes(b"tmp")
+
+    cfg = DFly2Config(
+        hidden_size=32, intermediate_size=64, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=8, rope_dim=4, paired_layers=(0,), gamma=2,
+    )
+    write_manifest(out_dir, cfg, {"run_id": "r1"}, None)
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    paths = {entry["path"] for entry in manifest["files"]}
+    assert paths == {"best.safetensors", "config.json"}
+
+
+def test_sampling_acceptance_metrics_shortlist_mass():
+    torch.manual_seed(13)
+    A, G, H, V = 3, 2, 8, 32
+    d_h = torch.randn(A, G, H)
+    t_h = torch.randn(A, G, H)
+    head = torch.randn(V, H) * 0.6
+    mask = torch.arange(V) < 18
+
+    tau3, slots3, n3 = sampling_acceptance_metrics(
+        d_h, t_h, head, draft_vocab_mask=mask, temperature=1.0, top_k=20, top_p=0.95,
+    )
+    tau4, slots4, n4, mass = sampling_acceptance_metrics(
+        d_h, t_h, head, draft_vocab_mask=mask, temperature=1.0, top_k=20, top_p=0.95,
+        return_shortlist_mass=True,
+    )
+    assert (tau3, slots3, n3) == (tau4, slots4, n4)
+
+    # Naive shortlist mass check under top_k=20 -> top_p=0.95
+    s_x, s_idx = torch.sort((t_h @ head.t()).float(), dim=-1, descending=True)
+    ranks = torch.arange(V)
+    s_x = s_x.masked_fill(ranks >= 20, float("-inf"))
+    s_probs = torch.softmax(s_x, dim=-1)
+    keep = (torch.cumsum(s_probs, dim=-1) - s_probs) < 0.95
+    s_probs = torch.where(keep, s_probs, torch.zeros_like(s_probs))
+    s_probs = s_probs / s_probs.sum(dim=-1, keepdim=True)
+    p_full = torch.zeros_like(s_probs).scatter(-1, s_idx, s_probs)
+    mass_ref = float((p_full * mask.float()).sum(dim=-1).mean())
+    assert abs(mass - mass_ref) < 1e-5
+
+
+def test_stratified_stream_timeout_and_resume_fingerprint(monkeypatch):
+    import time
+
+    def _slow_stream(*a, **kw):
+        def _gen():
+            time.sleep(1.0)
+            yield ([1] * 8, [True] * 8, [0] * 8)
+
+        return {d: _gen() for d in ("math", "code", "en", "ja")}
+
+    monkeypatch.setattr(dv, "build_domain_streams", _slow_stream)
+    stream = StratifiedTokenStream(CharTok(), seq_len=8, queue_size=2, data_mix="v2")
+    try:
+        with pytest.raises(TimeoutError, match="timed out"):
+            stream.next_seq("math", timeout=0.05)
+    finally:
+        stream.close()
+
+    base = argparse.Namespace(
+        data_mix="v2", loss_mode="topk", dpace_target="overlap",
+        teacher_top_k=0, teacher_top_p=1.0, ja_nothink_weight=0.0,
+        select_metric="sampling_tau", reinit_mtp_fusion=False, seq_len=8192, weight_decay=0.01,
+    )
+    changed = argparse.Namespace(**(vars(base) | {"loss_mode": "exact", "reinit_mtp_fusion": True}))
+    assert build_resume_fingerprint(base) != build_resume_fingerprint(changed)
+
+
+def test_gather_block_kv_fixed_matches_naive_bshd():
+    torch.manual_seed(17)
+    h_kv, seq_len, head_dim = 4, 32, 16
+    n_anchors, max_top_k, block_size = 6, 4, 4
+    k_seq = torch.randn(h_kv, seq_len, head_dim)
+    v_seq = torch.randn(h_kv, seq_len, head_dim)
+    anchors = torch.tensor([5, 6, 11, 15, 20, 29], dtype=torch.long)
+    top_blocks = torch.tensor(
+        [
+            [0, 1, -1, -1],
+            [1, 0, -1, -1],
+            [2, 0, 1, -1],
+            [3, 1, 0, -1],
+            [2, 4, 5, 1],
+            [6, 7, 3, 2],
+        ],
+        dtype=torch.int32,
+    )
+
+    ctx_k, ctx_v, ctx_mask = gather_block_kv_fixed(
+        k_seq, v_seq, top_blocks, anchors, max_top_k_blocks=max_top_k, block_size=block_size,
+    )
+    assert ctx_k.shape == (n_anchors, h_kv, (max_top_k + 1) * block_size, head_dim)
+    assert ctx_v.shape == ctx_k.shape
+    assert ctx_mask.shape == (n_anchors, 1, 1, (max_top_k + 1) * block_size)
+    assert ctx_k.transpose(1, 2).is_contiguous()
+    assert ctx_v.transpose(1, 2).is_contiguous()
+
+    # Exact parity against original H_kv-first gather formulation
+    row = anchors - 1
+    current = row // block_size
+    ranked = top_blocks.long().masked_fill(top_blocks.long() == current.unsqueeze(1), -1)
+    blocks = torch.cat((ranked, current.unsqueeze(1)), dim=1)
+    tok_idx = (blocks.unsqueeze(-1) * block_size + torch.arange(block_size)).reshape(n_anchors, -1)
+    ref_valid = (tok_idx >= 0) & (tok_idx <= row.unsqueeze(1)) & (tok_idx < seq_len)
+    safe = tok_idx.clamp(0, seq_len - 1).reshape(-1)
+    ref_k = k_seq.index_select(1, safe).view(h_kv, n_anchors, -1, head_dim).transpose(0, 1).contiguous()
+    ref_v = v_seq.index_select(1, safe).view(h_kv, n_anchors, -1, head_dim).transpose(0, 1).contiguous()
+    assert torch.equal(ctx_k, ref_k)
+    assert torch.equal(ctx_v, ref_v)
+    assert torch.equal(ctx_mask, ref_valid.unsqueeze(1).unsqueeze(2))
+
+    # Parity under SDPA attention with non-contiguous BHSD (BSHD) stride
+    q = torch.randn(n_anchors, h_kv, 3, head_dim)
+    out_bshd = torch.nn.functional.scaled_dot_product_attention(q, ctx_k, ctx_v, attn_mask=ctx_mask)
+    out_ref = torch.nn.functional.scaled_dot_product_attention(q, ref_k, ref_v, attn_mask=ctx_mask)
+    assert torch.allclose(out_bshd, out_ref, atol=1e-6, rtol=1e-5)
+
+
+def test_save_weights_atomic_and_cleans_tmp(tmp_path, monkeypatch):
+    from safetensors import torch as st_torch
+
+    out_path = tmp_path / "best.safetensors"
+    sd_init = {"w": torch.tensor([1.0, 2.0], dtype=torch.float32)}
+    saved = save_weights(sd_init, out_path)
+    assert saved == out_path
+    assert not (tmp_path / "best.safetensors.tmp").exists()
+    assert torch.equal(st_torch.load_file(str(out_path))["w"], sd_init["w"])
+
+    def _boom_save_file(_tensors, path_str):
+        Path(path_str).write_bytes(b"partial-corrupt")
+        raise RuntimeError("simulated disk error")
+
+    monkeypatch.setattr(st_torch, "save_file", _boom_save_file)
+    with pytest.raises(RuntimeError, match="simulated disk error"):
+        save_weights({"w": torch.tensor([9.0, 9.0], dtype=torch.float32)}, out_path)
+
+    assert not (tmp_path / "best.safetensors.tmp").exists()
+    assert torch.equal(st_torch.load_file(str(out_path))["w"], sd_init["w"])

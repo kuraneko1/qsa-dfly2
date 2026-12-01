@@ -21,6 +21,7 @@ and a greedy-chain validation metric (``greedy_tau``) used for best-checkpoint s
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -503,8 +504,11 @@ class StratifiedTokenStream:
                 buf_msk = buf_msk[self.seq_len :]
                 buf_doc = buf_doc[self.seq_len :]
 
-    def next_seq(self, domain: str) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        item = self.queues[domain].get()
+    def next_seq(self, domain: str, timeout: float = 120.0) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        try:
+            item = self.queues[domain].get(timeout=timeout)
+        except queue.Empty as exc:
+            raise TimeoutError(f"Data stream timed out after {timeout:.0f}s for domain '{domain}'") from exc
         if isinstance(item, BaseException):
             raise item
         return item
@@ -547,6 +551,28 @@ def build_optimizer_param_groups(model: torch.nn.Module, weight_decay: float = 0
     if no_decay:
         groups.append({"params": no_decay, "weight_decay": 0.0})
     return groups
+
+
+def _atomic_torch_save(obj, path: Path) -> None:
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def build_resume_fingerprint(args: argparse.Namespace) -> dict:
+    """Configuration fingerprint stored in resume_state.pt so A/B flag changes cannot silently resume stale state."""
+    return {
+        "data_mix": str(args.data_mix),
+        "loss_mode": str(args.loss_mode),
+        "dpace_target": str(args.dpace_target),
+        "teacher_top_k": int(args.teacher_top_k),
+        "teacher_top_p": float(args.teacher_top_p),
+        "ja_nothink_weight": float(args.ja_nothink_weight),
+        "select_metric": str(args.select_metric),
+        "reinit_mtp_fusion": bool(args.reinit_mtp_fusion),
+        "seq_len": int(args.seq_len),
+        "weight_decay": float(args.weight_decay),
+    }
 
 
 def _load_mtp_fusion_from_hf(model, lm, model_id: str) -> dict[str, torch.Tensor] | None:
@@ -649,6 +675,7 @@ def train_online(args: argparse.Namespace) -> None:
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     run_id = (args.run_id or "").strip() or f"{args.out_dir.name}-{int(time.time())}"
 
     out_dir: Path = args.out_dir
@@ -708,6 +735,7 @@ def train_online(args: argparse.Namespace) -> None:
         "eval_draft_vocab": str(args.eval_draft_vocab) if args.eval_draft_vocab else None,
         "fp8_teacher": args.fp8_teacher,
         "fp8_teacher_granularity": args.fp8_teacher_granularity,
+        "fp8_teacher_granularity_used": "none",
         "fp8_drafter": args.fp8_drafter,
         "reinit_mtp_fusion": args.reinit_mtp_fusion,
         "compile": args.compile,
@@ -715,9 +743,11 @@ def train_online(args: argparse.Namespace) -> None:
         "lr": args.lr,
         "weight_decay": args.weight_decay,
         "warmup_steps": args.warmup_steps,
+        "max_wall_min": args.max_wall_min,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    (out_dir / "run_meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    meta_path = out_dir / "run_meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # 1. Load Frozen 27B Teacher
     from transformers import AutoModelForImageTextToText, AutoTokenizer
@@ -768,7 +798,13 @@ def train_online(args: argparse.Namespace) -> None:
 
     if args.fp8_teacher and device.type == "cuda":
         ok = maybe_enable_fp8_teacher(lm, granularity=args.fp8_teacher_granularity)
-        print(f"[online-v2] FP8 Teacher enabled: {ok} (vram={torch.cuda.memory_allocated()/(1024**3):.1f}GB)", flush=True)
+        meta["fp8_teacher_granularity_used"] = getattr(lm, "_fp8_teacher_granularity_used", "none")
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(
+            f"[online-v2] FP8 Teacher enabled: {ok} (used={meta['fp8_teacher_granularity_used']}, "
+            f"vram={torch.cuda.memory_allocated()/(1024**3):.1f}GB)",
+            flush=True,
+        )
 
     # 2. Initialize 3-layer Drafter
     raw_drafter = DFly2Drafter(cfg).to(device=device, dtype=dtype)
@@ -780,13 +816,16 @@ def train_online(args: argparse.Namespace) -> None:
             raise FileNotFoundError(f"FATAL: --init-weights file not found: {args.init_weights}")
         raw_drafter.load_state_dict(st_load(str(args.init_weights), device=str(device)), strict=True)
         print(f"[online-v2] Warm-started drafter from {args.init_weights}", flush=True)
-        if args.reinit_mtp_fusion and mtp_fusion is not None:
+        if args.reinit_mtp_fusion:
+            if mtp_fusion is None:
+                raise RuntimeError("--reinit-mtp-fusion requested but mtp.* fusion weights were not found in teacher checkpoint")
             raw_drafter.init_mtp_fusion_from_target(
                 mtp_fusion["pre_fc_norm_emb"],
                 mtp_fusion["pre_fc_norm_hid"],
                 mtp_fusion["fc"],
             )
-            print("[online-v2] Re-initialized inj_* from Teacher mtp.* fusion weights", flush=True)
+            raw_drafter.inj_gate.data.zero_()
+            print("[online-v2] Re-initialized inj_* from Teacher mtp.* fusion weights and reset inj_gate=0", flush=True)
 
     if args.fp8_drafter and device.type == "cuda":
         ok = maybe_enable_fp8_drafter(raw_drafter)
@@ -802,13 +841,18 @@ def train_online(args: argparse.Namespace) -> None:
         fused=(device.type == "cuda"),
     )
 
+    resume_fp = build_resume_fingerprint(args)
     start_step = max(0, int(args.start_step))
     best_tau = -1.0
+    best_step = 0
     total_teacher_tokens = 0
     total_draft_tokens = 0
     elapsed_offset = 0.0
     if args.resume is not None and args.resume.exists():
-        state = torch.load(args.resume, map_location=device)
+        state = torch.load(args.resume, map_location=device, weights_only=False)
+        saved_fp = state.get("config_fingerprint")
+        if saved_fp is not None and saved_fp != resume_fp:
+            raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={saved_fp} vs current={resume_fp}")
         raw_drafter.load_state_dict(state["model"])
         try:
             opt.load_state_dict(state["optimizer"])
@@ -816,10 +860,11 @@ def train_online(args: argparse.Namespace) -> None:
             print(f"[online-v2] warning skipping optimizer resume due to param-group mismatch ({e}); continuing with fresh AdamW state", flush=True)
         start_step = int(state.get("step", 0))
         best_tau = float(state.get("best_tau", -1.0))
+        best_step = int(state.get("best_step", 0))
         total_teacher_tokens = int(state.get("total_teacher_tokens", 0))
         total_draft_tokens = int(state.get("total_draft_tokens", 0))
         elapsed_offset = float(state.get("elapsed_sec", 0.0))
-        print(f"[online-v2] Resumed from {args.resume} at step {start_step} (best_tau={best_tau:.3f})", flush=True)
+        print(f"[online-v2] Resumed from {args.resume} at step {start_step} (best_tau={best_tau:.3f} @ step {best_step})", flush=True)
     if start_step > 0 and metrics_path.exists():
         try:
             for _line in metrics_path.read_text(encoding="utf-8").splitlines():
@@ -957,23 +1002,45 @@ def train_online(args: argparse.Namespace) -> None:
         print(f"[online-v2] greedy eval restricted to draft vocab {args.eval_draft_vocab} ({int(draft_vocab_mask.sum())} ids)", flush=True)
     val_per_dom = max(1, args.val_samples // len(DOMAINS))
     val_cache: dict[str, list[dict]] = {d: [] for d in DOMAINS}
-    print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs)...", flush=True)
+    val_tb = max(1, min(2, args.teacher_batch))
+    print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs, teacher_batch={val_tb})...", flush=True)
     for dom in DOMAINS:
-        for _ in range(val_per_dom):
+        seen_hashes: set[str] = set()
+        max_draws = val_per_dom * 4
+        draws = 0
+        warned_dup = False
+        dom_rows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        while len(dom_rows) < val_per_dom:
             seq_cpu, msk_cpu, doc_cpu = val_stream.next_seq(dom)
-            sample_gpu = run_teacher_on_gpu(seq_cpu)
-            val_cache[dom].append(
-                {
-                    "input_ids": sample_gpu["input_ids"].cpu().pin_memory(),
-                    "anchor_mask": msk_cpu.pin_memory(),
-                    "doc_id": doc_cpu.pin_memory(),
-                    "last_hidden": sample_gpu["last_hidden"].cpu().pin_memory(),
-                    "ks": [k.cpu().pin_memory() for k in sample_gpu["ks"]],
-                    "vs": [v.cpu().pin_memory() for v in sample_gpu["vs"]],
-                    "tops": [t.cpu().pin_memory() for t in sample_gpu["tops"]],
-                }
-            )
-            del sample_gpu
+            draws += 1
+            seq_h = hashlib.sha1(seq_cpu.numpy().tobytes()).hexdigest()
+            rem_need = val_per_dom - len(dom_rows)
+            if seq_h in seen_hashes:
+                if draws <= max_draws - rem_need:
+                    continue
+                if not warned_dup:
+                    print(f"[online-v2] warning: held-out '{dom}' yielded duplicate row after {draws} draws", flush=True)
+                    warned_dup = True
+            seen_hashes.add(seq_h)
+            dom_rows.append((seq_cpu, msk_cpu, doc_cpu))
+        dom_rows.sort(key=lambda r: int(r[0].shape[0]))
+        for vi in range(0, len(dom_rows), val_tb):
+            grp = dom_rows[vi : vi + val_tb]
+            samples_gpu = run_teacher_batch_on_gpu([r[0] for r in grp])
+            for sample_gpu, (_, msk_cpu, doc_cpu) in zip(samples_gpu, grp):
+                val_cache[dom].append(
+                    {
+                        "input_ids": sample_gpu["input_ids"].cpu().pin_memory(),
+                        "anchor_mask": msk_cpu.pin_memory(),
+                        "doc_id": doc_cpu.pin_memory(),
+                        "last_hidden": sample_gpu["last_hidden"].cpu().pin_memory(),
+                        "ks": [k.cpu().pin_memory() for k in sample_gpu["ks"]],
+                        "vs": [v.cpu().pin_memory() for v in sample_gpu["vs"]],
+                        "tops": [t.cpu().pin_memory() for t in sample_gpu["tops"]],
+                    }
+                )
+            sample_gpu = None
+            del samples_gpu
     if v2:
         val_stream.close()
     torch.cuda.empty_cache()
@@ -1027,6 +1094,7 @@ def train_online(args: argparse.Namespace) -> None:
         all_val_taus: list[float] = []
         all_vslots: list[list[float]] = []
         s_sum: dict[str, float] = {}
+        m_sum: dict[str, float] = {}
         s_slots = torch.zeros(cfg.gamma, dtype=torch.float64)
         g_sum: dict[str, float] = {}
         o_sum: dict[str, float] = {}
@@ -1064,16 +1132,17 @@ def train_online(args: argparse.Namespace) -> None:
                             v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
                     dh_v, th_v, tgt_v = forward_anchors(vs_gpu, v_anchors, is_eval=True)
                     vt, vslots = compute_slot_acceptance_metrics(dh_v, th_v, head_w, target_norm)
-                    st_v, sslots_v, _ = sampling_acceptance_metrics(
+                    st_v, sslots_v, _, smass_v = sampling_acceptance_metrics(
                         dh_v, th_v, head_w, target_norm, draft_vocab_mask,
                         temperature=args.eval_temperature, top_k=args.eval_top_k, top_p=args.eval_top_p,
-                        chunk_blocks=args.chunk_blocks,
+                        chunk_blocks=args.chunk_blocks, return_shortlist_mass=True,
                     )
                     gt, gslots, gn, ot, cr = greedy_chain_metrics(
                         dh_v, th_v, head_w, tgt_v, target_norm, draft_vocab_mask,
                         chunk_blocks=args.chunk_blocks, return_oracle=True,
                     )
                     s_sum[dom] = s_sum.get(dom, 0.0) + st_v * gn
+                    m_sum[dom] = m_sum.get(dom, 0.0) + smass_v * gn
                     s_slots += torch.tensor(sslots_v, dtype=torch.float64) * gn
                     g_sum[dom] = g_sum.get(dom, 0.0) + gt * gn
                     o_sum[dom] = o_sum.get(dom, 0.0) + ot * gn
@@ -1091,6 +1160,7 @@ def train_online(args: argparse.Namespace) -> None:
         sampling_tau = sum(s_sum.values()) / g_total
         dom_sampling = {d: round(s_sum[d] / max(1, g_n[d]), 4) for d in s_sum}
         sampling_slots = [round(float(x) / g_total, 4) for x in s_slots]
+        shortlist_mass = sum(m_sum.values()) / g_total
         greedy_tau = sum(g_sum.values()) / g_total
         dom_greedy = {d: round(g_sum[d] / max(1, g_n[d]), 4) for d in g_sum}
         greedy_slots = [round(float(x) / g_total, 4) for x in g_slots]
@@ -1110,6 +1180,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "sampling_tau": round(sampling_tau, 4),
                 "domain_sampling_tau": dom_sampling,
                 "sampling_slot_acc": sampling_slots,
+                "shortlist_mass": round(shortlist_mass, 4),
                 "greedy_tau": round(greedy_tau, 4),
                 "domain_greedy_tau": dom_greedy,
                 "greedy_slot_acc": greedy_slots,
@@ -1131,8 +1202,8 @@ def train_online(args: argparse.Namespace) -> None:
         best_lbl = "baseline" if best_so_far is None else f"best={max(best_so_far, sel_val):.4f}"
         print(
             f"[eval {eval_step:05d}] sampling_tau={sampling_tau:.4f} "
-            f"(T={args.eval_temperature} k={args.eval_top_k} p={args.eval_top_p}, {best_lbl}) "
-            f"slots={sampling_slots} | "
+            f"(T={args.eval_temperature} k={args.eval_top_k} p={args.eval_top_p}, {best_lbl}, "
+            f"v48k_mass={shortlist_mass:.4f}) slots={sampling_slots} | "
             + " ".join(f"{k}={v:.3f}" for k, v in dom_sampling.items())
             + f" || greedy_tau={greedy_tau:.4f} (oracle={oracle_greedy_tau:.4f}) raw_val_tau={val_tau:.4f}",
             flush=True,
@@ -1147,20 +1218,44 @@ def train_online(args: argparse.Namespace) -> None:
     last_loss = float("nan")
     last_tau, last_slots = 1.0, [0.0] * cfg.gamma
     last_dom_train_tau: dict[str, float] = {}
+    best_path = out_dir / "best.safetensors"
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
 
     try:
-        # Step 0 baseline validation (warm-start reference)
+        # Step 0 baseline validation (warm-start reference + save baseline weights as best)
         if start_step == 0 and args.eval_every > 0:
             v0, dom_v0, _ = run_validation(0, best_so_far=None)
             best_tau = v0
+            best_step = 0
+            best_path = save_weights(raw_drafter.state_dict(), best_path)
+            write_manifest(
+                out_dir,
+                cfg,
+                {
+                    "run_id": run_id,
+                    "completed_step": completed_step,
+                    "last_step": completed_step,
+                    "best_step": best_step,
+                    "last_loss": last_loss,
+                    "best_tau": best_tau,
+                    "domain_val_tau": dom_v0,
+                    "total_teacher_tokens": total_teacher_tokens,
+                    "total_draft_tokens": total_draft_tokens,
+                },
+                None,
+            )
+            print(f"[ckpt] saved step 0 baseline best.safetensors (best_tau={best_tau:.4f})", flush=True)
 
         for step in range(start_step + 1, args.steps + 1):
             if stop_flag.exists():
                 stopped_by_flag = True
                 print(f"[STOP] Graceful stop requested before step {step}.", flush=True)
+                break
+            if args.max_wall_min > 0.0 and (time.time() - t0) >= args.max_wall_min * 60.0:
+                stopped_by_flag = True
+                print(f"[STOP] Reached --max-wall-min={args.max_wall_min:.1f}m budget before step {step}.", flush=True)
                 break
             st = time.time()
 
@@ -1286,6 +1381,7 @@ def train_online(args: argparse.Namespace) -> None:
                     d_ev_pairs.append((ev_d0, ev_d1))
                 else:
                     t_draft_sum += time.time() - _td0
+                sample_gpu = None
                 del samples_grp
 
             torch.nn.utils.clip_grad_norm_(raw_drafter.parameters(), 1.0)
@@ -1342,6 +1438,7 @@ def train_online(args: argparse.Namespace) -> None:
                 val_tau, dom_val_tau, _ = run_validation(step, best_so_far=best_tau)
                 if val_tau > best_tau:
                     best_tau = val_tau
+                    best_step = step
                     best_path = save_weights(raw_drafter.state_dict(), out_dir / "best.safetensors")
                     write_manifest(
                         out_dir,
@@ -1350,6 +1447,7 @@ def train_online(args: argparse.Namespace) -> None:
                             "run_id": run_id,
                             "completed_step": completed_step,
                             "last_step": completed_step,
+                            "best_step": best_step,
                             "last_loss": last_loss,
                             "best_tau": best_tau,
                             "domain_val_tau": dom_val_tau,
@@ -1358,23 +1456,27 @@ def train_online(args: argparse.Namespace) -> None:
                         },
                         None,
                     )
+                    print(f"[ckpt] saved step {step} best.safetensors (best_tau={best_tau:.4f})", flush=True)
                     mirror_file(best_path, None)
                     if gdrive_uploader is not None:
                         gdrive_uploader.submit([(best_path, "best.safetensors"), (out_dir / "manifest.json", "manifest.json")])
 
             if args.save_every > 0 and step % args.save_every == 0:
-                torch.save(
+                _atomic_torch_save(
                     {
                         "model": raw_drafter.state_dict(),
                         "optimizer": opt.state_dict(),
                         "step": step,
                         "best_tau": best_tau,
+                        "best_step": best_step,
+                        "config_fingerprint": resume_fp,
                         "total_teacher_tokens": total_teacher_tokens,
                         "total_draft_tokens": total_draft_tokens,
                         "elapsed_sec": elapsed_offset + (time.time() - t0),
                     },
                     ckpt_dir / "resume_state.pt",
                 )
+                print(f"[ckpt] saved step {step} resume_state.pt", flush=True)
     except BaseException:
         failed = True
         raise
@@ -1382,19 +1484,21 @@ def train_online(args: argparse.Namespace) -> None:
         stream.close()
         final_path = save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors")
         if stopped_by_flag and completed_step > start_step:
-            torch.save(
+            _atomic_torch_save(
                 {
                     "model": raw_drafter.state_dict(),
                     "optimizer": opt.state_dict(),
                     "step": completed_step,
                     "best_tau": best_tau,
+                    "best_step": best_step,
+                    "config_fingerprint": resume_fp,
                     "total_teacher_tokens": total_teacher_tokens,
                     "total_draft_tokens": total_draft_tokens,
                     "elapsed_sec": elapsed_offset + (time.time() - t0),
                 },
                 ckpt_dir / "resume_state.pt",
             )
-        # Ensure best.safetensors exists if we completed without beating baseline
+        # Ensure best.safetensors exists only if no baseline/eval best was saved yet
         best_path = out_dir / "best.safetensors"
         if not failed and not stopped_by_flag and completed_step >= args.steps and not best_path.exists():
             best_path = save_weights(raw_drafter.state_dict(), best_path)
@@ -1406,6 +1510,9 @@ def train_online(args: argparse.Namespace) -> None:
         else:
             final_phase = "done"
 
+        if gdrive_uploader is not None:
+            gdrive_uploader.wait_idle()
+
         write_manifest(
             out_dir,
             cfg,
@@ -1414,6 +1521,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "status": final_phase,
                 "completed_step": completed_step,
                 "last_step": completed_step,
+                "best_step": best_step,
                 "last_loss": last_loss,
                 "best_tau": best_tau,
                 "total_teacher_tokens": total_teacher_tokens,
@@ -1421,8 +1529,6 @@ def train_online(args: argparse.Namespace) -> None:
             },
             None,
         )
-        if gdrive_uploader is not None:
-            gdrive_uploader.wait_idle()
         if args.gdrive_dest and final_phase == "done":
             ok_b = rclone_upload_file(best_path, args.gdrive_dest)
             ok_m = rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest)
@@ -1438,15 +1544,18 @@ def train_online(args: argparse.Namespace) -> None:
                 "step": completed_step,
                 "total_steps": args.steps,
                 "best_tau": round(best_tau, 4),
+                "best_step": best_step,
                 "elapsed_sec": round(elapsed_offset + (time.time() - t0), 2),
             },
             None,
         )
         print(
             f"[online-v2] {final_phase.upper()} at step {completed_step}/{args.steps} "
-            f"(run_id={run_id}, best_tau={best_tau:.4f}, seen={total_teacher_tokens/1e6:.2f}M tok)",
+            f"(run_id={run_id}, best_tau={best_tau:.4f} @ step {best_step}, seen={total_teacher_tokens/1e6:.2f}M tok)",
             flush=True,
         )
+        if final_phase == "upload_failed":
+            raise RuntimeError("Final Google Drive upload failed!")
 
 
 def main() -> None:
@@ -1508,6 +1617,8 @@ def main() -> None:
     p.add_argument("--fp8-drafter", action="store_true")
     p.add_argument("--reinit-mtp-fusion", action="store_true",
                    help="with --init-weights, overwrite inj_* weights from Teacher mtp.* fusion weights")
+    p.add_argument("--max-wall-min", type=float, default=0.0,
+                   help="optional wall-clock budget in minutes; stops cleanly and saves resume_state.pt when exceeded (0=off)")
     p.add_argument("--compile", action="store_true")
     args = p.parse_args()
     train_online(args)

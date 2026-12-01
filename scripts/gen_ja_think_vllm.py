@@ -494,16 +494,28 @@ def main() -> None:
             item = remaining_pool[pending_idx]
             pending_idx += 1
             msgs = [{"role": "user", "content": item["prompt"]}]
+            is_think = (args.mode == "think")
             try:
-                p_str = tokenizer.apply_chat_template(
-                    msgs, tokenize=False, add_generation_prompt=True, enable_thinking=(args.mode == "think")
-                )
+                if is_think:
+                    p_str = tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=True,
+                        enable_thinking=True, reasoning_effort="xhigh",
+                    )
+                else:
+                    p_str = tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False,
+                    )
             except TypeError as exc:
-                if args.mode == "nothink":
+                if not is_think:
                     raise RuntimeError(
                         "Tokenizer apply_chat_template does not support enable_thinking=False for --mode nothink"
                     ) from exc
-                p_str = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+                try:
+                    p_str = tokenizer.apply_chat_template(
+                        msgs, tokenize=False, add_generation_prompt=True, enable_thinking=True,
+                    )
+                except TypeError:
+                    p_str = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
             is_greedy = rng_s.random() < args.greedy_ratio
             sp = sp_greedy if is_greedy else sp_sample
             req_id = f"req_{pending_idx}_{item['id']}"
@@ -592,7 +604,10 @@ def main() -> None:
             "source": item["source"],
             "model": args.model_id,
             "mode": args.mode,
+            "reasoning_effort": "xhigh" if args.mode == "think" else "none",
             "temperature": temp,
+            "top_p": args.top_p,
+            "top_k": args.top_k,
             "finish_reason": finish_reason,
             "has_think_close": has_think_close,
             "tail_compress_ratio": ratio,
