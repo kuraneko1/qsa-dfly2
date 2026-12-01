@@ -113,15 +113,35 @@ def verify_gdrive_access(gdrive_dest: str) -> None:
     print(f"[gdrive-preflight] OK: verified write access to {gdrive_dest}", flush=True)
 
 
-def rclone_upload_file(src: Path, gdrive_dest: str, remote_name: str | None = None) -> bool:
+def rclone_upload_file(
+    src: Path,
+    gdrive_dest: str,
+    remote_name: str | None = None,
+    timeout_sec: float = 300.0,
+) -> bool:
     import subprocess
     if not src.exists():
         return False
     dst_name = remote_name or src.name
-    r = subprocess.run(
-        ["rclone", "copyto", "--drive-chunk-size=128M", str(src), f"{gdrive_dest}/{dst_name}"],
-        capture_output=True, text=True,
-    )
+    try:
+        r = subprocess.run(
+            [
+                "rclone",
+                "copyto",
+                "--drive-chunk-size=128M",
+                "--timeout=60s",
+                "--contimeout=30s",
+                "--retries=2",
+                str(src),
+                f"{gdrive_dest}/{dst_name}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"[gdrive] warning: upload {dst_name} timed out after {timeout_sec:.0f}s", flush=True)
+        return False
     if r.returncode == 0:
         print(f"[gdrive] uploaded {dst_name} -> {gdrive_dest}/{dst_name}", flush=True)
         return True
@@ -137,9 +157,10 @@ class AsyncGDriveUploader:
         self.stage_dir = stage_dir
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._pending: list[tuple[Path, str]] | None = None
+        self._pending: tuple[list[tuple[Path, str]], int | None] | None = None
+        self.last_uploaded_best_step: int | None = None
 
-    def submit(self, files: list[tuple[Path, str]]) -> None:
+    def submit(self, files: list[tuple[Path, str]], best_step_tag: int | None = None) -> None:
         import shutil
         if not self.gdrive_dest:
             return
@@ -154,7 +175,7 @@ class AsyncGDriveUploader:
         if not staged:
             return
         with self._lock:
-            self._pending = staged
+            self._pending = (staged, best_step_tag)
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, daemon=True)
                 self._thread.start()
@@ -162,13 +183,16 @@ class AsyncGDriveUploader:
     def _run(self) -> None:
         while True:
             with self._lock:
-                batch = self._pending
+                item = self._pending
                 self._pending = None
-            if not batch:
+            if not item:
                 return
+            batch, best_step_tag = item
             for local_path, remote_name in batch:
                 try:
-                    rclone_upload_file(local_path, self.gdrive_dest, remote_name=remote_name)
+                    ok = rclone_upload_file(local_path, self.gdrive_dest, remote_name=remote_name)
+                    if ok and remote_name == "best.safetensors" and best_step_tag is not None:
+                        self.last_uploaded_best_step = best_step_tag
                 finally:
                     try:
                         local_path.unlink(missing_ok=True)
@@ -1468,7 +1492,10 @@ def train_online(args: argparse.Namespace) -> None:
                     print(f"[ckpt] saved step {step} best.safetensors (best_tau={best_tau:.4f})", flush=True)
                     mirror_file(best_path, None)
                     if gdrive_uploader is not None:
-                        gdrive_uploader.submit([(best_path, "best.safetensors"), (out_dir / "manifest.json", "manifest.json")])
+                        gdrive_uploader.submit(
+                            [(best_path, "best.safetensors"), (out_dir / "manifest.json", "manifest.json")],
+                            best_step_tag=best_step,
+                        )
 
             if args.save_every > 0 and step % args.save_every == 0:
                 _atomic_torch_save(
@@ -1539,8 +1566,17 @@ def train_online(args: argparse.Namespace) -> None:
             None,
         )
         if args.gdrive_dest and final_phase == "done":
-            ok_b = rclone_upload_file(best_path, args.gdrive_dest)
-            ok_m = rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest)
+            already_up = (
+                gdrive_uploader is not None
+                and gdrive_uploader.last_uploaded_best_step == best_step
+            )
+            ok_b = True if already_up else rclone_upload_file(best_path, args.gdrive_dest)
+            if already_up:
+                print(
+                    f"[gdrive] best.safetensors (step {best_step}) already uploaded; uploading final manifest.json only",
+                    flush=True,
+                )
+            ok_m = rclone_upload_file(out_dir / "manifest.json", args.gdrive_dest, timeout_sec=120.0)
             if not (ok_b and ok_m):
                 final_phase = "upload_failed"
                 print("[online-v2] ERROR: final Google Drive upload failed; refusing to emit phase=done!", flush=True)

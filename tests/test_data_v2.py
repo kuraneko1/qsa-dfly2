@@ -26,10 +26,12 @@ from qsa_dfly2.fast_ops import (  # noqa: E402
 from qsa_dfly2.model import DFly2Config, DFly2Drafter, _gqa_sdpa  # noqa: E402
 from train_dfly2 import save_weights, write_manifest  # noqa: E402
 from train_dfly2_online import (  # noqa: E402
+    AsyncGDriveUploader,
     StratifiedTokenStream,
     build_optimizer_param_groups,
     build_resume_fingerprint,
     domain_chunk_divisor,
+    rclone_upload_file,
     sort_domains_by_length,
 )
 
@@ -651,3 +653,33 @@ def test_build_quant_config_disables_inductor_mutation():
 
     cfg_legacy = _build_quant_config(_WithoutInductorFlag, granularity="per_tensor")
     assert cfg_legacy.granularity == "per_tensor"
+
+
+def test_rclone_upload_timeout_and_uploader_tracks_best_step(tmp_path, monkeypatch):
+    import subprocess
+    import train_dfly2_online as tdo
+
+    src = tmp_path / "best.safetensors"
+    src.write_bytes(b"ok")
+
+    def _timeout_run(*args, **kwargs):
+        assert kwargs.get("timeout") == 12.0
+        raise subprocess.TimeoutExpired(cmd="rclone", timeout=12.0)
+
+    monkeypatch.setattr(subprocess, "run", _timeout_run)
+    assert rclone_upload_file(src, "gdrive:dummy", timeout_sec=12.0) is False
+
+    seen = []
+
+    def _fake_upload(local_path, gdrive_dest, remote_name=None, timeout_sec=300.0):
+        seen.append((Path(local_path).name, gdrive_dest, remote_name))
+        return True
+
+    monkeypatch.setattr(tdo, "rclone_upload_file", _fake_upload)
+    uploader = AsyncGDriveUploader("gdrive:dummy", tmp_path / ".gdrive_stage")
+    man = tmp_path / "manifest.json"
+    man.write_text("{}", encoding="utf-8")
+    uploader.submit([(src, "best.safetensors"), (man, "manifest.json")], best_step_tag=250)
+    uploader.wait_idle()
+    assert uploader.last_uploaded_best_step == 250
+    assert [x[2] for x in seen] == ["best.safetensors", "manifest.json"]

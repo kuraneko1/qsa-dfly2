@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import subprocess
@@ -150,6 +151,19 @@ def _summarize_run_result(
     return result
 
 
+DEFAULT_WARM_START_GDRIVE = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors"
+
+
+def _resolve_warm_start_path(warm_dir: Path, warm_start_gdrive: str) -> tuple[Path, bool]:
+    """Resolve Volume or remote warm-start path without colliding with cached Phase 4 weights."""
+    if warm_start_gdrive.startswith("/vol/"):
+        return Path(warm_start_gdrive), False
+    if warm_start_gdrive == DEFAULT_WARM_START_GDRIVE:
+        return warm_dir / "best.safetensors", True
+    key = hashlib.sha1(warm_start_gdrive.encode("utf-8")).hexdigest()[:12]
+    return warm_dir / f"warm_{key}.safetensors", True
+
+
 def _execute_train(
     run_id: str = "dfly2-p5",
     steps: int = 1500,
@@ -222,16 +236,22 @@ def _execute_train(
 
         warm_path = warm_dir / "best.safetensors"
         resume_ckpt = out_dir / "checkpoints" / "resume_state.pt"
-        if not no_warm_start and not resume_ckpt.exists() and not warm_path.exists():
+        if not no_warm_start and not resume_ckpt.exists():
             if not warm_start_gdrive:
-                raise FileNotFoundError("No /vol/warmstart/best.safetensors and warm_start_gdrive is empty")
-            if not os.environ.get("RCLONE_CONFIG"):
-                raise RuntimeError("RCLONE_CONF_B64 missing; cannot pull warm_start_gdrive")
-            print(f"[modal] downloading warm start -> {warm_path}", flush=True)
-            tmp_warm = warm_path.with_suffix(".safetensors.tmp")
-            subprocess.run(["rclone", "copyto", warm_start_gdrive, str(tmp_warm)], check=True)
-            os.replace(tmp_warm, warm_path)
-            vol.commit()
+                if not warm_path.exists():
+                    raise FileNotFoundError("No /vol/warmstart/best.safetensors and warm_start_gdrive is empty")
+            else:
+                warm_path, needs_rclone = _resolve_warm_start_path(warm_dir, warm_start_gdrive)
+                if not warm_path.exists():
+                    if not needs_rclone:
+                        raise FileNotFoundError(f"Volume warm-start file not found: {warm_path}")
+                    if not os.environ.get("RCLONE_CONFIG"):
+                        raise RuntimeError("RCLONE_CONF_B64 missing; cannot pull warm_start_gdrive")
+                    print(f"[modal] downloading warm start -> {warm_path}", flush=True)
+                    tmp_warm = warm_path.with_suffix(".safetensors.tmp")
+                    subprocess.run(["rclone", "copyto", warm_start_gdrive, str(tmp_warm)], check=True)
+                    os.replace(tmp_warm, warm_path)
+                    vol.commit()
 
         cmd = [
             sys.executable,
@@ -384,10 +404,10 @@ def _resolve_params(
 
 
 def _print_dry_run(cfg: dict, smoke: bool) -> None:
-    est_hours = (cfg["steps"] * 12.7) / 3600.0
+    est_hours = (cfg["steps"] * 7.0) / 3600.0
     est_usd = est_hours * EST_TOTAL_USD_PER_HR
     timeout_min = 45 if smoke else 360
-    compile_note = " + ~$0.46 cold compile (~8m)" if cfg["steps"] <= 50 else " (incl. ~8m compile)"
+    compile_note = " + ~$0.12 warm compile (~2m)" if cfg["steps"] <= 50 else " (incl. ~2m compile)"
     print("=== Modal Phase 5 RTX-PRO-6000 Dry-Run Config ===")
     print(f"APP / VOLUME      : {APP_NAME} / {VOLUME_NAME} -> /vol")
     print(f"GPU / CONTAINER   : RTX-PRO-6000 + 4vCPU + 32GiB (~${EST_TOTAL_USD_PER_HR:.2f}/hr = ${RTX_PRO_6000_GPU_USD_PER_HR:.2f} GPU + ${CONTAINER_OVERHEAD_USD_PER_HR:.2f} CPU/RAM)")
