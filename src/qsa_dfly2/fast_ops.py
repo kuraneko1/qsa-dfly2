@@ -82,6 +82,48 @@ def _dpace_reference(
     raise ValueError(f"unknown dpace_target: {dpace_target}")
 
 
+def _filtered_sampling_probs(
+    logits: torch.Tensor,
+    temperature: float = 1.0,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    vocab_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Apply temperature, optional vocab mask, top-k, and nucleus (top-p) filtering.
+
+    Returns `(indices, probs)` where `indices` is `[..., k]` when `0 < top_k < V` (sparse fast path)
+    or `(None, dense_probs)` otherwise.
+    """
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
+    if not (0.0 < top_p <= 1.0):
+        raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+    x = logits.float()
+    if temperature != 1.0:
+        x = x / temperature
+    if vocab_mask is not None:
+        x = x.masked_fill(~vocab_mask.to(x.device), float("-inf"))
+    vocab_sz = x.shape[-1]
+    if 0 < top_k < vocab_sz:
+        vals, idx = torch.topk(x, k=top_k, dim=-1)
+        probs = F.softmax(vals, dim=-1)
+        if top_p < 1.0:
+            cum = torch.cumsum(probs, dim=-1)
+            keep = (cum - probs) < top_p
+            probs = torch.where(keep, probs, torch.zeros_like(probs))
+            probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        return idx, probs
+    probs = F.softmax(x, dim=-1)
+    if top_p < 1.0:
+        s_probs, s_idx = torch.sort(probs, dim=-1, descending=True)
+        cum = torch.cumsum(s_probs, dim=-1)
+        keep = (cum - s_probs) < top_p
+        s_probs = torch.where(keep, s_probs, torch.zeros_like(s_probs))
+        s_probs = s_probs / s_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        probs = torch.zeros_like(probs).scatter(-1, s_idx, s_probs)
+    return None, probs
+
+
 def _lk_dpace_from_logits_lean(
     d_logits: torch.Tensor,
     t_logits: torch.Tensor,
@@ -90,6 +132,8 @@ def _lk_dpace_from_logits_lean(
     dpace_target: str = "data",
     argmax_ce_weight: float = 0.0,
     teacher_temp: float = 1.0,
+    teacher_top_k: int = 0,
+    teacher_top_p: float = 1.0,
 ) -> torch.Tensor:
     """Exact full-vocab DFly2 Eq. (12) LK + D-PACE loss."""
     if teacher_temp <= 0.0:
@@ -97,15 +141,28 @@ def _lk_dpace_from_logits_lean(
     log_q = F.log_softmax(d_logits.float(), dim=-1)
     q = log_q.exp()
     with torch.no_grad():
-        t_f32 = t_logits.float()
-        if teacher_temp != 1.0:
-            t_f32 = t_f32 / teacher_temp
-        log_p = F.log_softmax(t_f32, dim=-1)
-        p = log_p.exp()
+        if teacher_top_k > 0 or teacher_top_p < 1.0:
+            t_idx_f, p_top = _filtered_sampling_probs(
+                t_logits, temperature=teacher_temp, top_k=teacher_top_k, top_p=teacher_top_p,
+            )
+            if t_idx_f is not None:
+                p = torch.zeros_like(t_logits.float()).scatter(-1, t_idx_f, p_top)
+            else:
+                p = p_top
+            log_p = None
+        else:
+            t_f32 = t_logits.float()
+            if teacher_temp != 1.0:
+                t_f32 = t_f32 / teacher_temp
+            log_p = F.log_softmax(t_f32, dim=-1)
+            p = log_p.exp()
 
     overlap = torch.minimum(p, q).sum(dim=-1)
     tv = 1.0 - overlap
-    kl = (p * (log_p - log_q)).sum(dim=-1)
+    if log_p is not None:
+        kl = (p * (log_p - log_q)).sum(dim=-1)
+    else:
+        kl = torch.where(p > 0, p * (torch.log(p.clamp_min(1e-12)) - log_q), torch.zeros_like(p)).sum(dim=-1)
 
     accept = overlap.detach().float().clamp(0.0, 1.0)
     kl_w = torch.exp(-3.0 * accept)
@@ -136,6 +193,8 @@ def _topk_dpace_from_logits(
     dpace_target: str = "data",
     argmax_ce_weight: float = 0.0,
     teacher_temp: float = 1.0,
+    teacher_top_k: int = 0,
+    teacher_top_p: float = 1.0,
 ) -> torch.Tensor:
     """Tail-aware Top-K Teacher LK + D-PACE loss (exact full-vocab logZ + residual tail bucket).
 
@@ -144,16 +203,31 @@ def _topk_dpace_from_logits(
     """
     if teacher_temp <= 0.0:
         raise ValueError(f"teacher_temp must be > 0, got {teacher_temp}")
+    use_nucleus = (teacher_top_k > 0) or (teacher_top_p < 1.0)
     with torch.no_grad():
         t_f32 = t_logits.float()
         if teacher_temp != 1.0:
             t_f32 = t_f32 / teacher_temp
-        lse_t = torch.logsumexp(t_f32, dim=-1, keepdim=True)
-        k_eff = min(topk, t_f32.shape[-1])
-        t_vals, t_idx = torch.topk(t_f32, k=k_eff, dim=-1)
-        log_p_k = t_vals - lse_t
-        p_k = log_p_k.exp()
-        p_tail = (1.0 - p_k.sum(dim=-1)).clamp_min(0.0)
+        if use_nucleus:
+            if not (0.0 < teacher_top_p <= 1.0):
+                raise ValueError(f"teacher_top_p must be in (0, 1], got {teacher_top_p}")
+            k_eff = min(teacher_top_k, t_f32.shape[-1]) if teacher_top_k > 0 else min(topk, t_f32.shape[-1])
+            t_vals, t_idx = torch.topk(t_f32, k=k_eff, dim=-1)
+            p_k = F.softmax(t_vals, dim=-1)
+            if teacher_top_p < 1.0:
+                cum = torch.cumsum(p_k, dim=-1)
+                keep = (cum - p_k) < teacher_top_p
+                p_k = torch.where(keep, p_k, torch.zeros_like(p_k))
+                p_k = p_k / p_k.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            log_p_k = torch.where(p_k > 0, torch.log(p_k.clamp_min(1e-12)), torch.zeros_like(p_k))
+            p_tail = torch.zeros_like(p_k[..., 0])
+        else:
+            lse_t = torch.logsumexp(t_f32, dim=-1, keepdim=True)
+            k_eff = min(topk, t_f32.shape[-1])
+            t_vals, t_idx = torch.topk(t_f32, k=k_eff, dim=-1)
+            log_p_k = t_vals - lse_t
+            p_k = log_p_k.exp()
+            p_tail = (1.0 - p_k.sum(dim=-1)).clamp_min(0.0)
 
     d_f32 = d_logits.float()
     lse_d = torch.logsumexp(d_f32, dim=-1, keepdim=True)
@@ -164,14 +238,18 @@ def _topk_dpace_from_logits(
     overlap = torch.minimum(p_k, q_k).sum(dim=-1) + torch.minimum(p_tail, q_tail)
     tv = (1.0 - overlap).clamp_min(0.0)
 
-    kl_top = (p_k * (log_p_k - log_q_k)).sum(dim=-1)
-    eps = 1e-12
-    kl_tail = torch.where(
-        p_tail > eps,
-        p_tail * (torch.log(p_tail.clamp_min(eps)) - torch.log(q_tail.clamp_min(eps))),
-        torch.zeros_like(p_tail),
-    )
-    kl = (kl_top + kl_tail).clamp_min(0.0)
+    if use_nucleus:
+        kl_top = torch.where(p_k > 0, p_k * (log_p_k - log_q_k), torch.zeros_like(p_k)).sum(dim=-1)
+        kl = kl_top.clamp_min(0.0)
+    else:
+        kl_top = (p_k * (log_p_k - log_q_k)).sum(dim=-1)
+        eps = 1e-12
+        kl_tail = torch.where(
+            p_tail > eps,
+            p_tail * (torch.log(p_tail.clamp_min(eps)) - torch.log(q_tail.clamp_min(eps))),
+            torch.zeros_like(p_tail),
+        )
+        kl = (kl_top + kl_tail).clamp_min(0.0)
 
     accept = overlap.detach().float().clamp(0.0, 1.0)
     kl_w = torch.exp(-3.0 * accept)
@@ -205,6 +283,8 @@ def fast_chunked_lk_dpace_loss(
     dpace_target: str = "data",
     argmax_ce_weight: float = 0.0,
     teacher_temp: float = 1.0,
+    teacher_top_k: int = 0,
+    teacher_top_p: float = 1.0,
 ) -> torch.Tensor:
     """High-throughput chunked LK + D-PACE loss supporting exact and tail-aware topk modes."""
     n_blocks = draft_hidden.shape[0]
@@ -229,11 +309,13 @@ def fast_chunked_lk_dpace_loss(
             chunk_loss = _topk_dpace_from_logits(
                 d_logits, t_logits, target_ids=t_ids, topk=topk, dpace_alpha=dpace_alpha,
                 dpace_target=dpace_target, argmax_ce_weight=argmax_ce_weight, teacher_temp=teacher_temp,
+                teacher_top_k=teacher_top_k, teacher_top_p=teacher_top_p,
             )
         else:
             chunk_loss = _lk_dpace_from_logits_lean(
                 d_logits, t_logits, target_ids=t_ids, dpace_alpha=dpace_alpha,
                 dpace_target=dpace_target, argmax_ce_weight=argmax_ce_weight, teacher_temp=teacher_temp,
+                teacher_top_k=teacher_top_k, teacher_top_p=teacher_top_p,
             )
         total_loss = total_loss + chunk_loss * ((end - start) / n_blocks)
     return total_loss
@@ -304,6 +386,51 @@ def greedy_chain_metrics(
     if return_oracle:
         return tot_tau / n, slots_out, n_blocks, oracle_tot / n, cont_hits / max(1, cont_total)
     return tot_tau / n, slots_out, n_blocks
+
+
+@torch.no_grad()
+def sampling_acceptance_metrics(
+    draft_hidden: torch.Tensor,
+    teacher_hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    target_norm: nn.Module | None = None,
+    draft_vocab_mask: torch.Tensor | None = None,
+    temperature: float = 1.0,
+    top_k: int = 20,
+    top_p: float = 0.95,
+    chunk_blocks: int = 64,
+) -> tuple[float, list[float], int]:
+    """Speculative-sampling acceptance length under target & draft temperature/top-k/top-p filtering."""
+    n_blocks, gamma = draft_hidden.shape[0], draft_hidden.shape[1]
+    tot_tau = 0.0
+    slot_acc = torch.zeros(gamma, dtype=torch.float64, device=draft_hidden.device)
+    dmask = None if draft_vocab_mask is None else draft_vocab_mask.to(lm_head_weight.device)
+    for start in range(0, n_blocks, chunk_blocks):
+        end = min(n_blocks, start + chunk_blocks)
+        dh, th = draft_hidden[start:end], teacher_hidden[start:end]
+        if target_norm is not None:
+            dh, th = target_norm(dh), target_norm(th)
+        d_logits = F.linear(dh.to(lm_head_weight.dtype), lm_head_weight)
+        t_logits = F.linear(th.to(lm_head_weight.dtype), lm_head_weight)
+        t_idx, p_top = _filtered_sampling_probs(
+            t_logits, temperature=temperature, top_k=top_k, top_p=top_p, vocab_mask=None,
+        )
+        d_idx, q_top = _filtered_sampling_probs(
+            d_logits, temperature=temperature, top_k=top_k, top_p=top_p, vocab_mask=dmask,
+        )
+        if t_idx is not None and d_idx is not None:
+            match = t_idx.unsqueeze(-1) == d_idx.unsqueeze(-2)
+            q_at_t = (match.float() * q_top.unsqueeze(-2)).sum(dim=-1)
+            acc = torch.minimum(p_top, q_at_t).sum(dim=-1)
+        else:
+            p_full = p_top if t_idx is None else torch.zeros_like(t_logits.float()).scatter(-1, t_idx, p_top)
+            q_full = q_top if d_idx is None else torch.zeros_like(d_logits.float()).scatter(-1, d_idx, q_top)
+            acc = torch.minimum(p_full, q_full).sum(dim=-1)
+        acc_d = acc.double()
+        slot_acc += acc_d.sum(dim=0)
+        tot_tau += float((1.0 + torch.cumprod(acc_d, dim=-1).sum(dim=-1)).sum())
+    n = max(1, n_blocks)
+    return tot_tau / n, [round(float(x) / n, 4) for x in slot_acc], n_blocks
 
 
 def maybe_enable_fp8_teacher(model: nn.Module, granularity: str = "per_row") -> bool:

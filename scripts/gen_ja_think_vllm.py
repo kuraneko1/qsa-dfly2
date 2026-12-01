@@ -347,7 +347,10 @@ def main() -> None:
     p.add_argument("--max-num-batched-tokens", type=int, default=16384)
     p.add_argument("--queue-depth", type=int, default=256)
     p.add_argument("--kv-cache-dtype", type=str, default="fp8", choices=["fp8", "auto"])
-    p.add_argument("--greedy-ratio", type=float, default=0.15)
+    p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--top-p", type=float, default=0.95)
+    p.add_argument("--top-k", type=int, default=20)
+    p.add_argument("--greedy-ratio", type=float, default=0.0)
     p.add_argument("--mode", type=str, default="think", choices=["think", "nothink"])
     p.add_argument("--quantization", type=str, default="fp8", choices=["fp8", "none"])
     p.add_argument("--gpu-mem-util", type=float, default=0.93)
@@ -442,9 +445,9 @@ def main() -> None:
     stop_ids = [tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else None
     extra_sp = {"output_kind": _delta_kind} if use_delta else {}
     sp_sample = SamplingParams(
-        temperature=0.6,
-        top_p=0.95,
-        top_k=20,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
         max_tokens=args.max_tokens,
         stop_token_ids=stop_ids,
         **extra_sp,
@@ -688,6 +691,9 @@ def main() -> None:
         "max_model_len": args.max_model_len,
         "max_num_seqs": args.max_num_seqs,
         "max_num_batched_tokens": args.max_num_batched_tokens,
+        "temperature": args.temperature,
+        "top_p": args.top_p,
+        "top_k": args.top_k,
         "greedy_ratio": args.greedy_ratio,
         "loop_guard": "exact+zlib_soft",
         "filter": "none_save_all",

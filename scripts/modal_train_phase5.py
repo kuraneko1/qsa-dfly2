@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Modal RTX PRO 6000 (96GB Blackwell) runner for Phase 5 DFly2 online distillation.
+
+Aligned with real deployment sampling (Thinking ON, temperature=1.0, top_k=20, top_p=0.95)
+and persistent Modal Volume caching for HuggingFace weights, TorchInductor/Triton compile
+artifacts, and training checkpoints/logs.
+
+Usage:
+  # Local zero-cost dry-run config & credit estimate check:
+  /home/ryu/.local/share/uv/tools/modal/bin/python3 scripts/modal_train_phase5.py --smoke --dry-run
+  modal run scripts/modal_train_phase5.py --smoke --dry-run
+
+  # 20-step RTX PRO 6000 smoke verification (~$0.50-$0.80):
+  modal run scripts/modal_train_phase5.py --smoke
+
+  # Full 1500-step Phase 5 run (~$16):
+  modal run scripts/modal_train_phase5.py
+
+  # Nucleus-filtered distillation A/B test:
+  modal run scripts/modal_train_phase5.py --smoke --run-id dfly2-p5-nucleus --teacher-top-k 20 --teacher-top-p 0.95
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import modal
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+APP_NAME = "qsa-dfly2-phase5"
+VOLUME_NAME = "dfly2-phase5"
+RTX_PRO_6000_USD_PER_HR = 3.03
+
+app = modal.App(APP_NAME)
+vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
+
+
+def _build_runtime_secrets() -> list[modal.Secret]:
+    env_dict: dict[str, str] = {}
+    hf_tok = os.environ.get("HF_TOKEN", "").strip()
+    if not hf_tok:
+        tok_file = Path.home() / ".cache" / "huggingface" / "token"
+        if tok_file.is_file():
+            hf_tok = tok_file.read_text(encoding="utf-8").strip()
+    if hf_tok:
+        env_dict["HF_TOKEN"] = hf_tok
+
+    rc_file = Path.home() / ".config" / "rclone" / "rclone.conf"
+    if rc_file.is_file():
+        env_dict["RCLONE_CONF_B64"] = base64.b64encode(rc_file.read_bytes()).decode("ascii")
+
+    return [modal.Secret.from_dict(env_dict)] if env_dict else []
+
+
+RUNTIME_SECRETS = _build_runtime_secrets()
+
+image = (
+    modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu24.04", add_python="3.12")
+    .apt_install("git", "curl", "unzip")
+    .run_commands(
+        "curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rc.zip && "
+        "unzip -q /tmp/rc.zip -d /tmp/rc && "
+        "mv /tmp/rc/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && "
+        "chmod 0755 /usr/local/bin/rclone && rm -rf /tmp/rc /tmp/rc.zip"
+    )
+    .run_commands("pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu128")
+    .pip_install(
+        "transformers>=5.0",
+        "datasets",
+        "safetensors",
+        "huggingface_hub",
+        "torchao",
+        "flash-linear-attention",
+        "pyyaml",
+        "einops",
+        "pyarrow",
+        "hf_transfer",
+    )
+    .run_commands("pip install --no-cache-dir --only-binary=:all: causal-conv1d || true")
+    .add_local_dir(
+        str(REPO_ROOT / "src" / "qsa_dfly2"),
+        remote_path="/app/src/qsa_dfly2",
+        ignore=["**/__pycache__", "**/*.pyc"],
+    )
+    .add_local_dir(
+        str(REPO_ROOT / "scripts"),
+        remote_path="/app/scripts",
+        ignore=["**/__pycache__", "**/*.pyc"],
+    )
+    .add_local_dir(
+        str(REPO_ROOT / "configs" / "draft_vocab"),
+        remote_path="/app/configs/draft_vocab",
+    )
+)
+
+
+@app.function(
+    gpu="RTX-PRO-6000",
+    cpu=8,
+    memory=65536,
+    timeout=8 * 3600,
+    image=image,
+    volumes={"/vol": vol},
+    secrets=RUNTIME_SECRETS,
+)
+def run_train(
+    run_id: str = "dfly2-p5",
+    steps: int = 1500,
+    eval_every: int = 100,
+    save_every: int = 250,
+    val_samples: int = 32,
+    lr: float = 8e-5,
+    weight_decay: float = 0.01,
+    warmup_steps: int = 80,
+    teacher_batch: int = 2,
+    anchor_batch: int = 128,
+    loss_mode: str = "topk",
+    teacher_top_k: int = 0,
+    teacher_top_p: float = 1.0,
+    ja_nothink_weight: float = 0.0,
+    dpace_target: str = "overlap",
+    select_metric: str = "sampling_tau",
+    reinit_mtp_fusion: bool = False,
+    max_pos_offset: int = 0,
+    warm_start_gdrive: str = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors",
+    gdrive_dest: str = "",
+    no_warm_start: bool = False,
+) -> dict:
+    """Execute online DFly2 distillation on Modal RTX PRO 6000 with Volume caching."""
+    try:
+        cache_hf = Path("/vol/cache/huggingface")
+        cache_ind = Path("/vol/cache/torchinductor")
+        cache_tri = Path("/vol/cache/triton")
+        warm_dir = Path("/vol/warmstart")
+        out_dir = Path("/vol/runs") / run_id
+        for d in (cache_hf, cache_ind, cache_tri, warm_dir, out_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        os.environ["HF_HOME"] = str(cache_hf)
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(cache_ind)
+        os.environ["TRITON_CACHE_DIR"] = str(cache_tri)
+        os.environ["PYTHONPATH"] = "/app/src"
+        os.environ["PYTHONUNBUFFERED"] = "1"
+        os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+
+        b64_rc = os.environ.get("RCLONE_CONF_B64", "").strip()
+        if b64_rc:
+            rc_path = Path("/tmp/rclone.conf")
+            rc_path.write_bytes(base64.b64decode(b64_rc))
+            rc_path.chmod(0o600)
+            os.environ["RCLONE_CONFIG"] = str(rc_path)
+
+        warm_path = warm_dir / "best.safetensors"
+        resume_ckpt = out_dir / "checkpoints" / "resume_state.pt"
+        if not no_warm_start and not resume_ckpt.exists() and not warm_path.exists():
+            if not warm_start_gdrive:
+                raise FileNotFoundError("No /vol/warmstart/best.safetensors and warm_start_gdrive is empty")
+            if not os.environ.get("RCLONE_CONFIG"):
+                raise RuntimeError("RCLONE_CONF_B64 missing; cannot pull warm_start_gdrive")
+            print(f"[modal] downloading warm start -> {warm_path}", flush=True)
+            subprocess.run(["rclone", "copyto", warm_start_gdrive, str(warm_path)], check=True)
+            vol.commit()
+
+        cmd = [
+            sys.executable,
+            "/app/scripts/train_dfly2_online.py",
+            "--model-id", "higa2515/Qwen3.8-27B-QSA-BF16",
+            "--out-dir", str(out_dir),
+            "--run-id", run_id,
+            "--seq-len", "8192",
+            "--seq-buckets", "1024,2048,4096,8192,16384",
+            "--val-pct", "1.0",
+            "--max-pos-offset", str(max_pos_offset),
+            "--steps", str(steps),
+            "--anchors-per-seq", "1024",
+            "--anchor-batch", str(anchor_batch),
+            "--teacher-batch", str(teacher_batch),
+            "--chunk-blocks", "64",
+            "--loss-mode", loss_mode,
+            "--topk", "128",
+            "--dpace-target", dpace_target,
+            "--argmax-ce-weight", "0.0",
+            "--teacher-temp", "1.0",
+            "--teacher-top-k", str(teacher_top_k),
+            "--teacher-top-p", str(teacher_top_p),
+            "--domain-loss-balance", "equal",
+            "--ja-nothink-weight", str(ja_nothink_weight),
+            "--select-metric", select_metric,
+            "--eval-temperature", "1.0",
+            "--eval-top-k", "20",
+            "--eval-top-p", "0.95",
+            "--eval-draft-vocab", "/app/configs/draft_vocab/draft_vocab_48k_v2.txt",
+            "--fp8-teacher",
+            "--fp8-teacher-granularity", "per_row",
+            "--fp8-drafter",
+            "--lr", str(lr),
+            "--weight-decay", str(weight_decay),
+            "--warmup-steps", str(warmup_steps),
+            "--eval-every", str(eval_every),
+            "--save-every", str(save_every),
+            "--val-samples", str(val_samples),
+            "--seed", "5001",
+            "--data-mix", "v2",
+            "--compile",
+        ]
+        if resume_ckpt.exists():
+            cmd.extend(["--resume", str(resume_ckpt)])
+        elif not no_warm_start and warm_path.exists():
+            cmd.extend(["--init-weights", str(warm_path)])
+        if reinit_mtp_fusion:
+            cmd.append("--reinit-mtp-fusion")
+        if gdrive_dest:
+            cmd.extend(["--gdrive-dest", gdrive_dest])
+
+        log_path = out_dir / "train.log"
+        print(f"[modal] starting: {' '.join(cmd)}", flush=True)
+        with log_path.open("ab") as log_f:
+            proc = subprocess.Popen(
+                cmd,
+                cwd="/app",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                log_f.write(line.encode("utf-8", errors="replace"))
+                log_f.flush()
+            rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"train_dfly2_online.py exited with code {rc}")
+        return {"run_id": run_id, "steps": steps, "out_dir": str(out_dir), "status": "ok"}
+    finally:
+        vol.commit()
+
+
+def _resolve_params(
+    smoke: bool,
+    run_id: str,
+    steps: int,
+    eval_every: int,
+    save_every: int,
+    val_samples: int,
+) -> tuple[str, int, int, int, int]:
+    if smoke:
+        if run_id == "dfly2-p5":
+            run_id = "dfly2-p5-smoke"
+        if steps == 1500:
+            steps = 20
+        if eval_every == 100:
+            eval_every = 10
+        if save_every == 250:
+            save_every = 20
+        if val_samples == 32:
+            val_samples = 16
+    return run_id, steps, eval_every, save_every, val_samples
+
+
+def _print_dry_run(cfg: dict) -> None:
+    est_hours = (cfg["steps"] * 12.7) / 3600.0
+    est_usd = est_hours * RTX_PRO_6000_USD_PER_HR
+    compile_note = " + ~$0.40 cold compile (~8m)" if cfg["steps"] <= 50 else " (incl. ~8m compile)"
+    print("=== Modal Phase 5 RTX-PRO-6000 Dry-Run Config ===")
+    print(f"APP / VOLUME      : {APP_NAME} / {VOLUME_NAME} -> /vol")
+    print(f"GPU               : RTX-PRO-6000 (96GB Blackwell, ${RTX_PRO_6000_USD_PER_HR:.2f}/hr)")
+    print(f"RUN_ID / STEPS    : {cfg['run_id']} / {cfg['steps']} (eval_every={cfg['eval_every']}, save_every={cfg['save_every']}, val_samples={cfg['val_samples']})")
+    print(f"OPT / LR / WD     : lr={cfg['lr']}, wd={cfg['weight_decay']} (no_decay norms/bias/gates/mask), warmup={cfg['warmup_steps']}")
+    print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, 1024 anchors/seq")
+    print(f"DATA_MIX          : v2 (Thinking-ON, ja_nothink_weight={cfg['ja_nothink_weight']}, max_pos_offset={cfg['max_pos_offset']})")
+    print(f"LOSS / EVAL       : {cfg['loss_mode']} dpace_target={cfg['dpace_target']} t_topk={cfg['teacher_top_k']} t_topp={cfg['teacher_top_p']} | select={cfg['select_metric']} (T=1.0 k=20 p=0.95)")
+    print(f"WARM_START        : {'DISABLED' if cfg['no_warm_start'] else cfg['warm_start_gdrive']}")
+    print(f"GDRIVE_DEST       : {cfg['gdrive_dest'] or 'Modal Volume only (/vol/runs/' + cfg['run_id'] + ')'}")
+    print(f"SECRETS_DETECTED  : {', '.join(RUNTIME_SECRETS[0].env_dict.keys()) if RUNTIME_SECRETS and hasattr(RUNTIME_SECRETS[0], 'env_dict') else ('configured' if RUNTIME_SECRETS else 'none (HF_TOKEN needed for gated repos)')}")
+    print(f"EST_GPU_COST      : ~${est_usd:.2f}{compile_note}")
+
+
+@app.local_entrypoint()
+def main(
+    smoke: bool = False,
+    dry_run: bool = False,
+    run_id: str = "dfly2-p5",
+    steps: int = 1500,
+    eval_every: int = 100,
+    save_every: int = 250,
+    val_samples: int = 32,
+    lr: float = 8e-5,
+    weight_decay: float = 0.01,
+    warmup_steps: int = 80,
+    teacher_batch: int = 2,
+    anchor_batch: int = 128,
+    loss_mode: str = "topk",
+    teacher_top_k: int = 0,
+    teacher_top_p: float = 1.0,
+    ja_nothink_weight: float = 0.0,
+    dpace_target: str = "overlap",
+    select_metric: str = "sampling_tau",
+    reinit_mtp_fusion: bool = False,
+    max_pos_offset: int = 0,
+    warm_start_gdrive: str = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors",
+    gdrive_dest: str = "",
+    no_warm_start: bool = False,
+) -> None:
+    run_id, steps, eval_every, save_every, val_samples = _resolve_params(
+        smoke, run_id, steps, eval_every, save_every, val_samples,
+    )
+    cfg = dict(
+        run_id=run_id,
+        steps=steps,
+        eval_every=eval_every,
+        save_every=save_every,
+        val_samples=val_samples,
+        lr=lr,
+        weight_decay=weight_decay,
+        warmup_steps=warmup_steps,
+        teacher_batch=teacher_batch,
+        anchor_batch=anchor_batch,
+        loss_mode=loss_mode,
+        teacher_top_k=teacher_top_k,
+        teacher_top_p=teacher_top_p,
+        ja_nothink_weight=ja_nothink_weight,
+        dpace_target=dpace_target,
+        select_metric=select_metric,
+        reinit_mtp_fusion=reinit_mtp_fusion,
+        max_pos_offset=max_pos_offset,
+        warm_start_gdrive=warm_start_gdrive,
+        gdrive_dest=gdrive_dest,
+        no_warm_start=no_warm_start,
+    )
+    if dry_run:
+        _print_dry_run(cfg)
+        return
+    res = run_train.remote(**cfg)
+    print(f"[modal] finished: {res}")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Modal RTX PRO 6000 Phase 5 config inspector / dry-run helper")
+    ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--run-id", default="dfly2-p5")
+    ap.add_argument("--steps", type=int, default=1500)
+    ap.add_argument("--eval-every", type=int, default=100)
+    ap.add_argument("--save-every", type=int, default=250)
+    ap.add_argument("--val-samples", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=8e-5)
+    ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--warmup-steps", type=int, default=80)
+    ap.add_argument("--teacher-batch", type=int, default=2)
+    ap.add_argument("--anchor-batch", type=int, default=128)
+    ap.add_argument("--loss-mode", default="topk")
+    ap.add_argument("--teacher-top-k", type=int, default=0)
+    ap.add_argument("--teacher-top-p", type=float, default=1.0)
+    ap.add_argument("--ja-nothink-weight", type=float, default=0.0)
+    ap.add_argument("--dpace-target", default="overlap")
+    ap.add_argument("--select-metric", default="sampling_tau")
+    ap.add_argument("--reinit-mtp-fusion", action="store_true")
+    ap.add_argument("--max-pos-offset", type=int, default=0)
+    ap.add_argument("--warm-start-gdrive", default="gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors")
+    ap.add_argument("--gdrive-dest", default="")
+    ap.add_argument("--no-warm-start", action="store_true")
+    ns = ap.parse_args()
+    if not ns.dry_run:
+        print("Use 'modal run scripts/modal_train_phase5.py ...' to execute remotely, or pass --dry-run.", file=sys.stderr)
+        sys.exit(2)
+    r_id, st, ev, sv, vs = _resolve_params(ns.smoke, ns.run_id, ns.steps, ns.eval_every, ns.save_every, ns.val_samples)
+    cfg = vars(ns) | {"run_id": r_id, "steps": st, "eval_every": ev, "save_every": sv, "val_samples": vs}
+    _print_dry_run(cfg)

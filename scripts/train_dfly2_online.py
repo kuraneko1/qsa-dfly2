@@ -47,6 +47,7 @@ from qsa_dfly2.fast_ops import (
     greedy_chain_metrics,
     maybe_enable_fp8_drafter,
     maybe_enable_fp8_teacher,
+    sampling_acceptance_metrics,
 )
 from qsa_dfly2.model import (
     DFly2Config,
@@ -383,7 +384,7 @@ class StratifiedTokenStream:
 
     def __init__(self, tokenizer, seq_len: int, seed: int = 2026, queue_size: int = 6, data_mix: str = "onpolicy",
                  split: str = "train", val_pct: float = 1.0, buckets: tuple[int, ...] = data_v2.DEFAULT_BUCKETS,
-                 gamma: int = 5, local_dir: str | None = None) -> None:
+                 gamma: int = 5, local_dir: str | None = None, ja_nothink_weight: float = 0.4) -> None:
         self.tokenizer = tokenizer
         self.stats: dict = {}
         self.seq_len = seq_len
@@ -405,6 +406,7 @@ class StratifiedTokenStream:
             stream_map = data_v2.build_domain_streams(
                 tokenizer, seq_len, gamma=gamma, seed=seed, split=split, val_pct=val_pct,
                 buckets=buckets, local_dir=local_dir, stats=self.stats,
+                ja_nothink_weight=ja_nothink_weight,
             )
         elif data_mix == "onpolicy":
             # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus (all blended at exact seq_len units)
@@ -524,6 +526,27 @@ def domain_chunk_divisor(chunks_step: dict[str, int], dom: str, balance_mode: st
     if balance_mode == "chunk":
         return float(max(1, sum(chunks_step.values())))
     raise ValueError(f"unknown domain_loss_balance: {balance_mode}")
+
+
+def build_optimizer_param_groups(model: torch.nn.Module, weight_decay: float = 0.01) -> list[dict]:
+    """Split trainable params into matrix weights (decayed) and 1D/norm/bias/gate/mask params (no decay)."""
+    decay: list[torch.nn.Parameter] = []
+    no_decay: list[torch.nn.Parameter] = []
+    no_decay_tags = ("norm", "bias", "inj_gate", "mask_emb")
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        lname = name.lower()
+        if param.ndim < 2 or any(tag in lname for tag in no_decay_tags):
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    groups: list[dict] = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": weight_decay})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0})
+    return groups
 
 
 def _load_mtp_fusion_from_hf(model, lm, model_id: str) -> dict[str, torch.Tensor] | None:
@@ -671,11 +694,17 @@ def train_online(args: argparse.Namespace) -> None:
         "data_mix": args.data_mix,
         "seq_buckets": args.seq_buckets,
         "val_pct": args.val_pct,
+        "ja_nothink_weight": args.ja_nothink_weight,
         "dpace_target": args.dpace_target,
         "argmax_ce_weight": args.argmax_ce_weight,
         "teacher_temp": args.teacher_temp,
+        "teacher_top_k": args.teacher_top_k,
+        "teacher_top_p": args.teacher_top_p,
         "domain_loss_balance": args.domain_loss_balance,
         "select_metric": args.select_metric,
+        "eval_temperature": args.eval_temperature,
+        "eval_top_k": args.eval_top_k,
+        "eval_top_p": args.eval_top_p,
         "eval_draft_vocab": str(args.eval_draft_vocab) if args.eval_draft_vocab else None,
         "fp8_teacher": args.fp8_teacher,
         "fp8_teacher_granularity": args.fp8_teacher_granularity,
@@ -684,6 +713,7 @@ def train_online(args: argparse.Namespace) -> None:
         "compile": args.compile,
         "fla_enabled": fla_ok,
         "lr": args.lr,
+        "weight_decay": args.weight_decay,
         "warmup_steps": args.warmup_steps,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -766,7 +796,11 @@ def train_online(args: argparse.Namespace) -> None:
     if args.compile and device.type == "cuda":
         print("[online-v2] Enabled static-shape torch.compile(drafter)", flush=True)
 
-    opt = torch.optim.AdamW(raw_drafter.parameters(), lr=args.lr, weight_decay=0.01, fused=(device.type == "cuda"))
+    opt = torch.optim.AdamW(
+        build_optimizer_param_groups(raw_drafter, weight_decay=args.weight_decay),
+        lr=args.lr,
+        fused=(device.type == "cuda"),
+    )
 
     start_step = max(0, int(args.start_step))
     best_tau = -1.0
@@ -776,7 +810,10 @@ def train_online(args: argparse.Namespace) -> None:
     if args.resume is not None and args.resume.exists():
         state = torch.load(args.resume, map_location=device)
         raw_drafter.load_state_dict(state["model"])
-        opt.load_state_dict(state["optimizer"])
+        try:
+            opt.load_state_dict(state["optimizer"])
+        except ValueError as e:
+            print(f"[online-v2] warning skipping optimizer resume due to param-group mismatch ({e}); continuing with fresh AdamW state", flush=True)
         start_step = int(state.get("step", 0))
         best_tau = float(state.get("best_tau", -1.0))
         total_teacher_tokens = int(state.get("total_teacher_tokens", 0))
@@ -789,7 +826,12 @@ def train_online(args: argparse.Namespace) -> None:
                 if not _line.strip():
                     continue
                 _d = json.loads(_line)
-                _sel_key = "greedy_tau" if args.select_metric == "greedy_tau" else "mean_tau"
+                if args.select_metric == "sampling_tau":
+                    _sel_key = "sampling_tau"
+                elif args.select_metric == "greedy_tau":
+                    _sel_key = "greedy_tau"
+                else:
+                    _sel_key = "mean_tau"
                 if _d.get("phase") == "eval" and _d.get(_sel_key) is not None:
                     best_tau = max(best_tau, float(_d[_sel_key]))
                 if _d.get("phase") == "train" and int(_d.get("step", 0)) <= start_step:
@@ -899,7 +941,8 @@ def train_online(args: argparse.Namespace) -> None:
     # 4. Stratified 4-Domain Token Stream + Balanced Fixed Val Set (val_per_domain each)
     v2 = args.data_mix == "v2"
     buckets = tuple(int(x) for x in str(args.seq_buckets).split(",") if x.strip())
-    stream_kw = dict(buckets=buckets, gamma=cfg.gamma, local_dir=args.data_local_dir, val_pct=args.val_pct)
+    stream_kw = dict(buckets=buckets, gamma=cfg.gamma, local_dir=args.data_local_dir, val_pct=args.val_pct,
+                     ja_nothink_weight=args.ja_nothink_weight)
     stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6,
                                    data_mix=args.data_mix, split="train", **stream_kw)
     print(f'[online-v2] Data mix: {args.data_mix}', flush=True)
@@ -983,6 +1026,8 @@ def train_online(args: argparse.Namespace) -> None:
         dom_val_tau: dict[str, float] = {}
         all_val_taus: list[float] = []
         all_vslots: list[list[float]] = []
+        s_sum: dict[str, float] = {}
+        s_slots = torch.zeros(cfg.gamma, dtype=torch.float64)
         g_sum: dict[str, float] = {}
         o_sum: dict[str, float] = {}
         c_sum: dict[str, float] = {}
@@ -1019,10 +1064,17 @@ def train_online(args: argparse.Namespace) -> None:
                             v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
                     dh_v, th_v, tgt_v = forward_anchors(vs_gpu, v_anchors, is_eval=True)
                     vt, vslots = compute_slot_acceptance_metrics(dh_v, th_v, head_w, target_norm)
+                    st_v, sslots_v, _ = sampling_acceptance_metrics(
+                        dh_v, th_v, head_w, target_norm, draft_vocab_mask,
+                        temperature=args.eval_temperature, top_k=args.eval_top_k, top_p=args.eval_top_p,
+                        chunk_blocks=args.chunk_blocks,
+                    )
                     gt, gslots, gn, ot, cr = greedy_chain_metrics(
                         dh_v, th_v, head_w, tgt_v, target_norm, draft_vocab_mask,
                         chunk_blocks=args.chunk_blocks, return_oracle=True,
                     )
+                    s_sum[dom] = s_sum.get(dom, 0.0) + st_v * gn
+                    s_slots += torch.tensor(sslots_v, dtype=torch.float64) * gn
                     g_sum[dom] = g_sum.get(dom, 0.0) + gt * gn
                     o_sum[dom] = o_sum.get(dom, 0.0) + ot * gn
                     c_sum[dom] = c_sum.get(dom, 0.0) + cr * gn
@@ -1036,6 +1088,9 @@ def train_online(args: argparse.Namespace) -> None:
         val_tau = sum(all_val_taus) / max(1, len(all_val_taus))
         mean_vslots = [round(sum(s[i] for s in all_vslots) / max(1, len(all_vslots)), 4) for i in range(cfg.gamma)]
         g_total = max(1, sum(g_n.values()))
+        sampling_tau = sum(s_sum.values()) / g_total
+        dom_sampling = {d: round(s_sum[d] / max(1, g_n[d]), 4) for d in s_sum}
+        sampling_slots = [round(float(x) / g_total, 4) for x in s_slots]
         greedy_tau = sum(g_sum.values()) / g_total
         dom_greedy = {d: round(g_sum[d] / max(1, g_n[d]), 4) for d in g_sum}
         greedy_slots = [round(float(x) / g_total, 4) for x in g_slots]
@@ -1052,6 +1107,9 @@ def train_online(args: argparse.Namespace) -> None:
                 "mean_tau": round(val_tau, 4),
                 "domain_tau": dom_val_tau,
                 "slot_acc": mean_vslots,
+                "sampling_tau": round(sampling_tau, 4),
+                "domain_sampling_tau": dom_sampling,
+                "sampling_slot_acc": sampling_slots,
                 "greedy_tau": round(greedy_tau, 4),
                 "domain_greedy_tau": dom_greedy,
                 "greedy_slot_acc": greedy_slots,
@@ -1064,18 +1122,22 @@ def train_online(args: argparse.Namespace) -> None:
             },
             None,
         )
-        sel_val = greedy_tau if args.select_metric == "greedy_tau" else val_tau
+        if args.select_metric == "sampling_tau":
+            sel_val, sel_dom, sel_slots = sampling_tau, dom_sampling, sampling_slots
+        elif args.select_metric == "greedy_tau":
+            sel_val, sel_dom, sel_slots = greedy_tau, dom_greedy, greedy_slots
+        else:
+            sel_val, sel_dom, sel_slots = val_tau, dom_val_tau, mean_vslots
         best_lbl = "baseline" if best_so_far is None else f"best={max(best_so_far, sel_val):.4f}"
         print(
-            f"[eval {eval_step:05d}] greedy_tau={greedy_tau:.4f} (oracle={oracle_greedy_tau:.4f}, "
-            f"t_agree={teacher_data_agree:.3f}, {best_lbl}) slots={greedy_slots} | "
-            + " ".join(f"{k}={v:.3f}" for k, v in dom_greedy.items())
-            + f" || prob val_tau={val_tau:.4f}",
+            f"[eval {eval_step:05d}] sampling_tau={sampling_tau:.4f} "
+            f"(T={args.eval_temperature} k={args.eval_top_k} p={args.eval_top_p}, {best_lbl}) "
+            f"slots={sampling_slots} | "
+            + " ".join(f"{k}={v:.3f}" for k, v in dom_sampling.items())
+            + f" || greedy_tau={greedy_tau:.4f} (oracle={oracle_greedy_tau:.4f}) raw_val_tau={val_tau:.4f}",
             flush=True,
         )
-        if args.select_metric == "greedy_tau":
-            return greedy_tau, dom_greedy, greedy_slots
-        return val_tau, dom_val_tau, mean_vslots
+        return sel_val, sel_dom, sel_slots
 
     n_chunks_per_seq = args.anchors_per_seq // args.anchor_batch
     total_micro = len(DOMAINS) * n_chunks_per_seq
@@ -1208,6 +1270,8 @@ def train_online(args: argparse.Namespace) -> None:
                             dpace_target=args.dpace_target,
                             argmax_ce_weight=args.argmax_ce_weight,
                             teacher_temp=args.teacher_temp,
+                            teacher_top_k=args.teacher_top_k,
+                            teacher_top_p=args.teacher_top_p,
                         ) / loss_denom
                         loss.backward()
                         accum_loss_t += loss.detach()
@@ -1407,6 +1471,7 @@ def main() -> None:
     p.add_argument("--loss-mode", choices=["exact", "topk"], default="topk")
     p.add_argument("--topk", type=int, default=128)
     p.add_argument("--lr", type=float, default=1.2e-4)
+    p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--warmup-steps", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--save-every", type=int, default=150)
@@ -1414,20 +1479,29 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--data-mix", choices=["v2", "onpolicy", "offpolicy"], default="v2",
                    help="v2 = Phase 5 doc-aligned pipeline (src/qsa_dfly2/data_v2.py); onpolicy = Phase 4 packed mix (kept for reproduction)")
+    p.add_argument("--ja-nothink-weight", type=float, default=0.0,
+                   help="share of takenoko NoThink rows inside JA domain (0.0 = 100%% Thinking-ON)")
     p.add_argument("--seq-buckets", type=str, default="1024,2048,4096,8192,16384",
                    help="v2: row length buckets (each row = one document, right-padded to the smallest bucket that fits, capped at --seq-len)")
     p.add_argument("--val-pct", type=float, default=1.0, help="v2: percent of documents held out for validation (stable hash)")
     p.add_argument("--data-local-dir", type=str, default=None,
                    help="v2: read sources from local files (layout of scripts/build_draft_vocab.py) instead of the HF Hub")
-    p.add_argument("--dpace-target", choices=["teacher_argmax", "data", "overlap"], default="teacher_argmax",
-                   help="token whose drafter prob drives D-PACE weights: teacher argmax matches greedy verification")
+    p.add_argument("--dpace-target", choices=["overlap", "teacher_argmax", "data"], default="overlap",
+                   help="D-PACE survival prob: overlap = sum(min(p, q)) for sampling deploy; teacher_argmax for greedy; data for Phase 4")
     p.add_argument("--argmax-ce-weight", type=float, default=0.0, help="optional aux CE on the teacher argmax (greedy deploy); try 0.1-0.3")
     p.add_argument("--teacher-temp", type=float, default=1.0, help="optional teacher logit temperature (<1 sharpens top-1 for greedy deploy)")
+    p.add_argument("--teacher-top-k", type=int, default=0,
+                   help="optional top-k truncation on teacher distribution in loss (0=off; e.g. 20 for sampling-nucleus distillation)")
+    p.add_argument("--teacher-top-p", type=float, default=1.0,
+                   help="optional top-p truncation on teacher distribution in loss (1.0=off; e.g. 0.95)")
     p.add_argument("--domain-loss-balance", choices=["equal", "chunk"], default="equal",
                    help="equal = each active domain gets equal gradient weight per step regardless of chunk count; chunk = proportional to chunks")
-    p.add_argument("--eval-draft-vocab", type=Path, default=None, help="restrict the drafter argmax in greedy eval to this shortlist (engine --draft-vocab-file)")
-    p.add_argument("--select-metric", choices=["greedy_tau", "val_tau"], default="greedy_tau",
-                   help="best.safetensors selection: greedy_tau (greedy chain acceptance) or the Phase 4 probabilistic val_tau")
+    p.add_argument("--eval-draft-vocab", type=Path, default=None, help="restrict the drafter in eval to this shortlist (engine --draft-vocab-file)")
+    p.add_argument("--eval-temperature", type=float, default=1.0, help="temperature for sampling_tau evaluation")
+    p.add_argument("--eval-top-k", type=int, default=20, help="top-k for sampling_tau evaluation")
+    p.add_argument("--eval-top-p", type=float, default=0.95, help="top-p for sampling_tau evaluation")
+    p.add_argument("--select-metric", choices=["sampling_tau", "greedy_tau", "val_tau"], default="sampling_tau",
+                   help="best.safetensors selection: sampling_tau (T/top_k/top_p filtered overlap), greedy_tau, or Phase 4 raw val_tau")
     p.add_argument("--fp8-teacher", action="store_true")
     p.add_argument("--fp8-teacher-granularity", choices=["per_row", "per_tensor"], default="per_row",
                    help="FP8 activation scale granularity for Teacher (per_row isolates padded buckets)")

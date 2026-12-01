@@ -36,10 +36,12 @@ fi
 RUN_EXEC_ID="${RUN_EXEC_ID:-${RUN_ID}-$(date +%Y%m%d-%H%M%S)}"
 
 LR="${LR:-8e-5}"
+WEIGHT_DECAY="${WEIGHT_DECAY:-0.01}"
 WARMUP_STEPS="${WARMUP_STEPS:-80}"
 SEQ_LEN="${SEQ_LEN:-8192}"
 SEQ_BUCKETS="${SEQ_BUCKETS:-1024,2048,4096,8192,16384}"
 VAL_PCT="${VAL_PCT:-1.0}"
+JA_NOTHINK_WEIGHT="${JA_NOTHINK_WEIGHT:-0.0}"
 MAX_POS_OFFSET="${MAX_POS_OFFSET:-0}"
 ANCHORS_PER_SEQ="${ANCHORS_PER_SEQ:-1024}"
 ANCHOR_BATCH="${ANCHOR_BATCH:-128}"
@@ -49,11 +51,16 @@ LOSS_MODE="${LOSS_MODE:-topk}"
 TOPK="${TOPK:-128}"
 SEED="${SEED:-5001}"
 DATA_MIX="${DATA_MIX:-v2}"
-DPACE_TARGET="${DPACE_TARGET:-teacher_argmax}"
+DPACE_TARGET="${DPACE_TARGET:-overlap}"
 ARGMAX_CE_WEIGHT="${ARGMAX_CE_WEIGHT:-0.0}"
 TEACHER_TEMP="${TEACHER_TEMP:-1.0}"
+TEACHER_TOP_K="${TEACHER_TOP_K:-0}"
+TEACHER_TOP_P="${TEACHER_TOP_P:-1.0}"
 DOMAIN_LOSS_BALANCE="${DOMAIN_LOSS_BALANCE:-equal}"
-SELECT_METRIC="${SELECT_METRIC:-greedy_tau}"
+SELECT_METRIC="${SELECT_METRIC:-sampling_tau}"
+EVAL_TEMPERATURE="${EVAL_TEMPERATURE:-1.0}"
+EVAL_TOP_K="${EVAL_TOP_K:-20}"
+EVAL_TOP_P="${EVAL_TOP_P:-0.95}"
 EVAL_DRAFT_VOCAB="${EVAL_DRAFT_VOCAB:-configs/draft_vocab/draft_vocab_48k_v2.txt}"
 FP8_TEACHER="${FP8_TEACHER:-1}"
 FP8_TEACHER_GRANULARITY="${FP8_TEACHER_GRANULARITY:-per_row}"
@@ -80,10 +87,10 @@ if [ "${DRY_RUN}" = "1" ]; then
 === Phase 5 v2 G4 Dry-Run Config (smoke=${SMOKE}) ===
 SESSION / RUN_ID  : ${SESSION} / ${RUN_EXEC_ID}
 STEPS / EVAL      : ${STEPS} (eval_every=${EVAL_EVERY}, save_every=${SAVE_EVERY}, val_samples=${VAL_SAMPLES})
-LR / WARMUP       : ${LR} / ${WARMUP_STEPS}
-DATA_MIX          : ${DATA_MIX} (seq_len=${SEQ_LEN}, buckets=${SEQ_BUCKETS}, val_pct=${VAL_PCT})
-LOSS_OPTS         : ${LOSS_MODE} (topk=${TOPK}), dpace_target=${DPACE_TARGET}, argmax_ce=${ARGMAX_CE_WEIGHT}, t_temp=${TEACHER_TEMP}, balance=${DOMAIN_LOSS_BALANCE}
-SELECT / VOCAB    : ${SELECT_METRIC} / ${EVAL_DRAFT_VOCAB:-NONE}
+LR / WD / WARMUP  : ${LR} / ${WEIGHT_DECAY} / ${WARMUP_STEPS}
+DATA_MIX          : ${DATA_MIX} (seq_len=${SEQ_LEN}, buckets=${SEQ_BUCKETS}, val_pct=${VAL_PCT}, ja_nothink=${JA_NOTHINK_WEIGHT})
+LOSS_OPTS         : ${LOSS_MODE} (topk=${TOPK}), dpace_target=${DPACE_TARGET}, argmax_ce=${ARGMAX_CE_WEIGHT}, t_temp=${TEACHER_TEMP}, t_topk=${TEACHER_TOP_K}, t_topp=${TEACHER_TOP_P}, balance=${DOMAIN_LOSS_BALANCE}
+SELECT / EVAL     : ${SELECT_METRIC} (T=${EVAL_TEMPERATURE}, top_k=${EVAL_TOP_K}, top_p=${EVAL_TOP_P}) / vocab=${EVAL_DRAFT_VOCAB:-NONE}
 BATCHING          : teacher_batch=${TEACHER_BATCH}, ${ANCHORS_PER_SEQ} anchors/seq, anchor_batch=${ANCHOR_BATCH}, chunk_blocks=${CHUNK_BLOCKS}
 FP8 / COMPILE     : teacher=${FP8_TEACHER} (${FP8_TEACHER_GRANULARITY}), drafter=${FP8_DRAFTER}, compile=${USE_COMPILE}, reinit_mtp=${REINIT_MTP_FUSION}
 SEED / ROPE_MAX   : ${SEED} / ${MAX_POS_OFFSET}
@@ -304,10 +311,17 @@ cmd = [
     "--dpace-target", "${DPACE_TARGET}",
     "--argmax-ce-weight", "${ARGMAX_CE_WEIGHT}",
     "--teacher-temp", "${TEACHER_TEMP}",
+    "--teacher-top-k", "${TEACHER_TOP_K}",
+    "--teacher-top-p", "${TEACHER_TOP_P}",
     "--domain-loss-balance", "${DOMAIN_LOSS_BALANCE}",
+    "--ja-nothink-weight", "${JA_NOTHINK_WEIGHT}",
     "--select-metric", "${SELECT_METRIC}",
+    "--eval-temperature", "${EVAL_TEMPERATURE}",
+    "--eval-top-k", "${EVAL_TOP_K}",
+    "--eval-top-p", "${EVAL_TOP_P}",
     "--fp8-teacher-granularity", "${FP8_TEACHER_GRANULARITY}",
     "--lr", "${LR}",
+    "--weight-decay", "${WEIGHT_DECAY}",
     "--warmup-steps", "${WARMUP_STEPS}",
     "--eval-every", "${EVAL_EVERY}",
     "--save-every", "${SAVE_EVERY}",

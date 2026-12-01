@@ -302,8 +302,10 @@ MERO_DOMAIN = {"code": "code", "math": "math", "science": "en", "logic": "en"}
 JONAS_DOMAIN = {"code": "code", "math": "math", "chat": "en"}
 
 
-def make_sources() -> dict[str, list[tuple[Source, float]]]:
+def make_sources(ja_nothink_weight: float = 0.4) -> dict[str, list[tuple[Source, float]]]:
     """Domain -> [(source, weight)] for the four trainer domains (math / code / en / ja)."""
+    w_nt = max(0.0, min(1.0, float(ja_nothink_weight)))
+
     def _id_key(r: dict) -> str | None:
         v = r.get("id")
         return str(v) if v is not None else None
@@ -345,8 +347,14 @@ def make_sources() -> dict[str, list[tuple[Source, float]]]:
     ukisai = Source("ukisai", "ukisai/Qwen3.8-27B-multi-turn-agent-sft", "ukisai", "*.parquet",
                     conv_think_messages("ukisai", msg_key="conversations"), ("conversations", "trial_name"),
                     key_fn=lambda r: _first_user_key(r, "conversations"))
+    if w_nt <= 0.0:
+        ja_sources = [(own_ja, 1.0)]
+    elif w_nt >= 1.0:
+        ja_sources = [(takenoko, 1.0)]
+    else:
+        ja_sources = [(own_ja, round(1.0 - w_nt, 6)), (takenoko, round(w_nt, 6))]
     return {
-        "ja": [(own_ja, 0.6), (takenoko, 0.4)],
+        "ja": ja_sources,
         "code": [(whittle("code"), 1.0), (dao("code"), 1.0), (mero("code"), 1.0), (jonas("code"), 0.5)],
         "math": [(whittle("math"), 1.0), (mero("math"), 1.0), (jonas("math"), 0.5)],
         "en": [(dao("en"), 1.0), (mero("en"), 1.0), (jonas("en"), 0.5), (whittle("en"), 1.0), (ukisai, 0.7)],
@@ -383,8 +391,9 @@ def domain_row_stream(dom_sources: list[tuple[Source, float]], tok, seq_len: int
 
 def build_domain_streams(tok, seq_len: int, gamma: int = 5, seed: int = 2026, split: str = "train",
                          val_pct: float = 1.0, buckets: tuple[int, ...] = DEFAULT_BUCKETS,
-                         local_dir: str | None = None, stats: dict | None = None) -> dict[str, Iterator]:
-    srcs = make_sources()
+                         local_dir: str | None = None, stats: dict | None = None,
+                         ja_nothink_weight: float = 0.4) -> dict[str, Iterator]:
+    srcs = make_sources(ja_nothink_weight=ja_nothink_weight)
     return {dom: domain_row_stream(lst, tok, seq_len, buckets, gamma, seed + 101 * k, split, val_pct, local_dir, stats)
             for k, (dom, lst) in enumerate(srcs.items())}
 

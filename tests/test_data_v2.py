@@ -12,8 +12,20 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from qsa_dfly2 import data_v2 as dv  # noqa: E402
-from qsa_dfly2.fast_ops import _lk_dpace_from_logits_lean, _topk_dpace_from_logits, greedy_chain_metrics  # noqa: E402
-from train_dfly2_online import StratifiedTokenStream, domain_chunk_divisor, sort_domains_by_length  # noqa: E402
+from qsa_dfly2.fast_ops import (  # noqa: E402
+    _lk_dpace_from_logits_lean,
+    _topk_dpace_from_logits,
+    fast_chunked_lk_dpace_loss,
+    greedy_chain_metrics,
+    sampling_acceptance_metrics,
+)
+from qsa_dfly2.model import DFly2Config, DFly2Drafter  # noqa: E402
+from train_dfly2_online import (  # noqa: E402
+    StratifiedTokenStream,
+    build_optimizer_param_groups,
+    domain_chunk_divisor,
+    sort_domains_by_length,
+)
 
 
 class CharTok:
@@ -297,3 +309,92 @@ def test_sort_domains_by_length_and_equal_balance():
         denom = domain_chunk_divisor(chunks, d, "equal")
         assert abs(c / denom - 0.25) < 1e-9
     assert domain_chunk_divisor(chunks, "ja", "chunk") == 26.0
+
+
+def test_sampling_acceptance_metrics_matches_naive_dense_reference():
+    torch.manual_seed(7)
+    A, G, H, V = 4, 3, 12, 32
+    d_h = torch.randn(A, G, H)
+    t_h = torch.randn(A, G, H)
+    head = torch.randn(V, H) * 0.6
+    mask = torch.arange(V) < 24
+
+    def _naive_filter(logits: torch.Tensor, temp: float, k: int, p: float, vmask=None) -> torch.Tensor:
+        x = logits.float() / temp
+        if vmask is not None:
+            x = x.masked_fill(~vmask, float("-inf"))
+        s_x, s_idx = torch.sort(x, dim=-1, descending=True)
+        ranks = torch.arange(x.shape[-1])
+        s_x = s_x.masked_fill(ranks >= k, float("-inf"))
+        s_probs = torch.softmax(s_x, dim=-1)
+        keep = (torch.cumsum(s_probs, dim=-1) - s_probs) < p
+        s_probs = torch.where(keep, s_probs, torch.zeros_like(s_probs))
+        s_probs = s_probs / s_probs.sum(dim=-1, keepdim=True)
+        return torch.zeros_like(s_probs).scatter(-1, s_idx, s_probs)
+
+    tau, slots, n = sampling_acceptance_metrics(
+        d_h, t_h, head, draft_vocab_mask=mask, temperature=1.0, top_k=20, top_p=0.95,
+    )
+    p_ref = _naive_filter(t_h @ head.t(), 1.0, 20, 0.95, None)
+    q_ref = _naive_filter(d_h @ head.t(), 1.0, 20, 0.95, mask)
+    acc_ref = torch.minimum(p_ref, q_ref).sum(dim=-1)
+    tau_ref = float((1.0 + torch.cumprod(acc_ref.double(), dim=-1).sum(dim=-1)).mean())
+    assert n == A
+    assert abs(tau - tau_ref) < 1e-4
+    for s_got, s_exp in zip(slots, acc_ref.mean(dim=0).tolist()):
+        assert abs(s_got - s_exp) < 2e-4
+
+    tau_id, slots_id, _ = sampling_acceptance_metrics(t_h, t_h, head, temperature=1.0, top_k=20, top_p=0.95)
+    assert abs(tau_id - (1.0 + G)) < 1e-4
+    assert slots_id == [1.0, 1.0, 1.0]
+
+
+def test_fast_chunked_lk_dpace_loss_nucleus_mode():
+    torch.manual_seed(11)
+    A, G, H, V = 4, 3, 8, 32
+    head = torch.randn(V, H) * 0.5
+    t_h = torch.randn(A, G, H)
+    d_bad = torch.randn(A, G, H, requires_grad=True)
+    d_good = (t_h.detach() + 0.05 * torch.randn_like(t_h)).requires_grad_(True)
+
+    for mode in ("topk", "exact"):
+        loss_bad = fast_chunked_lk_dpace_loss(
+            d_bad, t_h, head, chunk_blocks=2, loss_mode=mode, topk=16,
+            dpace_target="overlap", teacher_top_k=5, teacher_top_p=0.95,
+        )
+        loss_good = fast_chunked_lk_dpace_loss(
+            d_good, t_h, head, chunk_blocks=2, loss_mode=mode, topk=16,
+            dpace_target="overlap", teacher_top_k=5, teacher_top_p=0.95,
+        )
+        assert torch.isfinite(loss_bad) and torch.isfinite(loss_good)
+        assert float(loss_good.detach()) < float(loss_bad.detach())
+        loss_bad.backward()
+        assert d_bad.grad is not None and torch.isfinite(d_bad.grad).all()
+        d_bad.grad = None
+
+
+def test_build_optimizer_param_groups_no_decay():
+    cfg = DFly2Config(
+        hidden_size=32, intermediate_size=64, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=8, rope_dim=4, paired_layers=(0,), gamma=2,
+    )
+    drafter = DFly2Drafter(cfg)
+    groups = build_optimizer_param_groups(drafter, weight_decay=0.01)
+    wd_by_id = {id(p): g["weight_decay"] for g in groups for p in g["params"]}
+    assert wd_by_id[id(drafter.mask_emb)] == 0.0
+    assert wd_by_id[id(drafter.inj_gate)] == 0.0
+    assert wd_by_id[id(drafter.inj_norm_emb.weight)] == 0.0
+    assert wd_by_id[id(drafter.correction.block_gate_bias)] == 0.0
+    assert wd_by_id[id(drafter.layers[0].self_attn.q_norm.weight)] == 0.0
+    assert wd_by_id[id(drafter.layers[0].self_attn.q_proj.weight)] == 0.01
+    assert wd_by_id[id(drafter.layers[0].mlp.up_proj.weight)] == 0.01
+    assert wd_by_id[id(drafter.inj_proj.weight)] == 0.01
+
+
+def test_make_sources_ja_nothink_weight():
+    ja_think_only = dv.make_sources(ja_nothink_weight=0.0)["ja"]
+    assert len(ja_think_only) == 1
+    assert ja_think_only[0][0].name == "ja_think" and ja_think_only[0][1] == 1.0
+
+    ja_default = dv.make_sources()["ja"]
+    assert [(s.name, w) for s, w in ja_default] == [("ja_think", 0.6), ("takenoko", 0.4)]

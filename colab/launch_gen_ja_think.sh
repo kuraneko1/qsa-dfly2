@@ -15,7 +15,10 @@ NUM_PROMPTS="${NUM_PROMPTS:-30000}"
 SHARD_SIZE="${SHARD_SIZE:-500}"
 MAX_TOKENS="${MAX_TOKENS:-16384}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-20480}"
-GREEDY_RATIO="${GREEDY_RATIO:-0.15}"
+TEMPERATURE="${TEMPERATURE:-1.0}"
+TOP_P="${TOP_P:-0.95}"
+TOP_K="${TOP_K:-20}"
+GREEDY_RATIO="${GREEDY_RATIO:-0.0}"
 QUANTIZATION="${QUANTIZATION:-fp8}"
 if [ -z "${GDRIVE_DEST:-}" ]; then
   if [ "${MODE}" = "nothink" ]; then
@@ -35,7 +38,7 @@ if [ "${1:-}" = "--dry-run" ]; then
 === Japanese (${MODE}) On-Policy Generator (Colab G4 vLLM FP8) Dry-Run ===
 SESSION       : ${SESSION}
 MODEL_ID      : ${MODEL_ID} (mode=${MODE}, quantization=${QUANTIZATION})
-NUM_PROMPTS   : ${NUM_PROMPTS} (shard_size=${SHARD_SIZE}, greedy_ratio=${GREEDY_RATIO})
+NUM_PROMPTS   : ${NUM_PROMPTS} (shard_size=${SHARD_SIZE}, T=${TEMPERATURE}, top_p=${TOP_P}, top_k=${TOP_K}, greedy_ratio=${GREEDY_RATIO})
 CONTEXT       : max_tokens=${MAX_TOKENS}, max_model_len=${MAX_MODEL_LEN}
 GDRIVE_DEST   : ${GDRIVE_DEST}
 SUMMARY
@@ -202,6 +205,9 @@ cmd = [
     "--shard-size", "${SHARD_SIZE}",
     "--max-tokens", "${MAX_TOKENS}",
     "--max-model-len", "${MAX_MODEL_LEN}",
+    "--temperature", "${TEMPERATURE}",
+    "--top-p", "${TOP_P}",
+    "--top-k", "${TOP_K}",
     "--greedy-ratio", "${GREEDY_RATIO}",
     "--quantization", "${QUANTIZATION}",
 ]

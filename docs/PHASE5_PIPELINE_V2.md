@@ -12,15 +12,15 @@ Phase 4 の online 蒸留パイプラインにあった、データと学習目�
 | 4 | **アンカーの 15% が、モデルが生成していない位置だった。** user のプロンプトや Web テキストの位置を含んでいた。位置 64 より前のアンカーもなかった | **アンカーは生成トークンだけから取る。** アンカー自身とその後の γ 個のラベルが、すべて生成トークンである位置に限る（`has_valid_anchor` で連続 γ+1 トークンを保証）。応答の最初のトークン（本番の最初の DFly2 ラウンド）から取り、重複なしでサンプリングする。1 行あたりのチャンク数は可変で、既定（`--domain-loss-balance equal`）では有効ドメインごとに等重みで正規化するため、短文が多い JA NoThink などの勾配比率が落ちない |
 | 5 | **生の Web テキストが 20% 混ざっていた**（fineweb、wikipedia。ターゲットの出力ではない） | 外した |
 | 6 | **評価用の文書が学習にも入っていた。** val は学習ストリームの先頭から取っていたので、後の epoch で同じ文書が学習に回っていた | **文書のハッシュで約 1% を held-out にし、学習には一切入れない**（`--val-pct`、トークン化前の `key_fn` で高速判定）。val はその held-out 分だけから作る |
-| 7 | **D-PACE の重みがデータのトークンを基準にしていた。** データの 85% は T=0.6 のサンプリング出力なので、greedy の verify で比べるトークン（教師の argmax）と一致しない位置がある | `--dpace-target teacher_argmax`（既定）。`data`（Phase 4 と同じ）と `overlap`（Σmin(p,q)：sampling 運用向け）も選べる。補助項として `--argmax-ce-weight`（既定 0。試すなら 0.1〜0.3）と教師温度シャープ化 `--teacher-temp`（既定 1.0）も追加した |
-| 8 | **val の τ が実機より甘かった。** 確率的受理（Σmin(p,q)）を teacher-forcing で測っていた | **`greedy_tau` と `oracle_greedy_tau` を追加した。** スロット k は「ドラフターの argmax == 教師の argmax」のとき受理とする。連鎖は「データのトークン == 教師の argmax」の間だけ続ける（そのときデータの prefix がそのまま greedy の prefix になる）。サンプリングで作ったデータでは途中で切れることがあるので、オラクル上限 `oracle_greedy_tau` と `teacher_data_agree` も併せて記録し、データ由来の頭打ちとドラフター精度を切り分けられるようにした。best.safetensors は `greedy_tau` で選び（`--select-metric`）、`--eval-draft-vocab` でショートリスト制限評価ができる |
-| 9 | **パディング混在バッチや教師実行時の効率・量子化・初期化の不整合** | (a) ステップ内の 4 ドメインをバケット長でソートしてから `teacher_batch=2` を組む（`sort_domains_by_length`）ことで 1K JA 文書と 8K 文書の交差パディングを回避。(b) FP8 教師の既定粒度を `--fp8-teacher-granularity per_row` にし、右パディングが実トークンの量子化スケールに波及するのを防止。(c) `model.safetensors` から訓練済み `mtp.*` 融合重みを直接読み込むフォールバック（`--reinit-mtp-fusion` 対応）と `StratifiedTokenStream` の `StopIteration` 即時例外化を追加 |
+| 7 | **D-PACE の重みがデータのトークンを基準にしていた。** データの 85% はサンプリング出力だが、本番運用方針に合わせて整合させる必要があった | `--dpace-target overlap`（既定：`Σmin(p,q)` でサンプリング運用の期待受理率に一致）。greedy 用の `teacher_argmax` と Phase 4 互換の `data` も選択可。nucleus 蒸留実験用の `--teacher-top-k` / `--teacher-top-p` や greedy 用の `--argmax-ce-weight` / `--teacher-temp` も備える |
+| 8 | **val の τ が実運用プロファイルと一致していなかった。** | **本番サンプリング設定（Thinking ON / `T=1.0`, `top_k=20`, `top_p=0.95`）準拠の `sampling_tau` を主指標化。** `best.safetensors` は `sampling_tau` で選び（`--select-metric`、48K ショートリスト制約付き）、併せて `greedy_tau` / `oracle_greedy_tau` / `teacher_data_agree` も参考記録する |
+| 9 | **パディング混在バッチ・FP8 粒度・Optimizer weight_decay・初期化の不整合** | (a) ステップ内の 4 ドメインをバケット長でソートして `teacher_batch=2` を組む（`sort_domains_by_length`）。(b) FP8 教師の既定粒度を `--fp8-teacher-granularity per_row` に設定。(c) `AdamW` で 1D/Norm/Bias/`inj_gate`/`mask_emb` を `weight_decay=0.0` に分離（`build_optimizer_param_groups`）。(d) `model.safetensors` から訓練済み `mtp.*` 融合重みを直接読み込むフォールバック（`--reinit-mtp-fusion` 対応） |
 
 ## データ構成（ドメインごと、行単位で均等に層別）
 
 | ドメイン | ソース（重み） |
 |---|---|
-| ja | 自前 `ja-think-qwen38-27b`（0.6、clean 行のみ）、Takenoko NoThink（0.4） |
+| ja | 既定は自前 `ja-think-qwen38-27b` 100%（`--ja-nothink-weight 0.0`、Thinking-ON 運用向け。NoThink 混ぜ時は `0.4` 等を指定） |
 | code | whittle code、DaoCloud opencodeinstruct、meromorphic code（各 1.0）、JonasLoos code（0.5） |
 | math | whittle math/gsm、meromorphic math（各 1.0）、JonasLoos math（0.5） |
 | en | DaoCloud opb/chat/structured、meromorphic science/logic、whittle chat/longctx/agent/json（各 1.0）、JonasLoos chat（0.5）、ukisai（0.7） |
@@ -38,14 +38,19 @@ python scripts/inspect_data_v2.py --tokenizer Qwen/Qwen3.8-27B --rows 200 \
 ```
 
 ```bash
-# 学習（G4: 専用ランチャー推奨）
+# Modal RTX PRO 6000（推奨・待機なし・Volume キャッシュあり）
+/home/ryu/.local/share/uv/tools/modal/bin/python3 scripts/modal_train_phase5.py --smoke --dry-run
+modal run scripts/modal_train_phase5.py --smoke      # 20 step 動作確認
+modal run scripts/modal_train_phase5.py              # Phase 5 本番 1500 step
+
+# 学習（Colab G4 を使う場合）
 ./colab/launch_phase5_v2.sh --smoke --dry-run   # 20 step 動作確認の設定確認
 ./colab/launch_phase5_v2.sh --smoke             # G4 で 20 step スモーク確認
 ./colab/launch_phase5_v2.sh                     # Phase 5 本番実行
 ```
 
-- Phase 5 の実行には専用ランチャー [`colab/launch_phase5_v2.sh`](../colab/launch_phase5_v2.sh) を用意した（既定で `--data-mix v2`, `--val-samples 32`, `--domain-loss-balance equal`, `--fp8-teacher-granularity per_row`, `--eval-draft-vocab configs/draft_vocab/draft_vocab_48k_v2.txt` をアップロードして適用）。
-- Colab の旧ランチャー `colab/launch_phase4_1pct.sh` も `DATA_MIX=v2` で切り替えられる（既定は Phase 4 再現の `onpolicy`）。`data_v2.py` と v2 フラグ・ショートリスト転送にも対応済み。`launch_phase3.sh` には `--data-mix onpolicy` を明示した。
+- Modal 用ランナー [`scripts/modal_train_phase5.py`](../scripts/modal_train_phase5.py) は `RTX-PRO-6000` (96GB Blackwell) と永続 Volume `dfly2-phase5`（HF キャッシュ・TorchInductor/Triton キャッシュ・重み保存）を使用し、実運用プロファイル（Thinking-ON / `T=1.0, top_k=20, top_p=0.95` / `dpace_target=overlap` / `select_metric=sampling_tau`）で動作する。
+- Colab 用ランチャー [`colab/launch_phase5_v2.sh`](../colab/launch_phase5_v2.sh) も同一の本番既定値（`DPACE_TARGET=overlap`, `SELECT_METRIC=sampling_tau`, `JA_NOTHINK_WEIGHT=0.0`, `EVAL_DRAFT_VOCAB=configs/draft_vocab/draft_vocab_48k_v2.txt`）を配線済み。`launch_phase4_1pct.sh` も `DATA_MIX=v2` で切り替えられる。`launch_phase3.sh` には `--data-mix onpolicy` を明示した。
 - 自前 JA データセットは private なので、Colab では `HF_TOKEN` が必要。
 - `--eval-draft-vocab` のファイル `configs/draft_vocab/draft_vocab_48k_v2.txt` は `main` にマージ済み。
 - **16K にする場合**：`--seq-len 16384` にすると、JA think で切り詰めにより失うトークンが 8.2% から 1.0% に減る。ただし VRAM と教師の時間は増える。
