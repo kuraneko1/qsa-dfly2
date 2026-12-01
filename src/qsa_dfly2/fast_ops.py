@@ -10,6 +10,8 @@ Design goals:
 
 from __future__ import annotations
 
+import inspect
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -449,6 +451,13 @@ def sampling_acceptance_metrics(
     return tot_tau / n, slots_out, n_blocks
 
 
+def _build_quant_config(cls, **kwargs):
+    """Instantiate torchao config with set_inductor_config=False so global coordinate-descent tuning stays off."""
+    if "set_inductor_config" in inspect.signature(cls).parameters:
+        kwargs.setdefault("set_inductor_config", False)
+    return cls(**kwargs)
+
+
 def maybe_enable_fp8_teacher(model: nn.Module, granularity: str = "per_row") -> bool:
     """Quantize 16-aligned frozen 27B Teacher Linear layers (excluding _qsa_indexer) to W8A8 FP8 / Int8."""
     if granularity not in ("per_row", "per_tensor"):
@@ -468,7 +477,7 @@ def maybe_enable_fp8_teacher(model: nn.Module, granularity: str = "per_row") -> 
         if cc < (8, 9):
             try:
                 from torchao.quantization import Int8WeightOnlyConfig, quantize_
-                quantize_(model, Int8WeightOnlyConfig(), filter_fn=_teacher_filter)
+                quantize_(model, _build_quant_config(Int8WeightOnlyConfig), filter_fn=_teacher_filter)
                 model._fp8_teacher_granularity_used = "int8_weight_only"
                 print(f"[a100-int8] teacher quantized to W8A16 Int8WeightOnly on sm_{cc[0]}{cc[1]} (indexer kept FP32)", flush=True)
                 return True
@@ -491,12 +500,12 @@ def maybe_enable_fp8_teacher(model: nn.Module, granularity: str = "per_row") -> 
             except Exception as ge:
                 print(f"[fp8] PerRow granularity unavailable ({ge}); falling back to PerTensor", flush=True)
         try:
-            quantize_(model, Float8DynamicActivationFloat8WeightConfig(**cfg_kwargs), filter_fn=_teacher_filter)
+            quantize_(model, _build_quant_config(Float8DynamicActivationFloat8WeightConfig, **cfg_kwargs), filter_fn=_teacher_filter)
         except Exception as pe:
             if cfg_kwargs:
                 print(f"[fp8] teacher PerRow FP8 failed ({pe}); retrying with default PerTensor", flush=True)
                 used_gran = "per_tensor"
-                quantize_(model, Float8DynamicActivationFloat8WeightConfig(), filter_fn=_teacher_filter)
+                quantize_(model, _build_quant_config(Float8DynamicActivationFloat8WeightConfig), filter_fn=_teacher_filter)
             else:
                 raise
         model._fp8_teacher_granularity_used = used_gran

@@ -831,9 +831,18 @@ def train_online(args: argparse.Namespace) -> None:
         ok = maybe_enable_fp8_drafter(raw_drafter)
         print(f"[online-v2] FP8 Drafter enabled: {ok}", flush=True)
 
-    drafter = torch.compile(raw_drafter) if (args.compile and device.type == "cuda") else raw_drafter
     if args.compile and device.type == "cuda":
-        print("[online-v2] Enabled static-shape torch.compile(drafter)", flush=True)
+        import torch._inductor.config as inductor_cfg
+        inductor_cfg.coordinate_descent_tuning = False
+        inductor_cfg.coordinate_descent_check_all_directions = False
+        drafter = torch.compile(raw_drafter)
+        print(
+            f"[online-v2] Enabled static-shape torch.compile(drafter) "
+            f"(coordesc={inductor_cfg.coordinate_descent_tuning})",
+            flush=True,
+        )
+    else:
+        drafter = raw_drafter
 
     opt = torch.optim.AdamW(
         build_optimizer_param_groups(raw_drafter, weight_decay=args.weight_decay),

@@ -15,6 +15,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from qsa_dfly2 import data_v2 as dv  # noqa: E402
 from qsa_dfly2.fast_ops import (  # noqa: E402
+    _build_quant_config,
     _lk_dpace_from_logits_lean,
     _topk_dpace_from_logits,
     fast_chunked_lk_dpace_loss,
@@ -629,3 +630,24 @@ def test_gqa_sdpa_folded_matches_reference_forward_and_backward():
     )
     out_fb_q = _gqa_sdpa(q_base, k_base, v_base, mask_q, n_kv=n_kv, n_rep=n_rep)
     assert torch.allclose(out_fb_q, out_ref_q, atol=1e-6, rtol=1e-5)
+
+
+def test_build_quant_config_disables_inductor_mutation():
+    class _WithInductorFlag:
+        def __init__(self, granularity=None, set_inductor_config=True):
+            self.granularity = granularity
+            self.set_inductor_config = set_inductor_config
+
+    class _WithoutInductorFlag:
+        def __init__(self, granularity=None):
+            self.granularity = granularity
+
+    cfg_default = _build_quant_config(_WithInductorFlag, granularity="per_row")
+    assert cfg_default.set_inductor_config is False
+    assert cfg_default.granularity == "per_row"
+
+    cfg_explicit = _build_quant_config(_WithInductorFlag, set_inductor_config=True)
+    assert cfg_explicit.set_inductor_config is True
+
+    cfg_legacy = _build_quant_config(_WithoutInductorFlag, granularity="per_tensor")
+    assert cfg_legacy.granularity == "per_tensor"
