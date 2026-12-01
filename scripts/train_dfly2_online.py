@@ -409,7 +409,8 @@ class StratifiedTokenStream:
 
     def __init__(self, tokenizer, seq_len: int, seed: int = 2026, queue_size: int = 6, data_mix: str = "onpolicy",
                  split: str = "train", val_pct: float = 1.0, buckets: tuple[int, ...] = data_v2.DEFAULT_BUCKETS,
-                 gamma: int = 5, local_dir: str | None = None, ja_nothink_weight: float = 0.4) -> None:
+                 gamma: int = 5, local_dir: str | None = None, ja_nothink_weight: float = 0.4,
+                 ja_think_hf_id: str = data_v2.DEFAULT_JA_THINK_HF_ID) -> None:
         self.tokenizer = tokenizer
         self.stats: dict = {}
         self.seq_len = seq_len
@@ -431,7 +432,7 @@ class StratifiedTokenStream:
             stream_map = data_v2.build_domain_streams(
                 tokenizer, seq_len, gamma=gamma, seed=seed, split=split, val_pct=val_pct,
                 buckets=buckets, local_dir=local_dir, stats=self.stats,
-                ja_nothink_weight=ja_nothink_weight,
+                ja_nothink_weight=ja_nothink_weight, ja_think_hf_id=ja_think_hf_id,
             )
         elif data_mix == "onpolicy":
             # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus (all blended at exact seq_len units)
@@ -592,6 +593,7 @@ def build_resume_fingerprint(args: argparse.Namespace) -> dict:
         "teacher_top_k": int(args.teacher_top_k),
         "teacher_top_p": float(args.teacher_top_p),
         "ja_nothink_weight": float(args.ja_nothink_weight),
+        "ja_think_hf_id": str(getattr(args, "ja_think_hf_id", data_v2.DEFAULT_JA_THINK_HF_ID)),
         "select_metric": str(args.select_metric),
         "reinit_mtp_fusion": bool(args.reinit_mtp_fusion),
         "seq_len": int(args.seq_len),
@@ -746,6 +748,8 @@ def train_online(args: argparse.Namespace) -> None:
         "seq_buckets": args.seq_buckets,
         "val_pct": args.val_pct,
         "ja_nothink_weight": args.ja_nothink_weight,
+        "ja_think_hf_id": args.ja_think_hf_id,
+        "seed": args.seed,
         "dpace_target": args.dpace_target,
         "argmax_ce_weight": args.argmax_ce_weight,
         "teacher_temp": args.teacher_temp,
@@ -1020,7 +1024,7 @@ def train_online(args: argparse.Namespace) -> None:
     v2 = args.data_mix == "v2"
     buckets = tuple(int(x) for x in str(args.seq_buckets).split(",") if x.strip())
     stream_kw = dict(buckets=buckets, gamma=cfg.gamma, local_dir=args.data_local_dir, val_pct=args.val_pct,
-                     ja_nothink_weight=args.ja_nothink_weight)
+                     ja_nothink_weight=args.ja_nothink_weight, ja_think_hf_id=args.ja_think_hf_id)
     stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6,
                                    data_mix=args.data_mix, split="train", **stream_kw)
     print(f'[online-v2] Data mix: {args.data_mix}', flush=True)
@@ -1635,6 +1639,8 @@ def main() -> None:
                    help="v2 = Phase 5 doc-aligned pipeline (src/qsa_dfly2/data_v2.py); onpolicy = Phase 4 packed mix (kept for reproduction)")
     p.add_argument("--ja-nothink-weight", type=float, default=0.0,
                    help="share of takenoko NoThink rows inside JA domain (0.0 = 100%% Thinking-ON)")
+    p.add_argument("--ja-think-hf-id", type=str, default=data_v2.DEFAULT_JA_THINK_HF_ID,
+                   help="v2: HF dataset ID for Thinking-ON JA corpus (e.g. higa2515/ja-think-qwen38-27b-t10)")
     p.add_argument("--seq-buckets", type=str, default="1024,2048,4096,8192,16384",
                    help="v2: row length buckets (each row = one document, right-padded to the smallest bucket that fits, capped at --seq-len)")
     p.add_argument("--val-pct", type=float, default=1.0, help="v2: percent of documents held out for validation (stable hash)")

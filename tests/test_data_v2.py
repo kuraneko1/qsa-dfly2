@@ -683,3 +683,25 @@ def test_rclone_upload_timeout_and_uploader_tracks_best_step(tmp_path, monkeypat
     uploader.wait_idle()
     assert uploader.last_uploaded_best_step == 250
     assert [x[2] for x in seen] == ["best.safetensors", "manifest.json"]
+
+
+def test_ja_think_hf_id_override_and_resume_fingerprint():
+    default_ja = dv.make_sources(ja_nothink_weight=0.0)["ja"]
+    assert default_ja[0][0].hf_id == dv.DEFAULT_JA_THINK_HF_ID
+
+    custom_id = "higa2515/ja-think-qwen38-27b-t10"
+    custom_ja = dv.make_sources(ja_nothink_weight=0.0, ja_think_hf_id=custom_id)["ja"]
+    assert custom_ja[0][0].hf_id == custom_id
+
+    base = argparse.Namespace(
+        data_mix="v2", loss_mode="exact", dpace_target="overlap",
+        teacher_top_k=0, teacher_top_p=1.0, ja_nothink_weight=0.0,
+        select_metric="sampling_tau", reinit_mtp_fusion=False, seq_len=8192, weight_decay=0.01,
+    )
+    fp_omitted = build_resume_fingerprint(base)
+    assert fp_omitted["ja_think_hf_id"] == dv.DEFAULT_JA_THINK_HF_ID
+
+    fp_default = build_resume_fingerprint(argparse.Namespace(**(vars(base) | {"ja_think_hf_id": dv.DEFAULT_JA_THINK_HF_ID})))
+    fp_custom = build_resume_fingerprint(argparse.Namespace(**(vars(base) | {"ja_think_hf_id": custom_id})))
+    assert fp_omitted == fp_default
+    assert fp_custom != fp_default

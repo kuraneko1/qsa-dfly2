@@ -43,6 +43,7 @@ from typing import Callable, Iterator
 
 PAD_ID = 248044  # <|endoftext|>; never a label (mask False), only fills bucket padding
 DEFAULT_BUCKETS = (1024, 2048, 4096, 8192, 16384)
+DEFAULT_JA_THINK_HF_ID = "higa2515/ja-think-qwen38-27b"
 
 REASONING_INSTRUCTIONS = {
     "xhigh": (
@@ -310,9 +311,11 @@ MERO_DOMAIN = {"code": "code", "math": "math", "science": "en", "logic": "en"}
 JONAS_DOMAIN = {"code": "code", "math": "math", "chat": "en"}
 
 
-def make_sources(ja_nothink_weight: float = 0.4) -> dict[str, list[tuple[Source, float]]]:
+def make_sources(ja_nothink_weight: float = 0.4,
+                 ja_think_hf_id: str = DEFAULT_JA_THINK_HF_ID) -> dict[str, list[tuple[Source, float]]]:
     """Domain -> [(source, weight)] for the four trainer domains (math / code / en / ja)."""
     w_nt = max(0.0, min(1.0, float(ja_nothink_weight)))
+    ja_hf_id = (ja_think_hf_id or DEFAULT_JA_THINK_HF_ID).strip() or DEFAULT_JA_THINK_HF_ID
 
     def _id_key(r: dict) -> str | None:
         v = r.get("id")
@@ -348,7 +351,7 @@ def make_sources(ja_nothink_weight: float = 0.4) -> dict[str, list[tuple[Source,
                       keep=lambda r, d=dom: JONAS_DOMAIN.get(r.get("domain")) == d,
                       key_fn=_id_key)
 
-    own_ja = Source("ja_think", "higa2515/ja-think-qwen38-27b", "ja_think", "shard_*.jsonl", conv_own_ja, (),
+    own_ja = Source("ja_think", ja_hf_id, "ja_think", "shard_*.jsonl", conv_own_ja, (),
                     key_fn=_id_key)
     takenoko = Source("takenoko", "Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K", "takenoko", "*.jsonl",
                       conv_takenoko, (), key_fn=_id_key)
@@ -400,8 +403,9 @@ def domain_row_stream(dom_sources: list[tuple[Source, float]], tok, seq_len: int
 def build_domain_streams(tok, seq_len: int, gamma: int = 5, seed: int = 2026, split: str = "train",
                          val_pct: float = 1.0, buckets: tuple[int, ...] = DEFAULT_BUCKETS,
                          local_dir: str | None = None, stats: dict | None = None,
-                         ja_nothink_weight: float = 0.4) -> dict[str, Iterator]:
-    srcs = make_sources(ja_nothink_weight=ja_nothink_weight)
+                         ja_nothink_weight: float = 0.4,
+                         ja_think_hf_id: str = DEFAULT_JA_THINK_HF_ID) -> dict[str, Iterator]:
+    srcs = make_sources(ja_nothink_weight=ja_nothink_weight, ja_think_hf_id=ja_think_hf_id)
     return {dom: domain_row_stream(lst, tok, seq_len, buckets, gamma, seed + 101 * k, split, val_pct, local_dir, stats)
             for k, (dom, lst) in enumerate(srcs.items())}
 

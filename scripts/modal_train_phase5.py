@@ -180,6 +180,8 @@ def _execute_train(
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
     ja_nothink_weight: float = 0.0,
+    ja_think_hf_id: str = "higa2515/ja-think-qwen38-27b",
+    seed: int = 5001,
     dpace_target: str = "overlap",
     select_metric: str = "sampling_tau",
     reinit_mtp_fusion: bool = False,
@@ -277,6 +279,7 @@ def _execute_train(
             "--teacher-top-p", str(teacher_top_p),
             "--domain-loss-balance", "equal",
             "--ja-nothink-weight", str(ja_nothink_weight),
+            "--ja-think-hf-id", ja_think_hf_id,
             "--select-metric", select_metric,
             "--eval-temperature", "1.0",
             "--eval-top-k", "20",
@@ -292,7 +295,7 @@ def _execute_train(
             "--save-every", str(save_every),
             "--val-samples", str(val_samples),
             "--max-wall-min", str(max_wall_min),
-            "--seed", "5001",
+            "--seed", str(seed),
             "--data-mix", "v2",
             "--compile",
         ]
@@ -412,10 +415,10 @@ def _print_dry_run(cfg: dict, smoke: bool) -> None:
     print(f"APP / VOLUME      : {APP_NAME} / {VOLUME_NAME} -> /vol")
     print(f"GPU / CONTAINER   : RTX-PRO-6000 + 4vCPU + 32GiB (~${EST_TOTAL_USD_PER_HR:.2f}/hr = ${RTX_PRO_6000_GPU_USD_PER_HR:.2f} GPU + ${CONTAINER_OVERHEAD_USD_PER_HR:.2f} CPU/RAM)")
     print(f"TIMEOUT / WALLCAP : modal timeout={timeout_min}m | trainer --max-wall-min={cfg['max_wall_min']:.0f}m")
-    print(f"RUN_ID / STEPS    : {cfg['run_id']} / {cfg['steps']} (eval_every={cfg['eval_every']}, save_every={cfg['save_every']}, val_samples={cfg['val_samples']})")
+    print(f"RUN_ID / STEPS    : {cfg['run_id']} / {cfg['steps']} (eval_every={cfg['eval_every']}, save_every={cfg['save_every']}, val_samples={cfg['val_samples']}, seed={cfg['seed']})")
     print(f"OPT / LR / WD     : lr={cfg['lr']}, wd={cfg['weight_decay']} (no_decay norms/bias/gates/mask), warmup={cfg['warmup_steps']}")
     print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, chunk_blocks={cfg['chunk_blocks']}, 1024 anchors/seq")
-    print(f"DATA_MIX          : v2 (Thinking-ON, ja_nothink_weight={cfg['ja_nothink_weight']}, max_pos_offset={cfg['max_pos_offset']})")
+    print(f"DATA_MIX          : v2 (Thinking-ON, ja_think={cfg['ja_think_hf_id']}, ja_nothink_weight={cfg['ja_nothink_weight']}, max_pos_offset={cfg['max_pos_offset']})")
     print(f"LOSS / EVAL       : {cfg['loss_mode']} dpace_target={cfg['dpace_target']} t_topk={cfg['teacher_top_k']} t_topp={cfg['teacher_top_p']} | select={cfg['select_metric']} (T=1.0 k=20 p=0.95)")
     print(f"WARM_START        : {'DISABLED' if cfg['no_warm_start'] else cfg['warm_start_gdrive']}")
     print(f"GDRIVE_DEST       : {cfg['gdrive_dest'] or 'Modal Volume only (/vol/runs/' + cfg['run_id'] + ')'}")
@@ -446,6 +449,8 @@ def main(
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
     ja_nothink_weight: float = 0.0,
+    ja_think_hf_id: str = "higa2515/ja-think-qwen38-27b",
+    seed: int = 5001,
     dpace_target: str = "overlap",
     select_metric: str = "sampling_tau",
     reinit_mtp_fusion: bool = False,
@@ -474,6 +479,8 @@ def main(
         teacher_top_k=teacher_top_k,
         teacher_top_p=teacher_top_p,
         ja_nothink_weight=ja_nothink_weight,
+        ja_think_hf_id=ja_think_hf_id,
+        seed=seed,
         dpace_target=dpace_target,
         select_metric=select_metric,
         reinit_mtp_fusion=reinit_mtp_fusion,
@@ -513,6 +520,8 @@ if __name__ == "__main__":
     ap.add_argument("--teacher-top-k", type=int, default=0)
     ap.add_argument("--teacher-top-p", type=float, default=1.0)
     ap.add_argument("--ja-nothink-weight", type=float, default=0.0)
+    ap.add_argument("--ja-think-hf-id", default="higa2515/ja-think-qwen38-27b")
+    ap.add_argument("--seed", type=int, default=5001)
     ap.add_argument("--dpace-target", default="overlap")
     ap.add_argument("--select-metric", default="sampling_tau")
     ap.add_argument("--reinit-mtp-fusion", action="store_true")
