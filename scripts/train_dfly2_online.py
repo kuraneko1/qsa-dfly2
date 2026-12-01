@@ -1039,6 +1039,7 @@ def train_online(args: argparse.Namespace) -> None:
                         "tops": [t.cpu().pin_memory() for t in sample_gpu["tops"]],
                     }
                 )
+            sample_gpu = None
             del samples_gpu
     if v2:
         val_stream.close()
@@ -1245,6 +1246,7 @@ def train_online(args: argparse.Namespace) -> None:
                 },
                 None,
             )
+            print(f"[ckpt] saved step 0 baseline best.safetensors (best_tau={best_tau:.4f})", flush=True)
 
         for step in range(start_step + 1, args.steps + 1):
             if stop_flag.exists():
@@ -1379,6 +1381,7 @@ def train_online(args: argparse.Namespace) -> None:
                     d_ev_pairs.append((ev_d0, ev_d1))
                 else:
                     t_draft_sum += time.time() - _td0
+                sample_gpu = None
                 del samples_grp
 
             torch.nn.utils.clip_grad_norm_(raw_drafter.parameters(), 1.0)
@@ -1453,6 +1456,7 @@ def train_online(args: argparse.Namespace) -> None:
                         },
                         None,
                     )
+                    print(f"[ckpt] saved step {step} best.safetensors (best_tau={best_tau:.4f})", flush=True)
                     mirror_file(best_path, None)
                     if gdrive_uploader is not None:
                         gdrive_uploader.submit([(best_path, "best.safetensors"), (out_dir / "manifest.json", "manifest.json")])
@@ -1472,6 +1476,7 @@ def train_online(args: argparse.Namespace) -> None:
                     },
                     ckpt_dir / "resume_state.pt",
                 )
+                print(f"[ckpt] saved step {step} resume_state.pt", flush=True)
     except BaseException:
         failed = True
         raise

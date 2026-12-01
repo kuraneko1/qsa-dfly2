@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import os
 import subprocess
 import sys
@@ -70,21 +71,31 @@ image = (
         "mv /tmp/rc/rclone-*-linux-amd64/rclone /usr/local/bin/rclone && "
         "chmod 0755 /usr/local/bin/rclone && rm -rf /tmp/rc /tmp/rc.zip"
     )
-    .pip_install("torch", index_url="https://download.pytorch.org/whl/cu128")
+    .pip_install("torch", "torchao", index_url="https://download.pytorch.org/whl/cu128")
     .run_commands(
-        "python3 -c 'import torch; print(f\"torch=={torch.__version__}\")' > /tmp/torch-constraints.txt && "
+        "python3 -c 'import torch, torchao; "
+        "print(f\"torch=={torch.__version__}\\ntorchao=={torchao.__version__}\")' "
+        "> /tmp/torch-constraints.txt && "
         "pip install --no-cache-dir -c /tmp/torch-constraints.txt "
         "--extra-index-url https://download.pytorch.org/whl/cu128 "
-        "torchao 'accelerate>=1.0' 'transformers>=5.0' datasets safetensors huggingface_hub "
+        "'accelerate>=1.0' 'transformers>=5.0' datasets safetensors huggingface_hub "
         "flash-linear-attention pyyaml einops pyarrow hf_transfer"
     )
-    .run_commands("pip install --no-cache-dir --only-binary=:all: causal-conv1d || true")
     .run_commands(
-        "python3 -c 'import torch, torchao, accelerate, transformers, datasets, safetensors, fla; "
-        "arches = torch.cuda.get_arch_list(); "
+        "pip install --no-cache-dir -c /tmp/torch-constraints.txt "
+        "--extra-index-url https://download.pytorch.org/whl/cu128 "
+        "--only-binary=:all: causal-conv1d || true"
+    )
+    .run_commands(
+        "python3 -c '"
+        "import torch, torchao, accelerate, transformers, datasets, safetensors, fla; "
+        "from torchao.float8 import Float8LinearConfig, convert_to_float8_training; "
+        "from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, quantize_; "
+        "assert (torch.version.cuda or \"\").startswith(\"12.8\"), f\"unexpected cuda {torch.version.cuda}\"; "
+        "arches = torch.cuda.get_arch_list() or (getattr(torch._C, \"_cuda_getArchFlags\", lambda: \"\")() or \"\").split(); "
         "assert any(\"120\" in a or \"12.0\" in a for a in arches), f\"missing sm_120 in {arches}\"; "
-        "print(\"MODAL_IMAGE_DEPS_OK\", torch.__version__, torch.version.cuda, arches, "
-        "\"accel\", accelerate.__version__, \"tf\", transformers.__version__)'"
+        "print(\"MODAL_IMAGE_DEPS_OK\", torch.__version__, \"torchao\", torchao.__version__, "
+        "\"cuda\", torch.version.cuda, arches, \"accel\", accelerate.__version__, \"tf\", transformers.__version__)'"
     )
     .add_local_dir(
         str(REPO_ROOT / "src" / "qsa_dfly2"),
@@ -101,6 +112,42 @@ image = (
         remote_path="/app/configs/draft_vocab",
     )
 )
+
+
+def _summarize_run_result(
+    out_dir: Path,
+    run_id: str,
+    requested_steps: int,
+    train_steps_observed: int,
+    is_smoke: bool,
+) -> dict:
+    manifest_path = out_dir / "manifest.json"
+    summary: dict = {}
+    if manifest_path.is_file():
+        summary = json.loads(manifest_path.read_text(encoding="utf-8")).get("summary", {})
+    final_status = str(summary.get("status", "unknown"))
+    completed_step = int(summary.get("completed_step", -1))
+    best_step = int(summary.get("best_step", -1))
+    best_tau = summary.get("best_tau")
+    result = {
+        "run_id": run_id,
+        "requested_steps": requested_steps,
+        "completed_step": completed_step,
+        "steps_trained_this_call": train_steps_observed,
+        "best_step": best_step,
+        "best_tau": best_tau,
+        "out_dir": str(out_dir),
+        "status": final_status,
+    }
+    if is_smoke:
+        if final_status != "done" or completed_step < requested_steps:
+            raise RuntimeError(f"Smoke run incomplete: {result}")
+        if train_steps_observed <= 0:
+            raise RuntimeError(
+                f"Smoke run trained 0 new steps (completed checkpoint already exists under {out_dir}; "
+                f"use a fresh --run-id): {result}"
+            )
+    return result
 
 
 def _execute_train(
@@ -127,9 +174,27 @@ def _execute_train(
     warm_start_gdrive: str = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors",
     gdrive_dest: str = "",
     no_warm_start: bool = False,
+    is_smoke: bool = False,
 ) -> dict:
     """Shared container body for smoke and full runs with periodic Volume commits."""
     try:
+        import torch
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA not available inside Modal GPU container")
+        cc = torch.cuda.get_device_capability(0)
+        arches = torch.cuda.get_arch_list()
+        gpu_name = torch.cuda.get_device_name(0)
+        print(
+            f"[modal] GPU={gpu_name} cc=sm_{cc[0]}{cc[1]} torch={torch.__version__} "
+            f"cuda={torch.version.cuda} arches={arches}",
+            flush=True,
+        )
+        if cc < (12, 0) or not any("120" in a or "12.0" in a for a in arches):
+            raise RuntimeError(
+                f"Blackwell sm_120 verification failed: cc={cc}, torch={torch.__version__}, arches={arches}"
+            )
+
         cache_hf = Path("/vol/cache/huggingface")
         cache_ind = Path("/vol/cache/torchinductor")
         cache_tri = Path("/vol/cache/triton")
@@ -222,6 +287,7 @@ def _execute_train(
         log_path = out_dir / "train.log"
         print(f"[modal] starting: {' '.join(cmd)}", flush=True)
         last_commit = time.time()
+        train_steps_observed = 0
         with log_path.open("ab") as log_f:
             proc = subprocess.Popen(
                 cmd,
@@ -237,8 +303,10 @@ def _execute_train(
                 sys.stdout.flush()
                 log_f.write(line.encode("utf-8", errors="replace"))
                 log_f.flush()
+                if "[step " in line and "] loss=" in line:
+                    train_steps_observed += 1
                 now = time.time()
-                if ("[step 00001/" in line) or ("[eval " in line) or (now - last_commit >= 900.0):
+                if ("[step 00001/" in line) or ("[ckpt] " in line) or (now - last_commit >= 900.0):
                     try:
                         vol.commit()
                         last_commit = now
@@ -247,7 +315,13 @@ def _execute_train(
             rc = proc.wait()
         if rc != 0:
             raise RuntimeError(f"train_dfly2_online.py exited with code {rc}")
-        return {"run_id": run_id, "steps": steps, "out_dir": str(out_dir), "status": "ok"}
+        return _summarize_run_result(
+            out_dir=out_dir,
+            run_id=run_id,
+            requested_steps=steps,
+            train_steps_observed=train_steps_observed,
+            is_smoke=is_smoke,
+        )
     finally:
         vol.commit()
 
@@ -262,7 +336,7 @@ def _execute_train(
     secrets=RUNTIME_SECRETS,
 )
 def run_smoke(**kwargs) -> dict:
-    return _execute_train(**kwargs)
+    return _execute_train(is_smoke=True, **kwargs)
 
 
 @app.function(
@@ -275,7 +349,7 @@ def run_smoke(**kwargs) -> dict:
     secrets=RUNTIME_SECRETS,
 )
 def run_train(**kwargs) -> dict:
-    return _execute_train(**kwargs)
+    return _execute_train(is_smoke=False, **kwargs)
 
 
 def _resolve_params(
@@ -325,7 +399,11 @@ def _print_dry_run(cfg: dict, smoke: bool) -> None:
     print(f"WARM_START        : {'DISABLED' if cfg['no_warm_start'] else cfg['warm_start_gdrive']}")
     print(f"GDRIVE_DEST       : {cfg['gdrive_dest'] or 'Modal Volume only (/vol/runs/' + cfg['run_id'] + ')'}")
     print(f"SECRETS_DETECTED  : {', '.join(_LOCAL_SECRET_KEYS) if _LOCAL_SECRET_KEYS else 'none (HF_TOKEN missing!)'}")
-    print(f"EST_TOTAL_COST    : ~${est_usd:.2f}{compile_note} (hard timeout ceiling ~${(timeout_min / 60.0) * EST_TOTAL_USD_PER_HR:.2f})")
+    print(
+        f"EST_TOTAL_COST    : ~${est_usd:.2f}{compile_note} "
+        f"(requested-resource estimate at {timeout_min}m timeout ~${(timeout_min / 60.0) * EST_TOTAL_USD_PER_HR:.2f}; "
+        f"actual CPU/RAM bursts bill higher)"
+    )
 
 
 @app.local_entrypoint()

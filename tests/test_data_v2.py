@@ -23,7 +23,7 @@ from qsa_dfly2.fast_ops import (  # noqa: E402
     sampling_acceptance_metrics,
 )
 from qsa_dfly2.model import DFly2Config, DFly2Drafter  # noqa: E402
-from train_dfly2 import write_manifest  # noqa: E402
+from train_dfly2 import save_weights, write_manifest  # noqa: E402
 from train_dfly2_online import (  # noqa: E402
     StratifiedTokenStream,
     build_optimizer_param_groups,
@@ -559,3 +559,25 @@ def test_gather_block_kv_fixed_matches_naive_bshd():
     out_bshd = torch.nn.functional.scaled_dot_product_attention(q, ctx_k, ctx_v, attn_mask=ctx_mask)
     out_ref = torch.nn.functional.scaled_dot_product_attention(q, ref_k, ref_v, attn_mask=ctx_mask)
     assert torch.allclose(out_bshd, out_ref, atol=1e-6, rtol=1e-5)
+
+
+def test_save_weights_atomic_and_cleans_tmp(tmp_path, monkeypatch):
+    from safetensors import torch as st_torch
+
+    out_path = tmp_path / "best.safetensors"
+    sd_init = {"w": torch.tensor([1.0, 2.0], dtype=torch.float32)}
+    saved = save_weights(sd_init, out_path)
+    assert saved == out_path
+    assert not (tmp_path / "best.safetensors.tmp").exists()
+    assert torch.equal(st_torch.load_file(str(out_path))["w"], sd_init["w"])
+
+    def _boom_save_file(_tensors, path_str):
+        Path(path_str).write_bytes(b"partial-corrupt")
+        raise RuntimeError("simulated disk error")
+
+    monkeypatch.setattr(st_torch, "save_file", _boom_save_file)
+    with pytest.raises(RuntimeError, match="simulated disk error"):
+        save_weights({"w": torch.tensor([9.0, 9.0], dtype=torch.float32)}, out_path)
+
+    assert not (tmp_path / "best.safetensors.tmp").exists()
+    assert torch.equal(st_torch.load_file(str(out_path))["w"], sd_init["w"])

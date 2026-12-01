@@ -33,8 +33,8 @@
    - **最適化・損失**: `build_optimizer_param_groups`（1D / Norm / Bias / `inj_gate` / `mask_emb` は `weight_decay=0.0`）、`sort_domains_by_length`、`domain_chunk_divisor` (`equal`)、`dpace_target="overlap"`、`select_metric="sampling_tau"`。
 4. **`scripts/modal_train_phase5.py`**
    - **GPU & 実コスト**: Modal `RTX-PRO-6000` (96GB) + `cpu=4` + `memory=32768`（実効合計 **約 $3.48/時** = GPU $3.03 + CPU/RAM 約 $0.45）。
-   - **イメージ依存修正**: `accelerate>=1.0` を明示し、`torch` + `torchao` + `transformers>=5.0` 等を単一 `pip_install(..., extra_index_url=cu128)` で統一解決、イメージビルド時に `import torch, torchao, accelerate, transformers, datasets, safetensors, fla` を検証。
-   - **予算上限＆定期永続化**: スモーク用 `run_smoke`（`timeout=45m` / `--max-wall-min 35` / `warmup_steps=10`、上限約 $2.61）と本番用 `run_train`（`timeout=6h` / `--max-wall-min 330`、上限約 $20.88）を分離。stdout 監視で Step 1 / 各 eval / 15 分ごとに `vol.commit()` 実行＋`warm_path` アトミック保存＋起動前 `HF_TOKEN` 事前検証。
+   - **イメージ依存修正**: `torch` + `torchao` を `cu128` index へ統一固定し、`accelerate>=1.0`・`transformers>=5.0` 等と `causal-conv1d` へ `/tmp/torch-constraints.txt` を適用。CPU ビルド時は `CUDA_ARCH_FLAGS`＋`torch.version.cuda`＋`torchao` FP8 API を確認し、GPU コンテナ起動直後に `sm_120` と `get_device_capability(0)` を実機検証。
+   - **予算管理＆定期永続化**: スモーク用 `run_smoke`（`timeout=45m` / `--max-wall-min 35` / `warmup_steps=10`、45分タイムアウト時の要求リソース基準目安 約 $2.61、CPU/RAM 実使用超過分は追加課金）と本番用 `run_train`（`timeout=6h` / `--max-wall-min 330`、6時間タイムアウト時の要求リソース基準目安 約 $20.88）を分離。stdout 監視で Step 1 / `[ckpt]`（原子保存完了後）/ 15 分ごとに `vol.commit()` 実行＋`warm_path` アトミック保存＋起動前 `HF_TOKEN` 事前検証＋`manifest.json` による完走確認（`--smoke` での途中停止・0-step 再利用を検知して失敗扱い）。
 5. **`scripts/gen_ja_think_vllm.py` & `colab/launch_gen_ja_think.sh`**
    - `T=1.0, top_p=0.95, top_k=20, greedy_ratio=0.0`、`reasoning_effort="xhigh"` 明示、レコード単位の `top_p`/`top_k`/`reasoning_effort` メタ記録、`RequestOutputKind.DELTA`、`16384`/`20480`、Drive 経由跨ぎ VM 再開。
 
@@ -70,7 +70,7 @@ Stage 0 のキャッシュ上で以下のみに絞って比較（`--teacher-batc
 ```bash
 modal run scripts/modal_train_phase5.py --steps 1500
 ```
-- Hard timeout `6h`（上限 ~$20.88）、Trainer 側 `--max-wall-min 330`（5.5h 到達で正常中断＋`resume_state.pt` 原子保存）。
+- Timeout `6h`（6時間タイムアウト時の要求リソース基準目安 約 $20.88、CPU/RAM 実使用超過分は追加課金）、Trainer 側 `--max-wall-min 330`（5.5h 到達で正常中断＋`resume_state.pt` 原子保存）。
 - 合計見積：**Stage 0 (~$1) + Stage 1 (~$1.5) + Stage 2 (~$20) ≒ $22.5**（$30 枠内）。
 
 ### Stage 3: 次期改善テーマ
@@ -81,9 +81,9 @@ modal run scripts/modal_train_phase5.py --steps 1500
 
 ## 5. RTX PRO 6000（`sm_120`）向け追加最適化（反映済み）
 
-1. **Blackwell `cu128` + `sm_120` ロック**: `scripts/modal_train_phase5.py` で `torch`（`--index-url https://download.pytorch.org/whl/cu128`）を先行固定し、`-c /tmp/torch-constraints.txt` で後続依存が `cu126` へ上書きするリスクを遮断。ビルド時に `torch.cuda.get_arch_list()` 内の `sm_120` 対応を検証。
+1. **Blackwell `cu128` + `sm_120` ロック**: `scripts/modal_train_phase5.py` で `torch`・`torchao` を `https://download.pytorch.org/whl/cu128` へ先行固定し、`/tmp/torch-constraints.txt` をメイン依存および `causal-conv1d` へ適用して `cu126` 混在や上書きを遮断。CPU ビルド時は `CUDA_ARCH_FLAGS`＋`torch.version.cuda`＋`torchao` FP8 API を検証し、GPU コンテナ起動直後に `sm_120` 対応を実機確認。
 2. **コンパイルキャッシュ再利用**: `TORCHINDUCTOR_FX_GRAPH_CACHE=1` と `TORCHINDUCTOR_AUTOGRAD_CACHE=1` を `/vol/cache/torchinductor` と併用し、Modal 再起動間のグラフ再コンパイル時間を短縮。
 3. **GDDR7 帯域削減**:
    - `src/qsa_dfly2/fast_ops.py`: `gather_block_kv_fixed` で `[H_kv, S, D]` を先に 1 回だけ `SHD` 転置してから `index_select` し、巨大な `[A, H_kv, K, D]` 中間コピーなしに直接 SDPA `BSHD` ストライドを生成。
    - `scripts/modal_train_phase5.py`: `--chunk-blocks 128`（`anchor_batch=128` 1 回分）を既定化し、248K 語彙 `lm_head` の読み出し回数を半減。
-   - `scripts/train_dfly2_online.py`: `torch.set_float32_matmul_precision("high")` を設定し、`val_cache` 構築時の 27B 教師実行を長さソート＋`teacher_batch` バッチ化で 2 倍高速化。
+   - `scripts/train_dfly2_online.py`: `torch.set_float32_matmul_precision("high")` を設定し、`val_cache` 構築時の 27B 教師実行を長さソート＋`teacher_batch` バッチ化で最適化（実測短縮幅は Stage 0 で確認）。

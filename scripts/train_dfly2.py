@@ -57,20 +57,41 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def save_weights(state_dict: dict[str, torch.Tensor], path: Path) -> Path:
-    """Save weights as safetensors when available, falling back to .pt."""
+    """Atomically save weights as safetensors when available, falling back to .pt."""
     path.parent.mkdir(parents=True, exist_ok=True)
     cpu_sd = {k: v.detach().cpu().contiguous() for k, v in state_dict.items()}
     try:
         from safetensors.torch import save_file
 
-        if path.suffix != ".safetensors":
-            path = path.with_suffix(".safetensors")
-        save_file(cpu_sd, str(path))
-        return path
+        target_path = path if path.suffix == ".safetensors" else path.with_suffix(".safetensors")
+        tmp_path = target_path.with_name(target_path.name + ".tmp")
+        try:
+            save_file(cpu_sd, str(tmp_path))
+            os.replace(tmp_path, target_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return target_path
     except ImportError:
         pt_path = path.with_suffix(".pt")
-        torch.save(cpu_sd, pt_path)
+        tmp_path = pt_path.with_name(pt_path.name + ".tmp")
+        try:
+            torch.save(cpu_sd, tmp_path)
+            os.replace(tmp_path, pt_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return pt_path
 
 
@@ -103,7 +124,7 @@ def mirror_file(src: Path, mirror_dir: Path | None, rel_name: str | None = None)
 
 def write_manifest(out_dir: Path, cfg: DFly2Config, summary: dict[str, Any], mirror_dir: Path | None) -> None:
     cfg_path = out_dir / "config.json"
-    cfg_path.write_text(json.dumps(dataclasses.asdict(cfg), indent=2), encoding="utf-8")
+    _atomic_write_text(cfg_path, json.dumps(dataclasses.asdict(cfg), indent=2))
     mirror_file(cfg_path, mirror_dir)
 
     files = []
@@ -123,7 +144,7 @@ def write_manifest(out_dir: Path, cfg: DFly2Config, summary: dict[str, Any], mir
         "files": files,
     }
     m_path = out_dir / "manifest.json"
-    m_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _atomic_write_text(m_path, json.dumps(manifest, indent=2))
     mirror_file(m_path, mirror_dir)
 
 
