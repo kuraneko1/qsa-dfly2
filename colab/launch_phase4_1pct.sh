@@ -26,7 +26,7 @@ CHUNK_BLOCKS="${CHUNK_BLOCKS:-64}"
 LOSS_MODE="${LOSS_MODE:-topk}"          # "topk" (fast) or "exact"
 TOPK="${TOPK:-128}"
 SEED="${SEED:-4096}"
-DATA_MIX="${DATA_MIX:-onpolicy}"                    # Distinct from Phase 3 (2026) so stream order is fresh
+DATA_MIX="${DATA_MIX:-onpolicy}"                    # Phase 4 reproduction; set DATA_MIX=v2 for the Phase 5 doc-aligned pipeline
 FP8_TEACHER="${FP8_TEACHER:-1}"
 FP8_DRAFTER="${FP8_DRAFTER:-1}"
 USE_COMPILE="${USE_COMPILE:-1}"
@@ -203,6 +203,7 @@ PYEOF
 colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/__init__.py" /content/qsa-dfly2/src/qsa_dfly2/__init__.py
 colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/model.py" /content/qsa-dfly2/src/qsa_dfly2/model.py
 colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/fast_ops.py" /content/qsa-dfly2/src/qsa_dfly2/fast_ops.py
+colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/data_v2.py" /content/qsa-dfly2/src/qsa_dfly2/data_v2.py
 colab upload -s "${SESSION}" "${REPO_DIR}/scripts/train_dfly2.py" /content/qsa-dfly2/scripts/train_dfly2.py
 colab upload -s "${SESSION}" "${REPO_DIR}/scripts/train_dfly2_online.py" /content/qsa-dfly2/scripts/train_dfly2_online.py
 colab upload -s "${SESSION}" "$HOME/.config/rclone/rclone.conf" /root/.config/rclone/rclone.conf

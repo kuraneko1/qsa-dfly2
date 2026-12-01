@@ -10,6 +10,12 @@ Upgrades in v2:
 3. Per-Domain Val Tau Logging: Fixed held-out validation set (3 per domain = 12 seqs) logs
    both overall val_tau and per-domain domain_tau={math, code, en, ja} for WebUI switching.
 4. Zero-disk online distillation + FLA 0.6.0 + W8A8 FP8 Teacher/Drafter + static-shape torch.compile.
+
+Phase 5 (``--data-mix v2``, default): one document per row from src/qsa_dfly2/data_v2.py (no orphaned
+document tails, no cross-document context, official Qwen3.8 chat format, generated-token masks, held-out val
+split), anchors only on generated tokens from the first response token on (no 64-token floor, no 15% non-assistant
+share, sampled without replacement), D-PACE weights on the teacher argmax (``--dpace-target``), optional argmax CE,
+and a greedy-chain validation metric (``greedy_tau``) used for best-checkpoint selection.
 """
 
 from __future__ import annotations
@@ -34,9 +40,11 @@ from safetensors.torch import load_file as st_load
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from qsa_dfly2 import data_v2
 from qsa_dfly2.fast_ops import (
     fast_chunked_lk_dpace_loss,
     gather_block_kv_fixed,
+    greedy_chain_metrics,
     maybe_enable_fp8_drafter,
     maybe_enable_fp8_teacher,
 )
@@ -373,8 +381,11 @@ def _blend_streams(primary: Iterator, secondary: Iterator, secondary_every: int 
 class StratifiedTokenStream:
     """4 dedicated per-domain background queues (math / code / en / ja) for stratified balanced batching."""
 
-    def __init__(self, tokenizer, seq_len: int, seed: int = 2026, queue_size: int = 6, data_mix: str = "onpolicy") -> None:
+    def __init__(self, tokenizer, seq_len: int, seed: int = 2026, queue_size: int = 6, data_mix: str = "onpolicy",
+                 split: str = "train", val_pct: float = 1.0, buckets: tuple[int, ...] = data_v2.DEFAULT_BUCKETS,
+                 gamma: int = 5, local_dir: str | None = None) -> None:
         self.tokenizer = tokenizer
+        self.stats: dict = {}
         self.seq_len = seq_len
         self.seed = seed
         self.data_mix = data_mix
@@ -388,7 +399,14 @@ class StratifiedTokenStream:
         def _pack_txt(it: Iterator[str], doc_start: int) -> Iterator[tuple[list[int], list[bool], list[int]]]:
             return _pack_text_to_seq_stream(it, tokenizer, seq_len, self._asst_prefix, self._im_end_id, doc_id_start=doc_start)
 
-        if data_mix == "onpolicy":
+        if data_mix == "v2":
+            # Phase 5: one document per row (no orphaned tails / cross-doc context), official chat format,
+            # generated-token masks only, no raw web text, held-out split (see src/qsa_dfly2/data_v2.py).
+            stream_map = data_v2.build_domain_streams(
+                tokenizer, seq_len, gamma=gamma, seed=seed, split=split, val_pct=val_pct,
+                buckets=buckets, local_dir=local_dir, stats=self.stats,
+            )
+        elif data_mix == "onpolicy":
             # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus (all blended at exact seq_len units)
             dao_en = _infinite_pretokenized_stream("DaoCloud/Qwen3.8-27B-Drafter-SFT", seq_len, seed + 11)
             whittle_math = _infinite_pretokenized_stream("logic65/whittle-distill-qwen3.8-27b", seq_len, seed + 12)
@@ -442,7 +460,7 @@ class StratifiedTokenStream:
                 continue
             if isinstance(item, tuple) and len(item) == 3:
                 ids, msk, doc = item
-                if len(ids) == self.seq_len:
+                if 0 < len(ids) <= self.seq_len:  # v2 rows are bucketed (<= seq_len); legacy rows == seq_len
                     _emit(ids, msk, doc)
                 continue
             elif isinstance(item, tuple) and len(item) == 2:
@@ -562,6 +580,13 @@ def train_online(args: argparse.Namespace) -> None:
         "max_pos_offset": args.max_pos_offset,
         "loss_mode": args.loss_mode,
         "topk": args.topk,
+        "data_mix": args.data_mix,
+        "seq_buckets": args.seq_buckets,
+        "val_pct": args.val_pct,
+        "dpace_target": args.dpace_target,
+        "argmax_ce_weight": args.argmax_ce_weight,
+        "select_metric": args.select_metric,
+        "eval_draft_vocab": str(args.eval_draft_vocab) if args.eval_draft_vocab else None,
         "fp8_teacher": args.fp8_teacher,
         "fp8_drafter": args.fp8_drafter,
         "compile": args.compile,
@@ -668,8 +693,9 @@ def train_online(args: argparse.Namespace) -> None:
                 if not _line.strip():
                     continue
                 _d = json.loads(_line)
-                if _d.get("phase") == "eval" and _d.get("mean_tau") is not None:
-                    best_tau = max(best_tau, float(_d["mean_tau"]))
+                _sel_key = "greedy_tau" if args.select_metric == "greedy_tau" else "mean_tau"
+                if _d.get("phase") == "eval" and _d.get(_sel_key) is not None:
+                    best_tau = max(best_tau, float(_d[_sel_key]))
                 if _d.get("phase") == "train" and int(_d.get("step", 0)) <= start_step:
                     if total_teacher_tokens == 0 and _d.get("total_teacher_m_tok") is not None:
                         total_teacher_tokens = int(round(float(_d["total_teacher_m_tok"]) * 1e6))
@@ -726,7 +752,21 @@ def train_online(args: argparse.Namespace) -> None:
     @torch.no_grad()
     def run_teacher_batch_on_gpu(seqs_cpu: list[torch.Tensor]) -> list[dict]:
         """Run 27B Teacher on a batch of equal-length sequences (B=2 halves weight HBM reads!)."""
-        if len(seqs_cpu) == 1 or len({int(s.shape[0]) for s in seqs_cpu}) > 1:
+        lens = [int(s.shape[0]) for s in seqs_cpu]
+        if len(seqs_cpu) > 1 and len(set(lens)) > 1:
+            # v2 rows come in length buckets: right-pad to the longest (causal teacher -> earlier positions are
+            # unaffected), keep the batched forward, slice every capture back to its own length.
+            lmax = max(lens)
+            padded = [torch.cat((s, torch.full((lmax - s.shape[0],), data_v2.PAD_ID, dtype=s.dtype))) for s in seqs_cpu]
+            outs = run_teacher_batch_on_gpu(padded)
+            for o, L in zip(outs, lens):
+                o["input_ids"] = o["input_ids"][:L]
+                o["last_hidden"] = o["last_hidden"][:L]
+                o["ks"] = [k[:, :L] for k in o["ks"]]
+                o["vs"] = [v[:, :L] for v in o["vs"]]
+                o["tops"] = [t[:L] for t in o["tops"]]
+            return outs
+        if len(seqs_cpu) == 1:
             out_list = []
             for s in seqs_cpu:
                 inp = s.to(device, non_blocking=True)
@@ -761,14 +801,27 @@ def train_online(args: argparse.Namespace) -> None:
         return run_teacher_batch_on_gpu([seq_ids_cpu])[0]
 
     # 4. Stratified 4-Domain Token Stream + Balanced Fixed Val Set (val_per_domain each)
-    stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6, data_mix=args.data_mix)
+    v2 = args.data_mix == "v2"
+    buckets = tuple(int(x) for x in str(args.seq_buckets).split(",") if x.strip())
+    stream_kw = dict(buckets=buckets, gamma=cfg.gamma, local_dir=args.data_local_dir, val_pct=args.val_pct)
+    stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed, queue_size=6,
+                                   data_mix=args.data_mix, split="train", **stream_kw)
     print(f'[online-v2] Data mix: {args.data_mix}', flush=True)
+    # v2: validation rows come from the held-out split only (never trained on); legacy: first rows of the stream
+    val_stream = (StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=args.seed + 7, queue_size=2,
+                                        data_mix="v2", split="val", **stream_kw) if v2 else stream)
+    draft_vocab_mask = None
+    if args.eval_draft_vocab is not None:
+        ids_dv = [int(x) for x in args.eval_draft_vocab.read_text().split()]
+        draft_vocab_mask = torch.zeros(head_w.shape[0], dtype=torch.bool, device=device)
+        draft_vocab_mask[torch.tensor([i for i in ids_dv if 0 <= i < head_w.shape[0]], device=device)] = True
+        print(f"[online-v2] greedy eval restricted to draft vocab {args.eval_draft_vocab} ({int(draft_vocab_mask.sum())} ids)", flush=True)
     val_per_dom = max(1, args.val_samples // len(DOMAINS))
     val_cache: dict[str, list[dict]] = {d: [] for d in DOMAINS}
     print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs)...", flush=True)
     for dom in DOMAINS:
         for _ in range(val_per_dom):
-            seq_cpu, msk_cpu, doc_cpu = stream.next_seq(dom)
+            seq_cpu, msk_cpu, doc_cpu = val_stream.next_seq(dom)
             sample_gpu = run_teacher_on_gpu(seq_cpu)
             val_cache[dom].append(
                 {
@@ -782,6 +835,8 @@ def train_online(args: argparse.Namespace) -> None:
                 }
             )
             del sample_gpu
+    if v2:
+        val_stream.close()
     torch.cuda.empty_cache()
     print(f"[online-v2] Val set ready. Starting stratified online training for {args.steps} steps!", flush=True)
 
@@ -832,6 +887,9 @@ def train_online(args: argparse.Namespace) -> None:
         dom_val_tau: dict[str, float] = {}
         all_val_taus: list[float] = []
         all_vslots: list[list[float]] = []
+        g_sum: dict[str, float] = {}
+        g_n: dict[str, int] = {}
+        g_slots = torch.zeros(cfg.gamma, dtype=torch.float64)
         with torch.no_grad():
             for dom in DOMAINS:
                 d_taus = []
@@ -844,17 +902,30 @@ def train_online(args: argparse.Namespace) -> None:
                         "tops": [t.to(device, non_blocking=True) for t in vs_cpu["tops"]],
                     }
                     sl = int(vs_gpu["input_ids"].shape[0])
-                    lo_v = min(64, max(8, sl // 8))
-                    hi_v = sl - cfg.gamma - 2
-                    v_asst, v_any = build_anchor_pools(vs_cpu["anchor_mask"], vs_cpu["doc_id"], lo_v, hi_v, cfg.gamma)
-                    v_pool = v_asst if v_asst.numel() >= args.anchor_batch else v_any
-                    if v_pool.numel() >= args.anchor_batch:
+                    if v2:
+                        v_pool = data_v2.anchor_pool_v2(vs_cpu["anchor_mask"], vs_cpu["doc_id"], cfg.gamma)
+                        if v_pool.numel() == 0:
+                            del vs_gpu
+                            continue
                         pick = torch.linspace(0, v_pool.numel() - 1, steps=args.anchor_batch).long()
                         v_anchors = v_pool[pick].to(device, non_blocking=True)
                     else:
-                        v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
-                    dh_v, th_v, _ = forward_anchors(vs_gpu, v_anchors, is_eval=True)
+                        lo_v = min(64, max(8, sl // 8))
+                        hi_v = sl - cfg.gamma - 2
+                        v_asst, v_any = build_anchor_pools(vs_cpu["anchor_mask"], vs_cpu["doc_id"], lo_v, hi_v, cfg.gamma)
+                        v_pool = v_asst if v_asst.numel() >= args.anchor_batch else v_any
+                        if v_pool.numel() >= args.anchor_batch:
+                            pick = torch.linspace(0, v_pool.numel() - 1, steps=args.anchor_batch).long()
+                            v_anchors = v_pool[pick].to(device, non_blocking=True)
+                        else:
+                            v_anchors = torch.linspace(lo_v, hi_v, steps=args.anchor_batch, device=device).long()
+                    dh_v, th_v, tgt_v = forward_anchors(vs_gpu, v_anchors, is_eval=True)
                     vt, vslots = compute_slot_acceptance_metrics(dh_v, th_v, head_w, target_norm)
+                    gt, gslots, gn = greedy_chain_metrics(dh_v, th_v, head_w, tgt_v, target_norm, draft_vocab_mask,
+                                                          chunk_blocks=args.chunk_blocks)
+                    g_sum[dom] = g_sum.get(dom, 0.0) + gt * gn
+                    g_n[dom] = g_n.get(dom, 0) + gn
+                    g_slots += torch.tensor(gslots, dtype=torch.float64) * gn
                     d_taus.append(vt)
                     all_val_taus.append(vt)
                     all_vslots.append(vslots)
@@ -862,6 +933,10 @@ def train_online(args: argparse.Namespace) -> None:
                 dom_val_tau[dom] = round(sum(d_taus) / max(1, len(d_taus)), 4)
         val_tau = sum(all_val_taus) / max(1, len(all_val_taus))
         mean_vslots = [round(sum(s[i] for s in all_vslots) / max(1, len(all_vslots)), 4) for i in range(cfg.gamma)]
+        g_total = max(1, sum(g_n.values()))
+        greedy_tau = sum(g_sum.values()) / g_total
+        dom_greedy = {d: round(g_sum[d] / max(1, g_n[d]), 4) for d in g_sum}
+        greedy_slots = [round(float(x) / g_total, 4) for x in g_slots]
         append_metric(
             metrics_path,
             {
@@ -872,11 +947,23 @@ def train_online(args: argparse.Namespace) -> None:
                 "mean_tau": round(val_tau, 4),
                 "domain_tau": dom_val_tau,
                 "slot_acc": mean_vslots,
+                "greedy_tau": round(greedy_tau, 4),
+                "domain_greedy_tau": dom_greedy,
+                "greedy_slot_acc": greedy_slots,
+                "select_metric": args.select_metric,
                 "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
                 "elapsed_sec": round(elapsed_offset + (time.time() - t0), 2),
             },
             None,
         )
+        print(
+            f"[eval {eval_step:05d}] greedy_tau={greedy_tau:.4f} slots={greedy_slots} | "
+            + " ".join(f"{k}={v:.3f}" for k, v in dom_greedy.items())
+            + f" || prob val_tau={val_tau:.4f}",
+            flush=True,
+        )
+        if args.select_metric == "greedy_tau":
+            return greedy_tau, dom_greedy, greedy_slots
         return val_tau, dom_val_tau, mean_vslots
 
     n_chunks_per_seq = args.anchors_per_seq // args.anchor_batch
@@ -897,7 +984,7 @@ def train_online(args: argparse.Namespace) -> None:
             v0, dom_v0, _ = run_validation(0)
             best_tau = v0
             dstr0 = " ".join(f"{k}={v:.3f}" for k, v in dom_v0.items())
-            print(f"[eval 00000] baseline val_tau={v0:.4f} | {dstr0}", flush=True)
+            print(f"[eval 00000] baseline {args.select_metric}={v0:.4f} | {dstr0}", flush=True)
 
         for step in range(start_step + 1, args.steps + 1):
             if stop_flag.exists():
@@ -927,14 +1014,29 @@ def train_online(args: argparse.Namespace) -> None:
             tb = max(1, min(len(DOMAINS), args.teacher_batch))
             t_ev_pairs: list[tuple] = []
             d_ev_pairs: list[tuple] = []
+            # Fetch the step's rows first so the loss normaliser (number of micro-chunks) is known up front.
+            rows_step = {d: stream.next_seq(d) for d in DOMAINS}
+            if v2:
+                anchors_step = {
+                    d: data_v2.sample_anchors(data_v2.anchor_pool_v2(rows_step[d][1], rows_step[d][2], cfg.gamma),
+                                              args.anchors_per_seq, args.anchor_batch)
+                    for d in DOMAINS
+                }
+                chunks_step = {d: int(anchors_step[d].numel()) // args.anchor_batch for d in DOMAINS}
+            else:
+                chunks_step = {d: n_chunks_per_seq for d in DOMAINS}
+            total_micro_step = sum(chunks_step.values())
+            if total_micro_step == 0:
+                print(f"[step {step:05d}] no valid anchors in this step's rows; skipped", flush=True)
+                continue
             for gi in range(0, len(DOMAINS), tb):
                 dom_grp = DOMAINS[gi : gi + tb]
-                pairs_grp = [stream.next_seq(d) for d in dom_grp]
+                pairs_grp = [rows_step[d] for d in dom_grp]
                 seqs_grp = [p[0] for p in pairs_grp]
                 msks_grp = [p[1] for p in pairs_grp]
                 docs_grp = [p[2] for p in pairs_grp]
-                for s in seqs_grp:
-                    step_teacher_toks += int(s.shape[0])
+                for dc in docs_grp:
+                    step_teacher_toks += int((dc >= 0).sum())  # real tokens only (v2 rows are padded)
 
                 if device.type == "cuda":
                     ev_t0 = torch.cuda.Event(enable_timing=True)
@@ -959,12 +1061,18 @@ def train_online(args: argparse.Namespace) -> None:
                     seq_len = int(sample_gpu["input_ids"].shape[0])
                     lo = min(64, max(8, seq_len // 8))
                     hi = seq_len - cfg.gamma - 2
-                    v_asst_cpu, v_any_cpu = build_anchor_pools(msk_cpu, doc_cpu, lo, hi, cfg.gamma)
-                    valid_asst = v_asst_cpu.to(device, non_blocking=True) if v_asst_cpu.numel() >= 32 else None
-                    valid_any = v_any_cpu.to(device, non_blocking=True) if v_any_cpu.numel() >= 32 else None
+                    valid_asst = valid_any = None
+                    if not v2:
+                        v_asst_cpu, v_any_cpu = build_anchor_pools(msk_cpu, doc_cpu, lo, hi, cfg.gamma)
+                        valid_asst = v_asst_cpu.to(device, non_blocking=True) if v_asst_cpu.numel() >= 32 else None
+                        valid_any = v_any_cpu.to(device, non_blocking=True) if v_any_cpu.numel() >= 32 else None
                     dom_dh, dom_th = None, None
-                    for c_idx in range(n_chunks_per_seq):
-                        if valid_asst is not None and valid_any is not None:
+                    n_chunks_dom = chunks_step[dom]
+                    anchors_dom = anchors_step[dom].to(device, non_blocking=True) if v2 else None
+                    for c_idx in range(n_chunks_dom):
+                        if v2:
+                            anchors = anchors_dom[c_idx * args.anchor_batch : (c_idx + 1) * args.anchor_batch]
+                        elif valid_asst is not None and valid_any is not None:
                             n_asst = int(args.anchor_batch * 0.85)
                             n_unif = args.anchor_batch - n_asst
                             a_idx = torch.randint(0, valid_asst.numel(), (n_asst,), device=device)
@@ -986,10 +1094,12 @@ def train_online(args: argparse.Namespace) -> None:
                             dpace_alpha=0.5,
                             loss_mode=args.loss_mode,
                             topk=args.topk,
-                        ) / total_micro
+                            dpace_target=args.dpace_target,
+                            argmax_ce_weight=args.argmax_ce_weight,
+                        ) / total_micro_step
                         loss.backward()
                         accum_loss_t += loss.detach()
-                        if is_tau_step and c_idx == n_chunks_per_seq - 1:
+                        if is_tau_step and c_idx == n_chunks_dom - 1:
                             dom_dh, dom_th = draft_h.detach(), teacher_h
                     if is_tau_step and dom_dh is not None:
                         dtau, dslots = compute_slot_acceptance_metrics(dom_dh[:32], dom_th[:32], head_w, target_norm)
@@ -1011,7 +1121,7 @@ def train_online(args: argparse.Namespace) -> None:
                 t_draft_sum = sum(e0.elapsed_time(e1) for e0, e1 in d_ev_pairs) / 1000.0
 
             total_teacher_tokens += step_teacher_toks
-            step_draft_toks = total_micro * args.anchor_batch * cfg.gamma
+            step_draft_toks = total_micro_step * args.anchor_batch * cfg.gamma
             total_draft_tokens += step_draft_toks
             last_loss = float(accum_loss_t.item())
 
@@ -1055,7 +1165,7 @@ def train_online(args: argparse.Namespace) -> None:
             if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps):
                 val_tau, dom_val_tau, _ = run_validation(step)
                 dstr_v = " ".join(f"{k}={v:.3f}" for k, v in dom_val_tau.items())
-                print(f"[eval {step:05d}] val_tau={val_tau:.4f} (best={best_tau:.4f}) | {dstr_v}", flush=True)
+                print(f"[eval {step:05d}] {args.select_metric}={val_tau:.4f} (best={best_tau:.4f}) | {dstr_v}", flush=True)
                 if val_tau > best_tau:
                     best_tau = val_tau
                     best_path = save_weights(raw_drafter.state_dict(), out_dir / "best.safetensors")
@@ -1192,7 +1302,19 @@ def main() -> None:
     p.add_argument("--save-every", type=int, default=150)
     p.add_argument("--val-samples", type=int, default=12)
     p.add_argument("--seed", type=int, default=2026)
-    p.add_argument("--data-mix", choices=["onpolicy", "offpolicy"], default="onpolicy", help="onpolicy = 80% Qwen3.8-27B self-generated + 20% QSA long-ctx")
+    p.add_argument("--data-mix", choices=["v2", "onpolicy", "offpolicy"], default="v2",
+                   help="v2 = Phase 5 doc-aligned pipeline (src/qsa_dfly2/data_v2.py); onpolicy = Phase 4 packed mix (kept for reproduction)")
+    p.add_argument("--seq-buckets", type=str, default="1024,2048,4096,8192,16384",
+                   help="v2: row length buckets (each row = one document, right-padded to the smallest bucket that fits, capped at --seq-len)")
+    p.add_argument("--val-pct", type=float, default=1.0, help="v2: percent of documents held out for validation (stable hash)")
+    p.add_argument("--data-local-dir", type=str, default=None,
+                   help="v2: read sources from local files (layout of scripts/build_draft_vocab.py) instead of the HF Hub")
+    p.add_argument("--dpace-target", choices=["teacher_argmax", "data", "overlap"], default="teacher_argmax",
+                   help="token whose drafter prob drives D-PACE weights: teacher argmax matches greedy verification")
+    p.add_argument("--argmax-ce-weight", type=float, default=0.0, help="optional aux CE on the teacher argmax (greedy deploy); try 0.1-0.3")
+    p.add_argument("--eval-draft-vocab", type=Path, default=None, help="restrict the drafter argmax in greedy eval to this shortlist (engine --draft-vocab-file)")
+    p.add_argument("--select-metric", choices=["greedy_tau", "val_tau"], default="greedy_tau",
+                   help="best.safetensors selection: greedy_tau (greedy chain acceptance) or the Phase 4 probabilistic val_tau")
     p.add_argument("--fp8-teacher", action="store_true")
     p.add_argument("--fp8-drafter", action="store_true")
     p.add_argument("--compile", action="store_true")
