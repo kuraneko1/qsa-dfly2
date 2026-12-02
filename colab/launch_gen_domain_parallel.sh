@@ -97,8 +97,11 @@ if [ "${PARALLEL_3}" -eq 1 ]; then
   sleep "${PARALLEL_STAGGER_SEC}"
   "$0" --domain en   --worker-id w0 --chunks "${CHUNKS_EN}"   --max-wall-min "${MAX_WALL_MIN}" $([ "${KEEP_ALIVE}" -eq 0 ] && echo "--stop-on-done" || echo "--keep-alive") $([ "${ALLOW_GATE_WARNINGS}" -eq 1 ] && echo "--allow-gate-warnings") &
   PID_EN=$!
-  wait "${PID_CODE}" "${PID_MATH}" "${PID_EN}"
-  exit $?
+  RC=0
+  wait "${PID_CODE}" || RC=1
+  wait "${PID_MATH}" || RC=1
+  wait "${PID_EN}" || RC=1
+  exit "${RC}"
 fi
 
 if [ -z "${POOL_FILE}" ]; then
@@ -244,22 +247,21 @@ if [ -z "${ACQUIRED}" ]; then
   exit 1
 fi
 
-# 2. Upload scripts, src/qsa_dfly2/data_v2.py, frozen pool & rclone.conf
+# 2. Upload scripts, stub __init__.py + data_v2.py, and rclone.conf (avoid importing qsa_dfly2.model on Colab)
 timeout 30 colab exec --session "${SESSION}" --timeout 20 -f /dev/stdin << PYEOF
-import os
+import os, pathlib
 for d in ["/content/qsa-dfly2/scripts", "/content/qsa-dfly2/src/qsa_dfly2", "/root/.config/rclone", "${REMOTE_DIR}/${WORKER_ID}"]:
     os.makedirs(d, exist_ok=True)
+pathlib.Path("/content/qsa-dfly2/src/qsa_dfly2/__init__.py").write_text("", encoding="utf-8")
 PYEOF
 colab upload -s "${SESSION}" "${REPO_DIR}/scripts/gen_ja_think_vllm.py" /content/qsa-dfly2/scripts/gen_ja_think_vllm.py
 colab upload -s "${SESSION}" "${REPO_DIR}/scripts/gen_domain_think_vllm.py" /content/qsa-dfly2/scripts/gen_domain_think_vllm.py
-colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/__init__.py" /content/qsa-dfly2/src/qsa_dfly2/__init__.py
 colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/data_v2.py" /content/qsa-dfly2/src/qsa_dfly2/data_v2.py
-colab upload -s "${SESSION}" "${POOL_FILE}" "${REMOTE_DIR}/prompts_pool.json"
 colab upload -s "${SESSION}" "$HOME/.config/rclone/rclone.conf" /root/.config/rclone/rclone.conf
 
-# 3. Install rclone + vllm + datasets only if missing (fast when warm VM reused)
-echo "[$(date -Is)] Ensuring rclone + vllm setup on ${SESSION}..."
-timeout 300 colab exec --session "${SESSION}" --timeout 280 -f /dev/stdin << PYEOF
+# 3. Install rclone + vllm + datasets only if missing, and fetch frozen prompts_pool.json fast from GDrive
+echo "[$(date -Is)] Ensuring rclone + vllm + prompts_pool.json on ${SESSION}..."
+POOL_STATE="$(timeout 300 colab exec --session "${SESSION}" --timeout 280 -f /dev/stdin << PYEOF
 import os, subprocess, pathlib, zipfile, shutil, importlib.util
 tok = "${HF_TOKEN}"
 if tok:
@@ -274,10 +276,27 @@ if shutil.which("rclone") is None:
         shutil.move("/tmp/" + m, "/usr/local/bin/rclone")
     os.chmod("/usr/local/bin/rclone", 0o755)
     os.remove("/tmp/rc.zip")
+pool_dst = "${REMOTE_DIR}/prompts_pool.json"
+if not os.path.exists(pool_dst) and "${GDRIVE_DEST}" and "${GDRIVE_DEST}".lower() != "none":
+    tmp_p = pool_dst + ".tmp"
+    rc = subprocess.run([
+        "rclone", "copyto", "--timeout=60s", "--contimeout=30s", "--retries=3",
+        "${GDRIVE_DEST}/prompts_pool.json", tmp_p,
+    ])
+    if rc.returncode == 0 and os.path.exists(tmp_p) and os.path.getsize(tmp_p) > 0:
+        os.replace(tmp_p, pool_dst)
+    elif os.path.exists(tmp_p):
+        os.remove(tmp_p)
 if importlib.util.find_spec("vllm") is None or importlib.util.find_spec("datasets") is None:
     subprocess.run("pip install -q vllm datasets", shell=True, check=True)
-print("SETUP_OK")
+print("SETUP_OK", "POOL_READY=" + str(int(os.path.exists(pool_dst))))
 PYEOF
+)"
+echo "[$(date -Is)] Setup status: ${POOL_STATE}"
+if ! echo "${POOL_STATE}" | grep -q "POOL_READY=1"; then
+  echo "[$(date -Is)] Falling back to direct colab upload for ${POOL_FILE}..."
+  colab upload -s "${SESSION}" "${POOL_FILE}" "${REMOTE_DIR}/prompts_pool.json"
+fi
 
 # 4. Launch generator detached on Colab (with clear previous manifest check)
 echo "[$(date -Is)] Launching gen_domain_think_vllm.py (${DOMAIN}/${WORKER_ID}, chunks=${CHUNKS:-ALL})..."
