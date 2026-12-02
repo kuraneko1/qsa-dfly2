@@ -88,6 +88,29 @@ def parse_greedy_efforts(spec: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def parse_effort_max_tokens(spec: str) -> dict[str, int]:
+    """Parse comma-separated ``effort:tokens`` overrides (e.g. ``'low:6144,medium:8192,xhigh:12288,none:4096'``)."""
+    text = (spec or "").strip()
+    if not text:
+        return {}
+    out: dict[str, int] = {}
+    for part in text.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"Invalid effort_max_tokens entry {item!r}; expected 'effort:tokens'")
+        eff_raw, tok_raw = item.split(":", 1)
+        eff = eff_raw.strip()
+        if eff not in VALID_GREEDY_EFFORTS:
+            raise ValueError(f"Unsupported effort {eff!r} in effort_max_tokens; expected one of {VALID_GREEDY_EFFORTS}")
+        toks = int(tok_raw.strip())
+        if toks < 64:
+            raise ValueError(f"effort_max_tokens[{eff!r}]={toks} must be >= 64")
+        out[eff] = toks
+    return out
+
+
 def parse_chunk_range(spec: str) -> tuple[int, int] | None:
     """Parse inclusive chunk range ``'0-0'``, ``'1-19'``, or ``'5'``."""
     text = (spec or "").strip()
@@ -548,6 +571,8 @@ def main() -> None:
     p.add_argument("--mode", type=str, default="mixed", choices=["think", "nothink", "mixed"])
     p.add_argument("--effort-mix", type=str, default="low:0.50,medium:0.35,xhigh:0.15",
                    help="Fallback weighted reasoning_effort mix when pool rows lack per-item effort")
+    p.add_argument("--effort-max-tokens", type=str, default="",
+                   help="Optional per-effort max_tokens cap override, e.g. 'low:6144,medium:8192,xhigh:12288,none:4096'")
     p.add_argument("--quantization", type=str, default="fp8", choices=["fp8", "none"])
     p.add_argument("--gpu-mem-util", type=float, default=0.93)
     p.add_argument("--log-interval-sec", type=float, default=60.0)
@@ -566,6 +591,7 @@ def main() -> None:
     chunk_range = parse_chunk_range(args.chunks)
     effort_weights = parse_effort_mix(args.effort_mix) if args.mode in ("think", "mixed") else [("none", 1.0)]
     greedy_efforts = parse_greedy_efforts(args.greedy_efforts)
+    effort_max_tokens = parse_effort_max_tokens(args.effort_max_tokens)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = (args.out_dir / worker_tag) if worker_tag else args.out_dir
@@ -740,7 +766,10 @@ def main() -> None:
                 tools=item.get("tools"),
             )
             p_ids = tokenizer.encode(p_str, add_special_tokens=False)
-            cap = int(item.get("max_tokens_cap") or args.max_tokens)
+            if effort in effort_max_tokens:
+                cap = effort_max_tokens[effort]
+            else:
+                cap = int(item.get("max_tokens_cap") or args.max_tokens)
             eff_max_toks = clamp_max_tokens(len(p_ids), min(args.max_tokens, cap), args.max_model_len)
             if eff_max_toks < 32:
                 total_skipped_long += 1
@@ -942,6 +971,7 @@ def main() -> None:
         "effort_mix": args.effort_mix,
         "pool_think_effort_weights": slice_think_eff,
         "max_tokens": args.max_tokens,
+        "effort_max_tokens": effort_max_tokens,
         "max_model_len": args.max_model_len,
         "temperature": args.temperature,
         "top_p": args.top_p,

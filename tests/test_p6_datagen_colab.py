@@ -375,3 +375,31 @@ def test_datagen_monitor_webui_log_parser() -> None:
     # Verify HTML renders without formatting errors
     html = dmw.render_html("tok123")
     assert "Phase 6 DFly-SFT" in html and "tok123" in html
+
+
+def test_effort_max_tokens_override_and_session_pin_dry_run() -> None:
+    caps = gdt.parse_effort_max_tokens("low:6144,medium:8192,xhigh:12288,none:4096")
+    assert caps == {"low": 6144, "medium": 8192, "xhigh": 12288, "none": 4096}
+    assert gdt.parse_effort_max_tokens("") == {}
+    with pytest.raises(ValueError):
+        gdt.parse_effort_max_tokens("bogus:1000")
+    with pytest.raises(ValueError):
+        gdt.parse_effort_max_tokens("low:16")
+
+    res = subprocess.run(
+        [
+            str(REPO_ROOT / "colab" / "launch_gen_domain_parallel.sh"),
+            "--domain", "math",
+            "--session", "p6gen-en-w0-g4b",
+            "--effort-max-tokens", "low:6144,medium:8192,xhigh:12288,none:4096",
+            "--chunks", "0-23",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = res.stdout
+    assert "pinned=p6gen-en-w0-g4b" in out
+    assert "effort_max_tokens=low:6144,medium:8192,xhigh:12288,none:4096" in out
+    assert "chunks=0-23 keep_alive=1" in out

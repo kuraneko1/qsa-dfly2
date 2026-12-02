@@ -19,11 +19,13 @@ export PATH="$HOME/.local/bin:$PATH"
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 DOMAIN="${DOMAIN:-code}"
 WORKER_ID="${WORKER_ID:-w0}"
+PINNED_SESSION="${PINNED_SESSION:-}"
 CHUNKS="${CHUNKS:-}"
 POOL_FILE="${POOL_FILE:-}"
 GDRIVE_DEST="${GDRIVE_DEST:-}"
 MODEL_ID="${MODEL_ID:-Qwen/Qwen3.8-27B}"
 MODE="${MODE:-mixed}"
+EFFORT_MAX_TOKENS="${EFFORT_MAX_TOKENS:-}"
 SHARD_SIZE="${SHARD_SIZE:-500}"
 MAX_TOKENS="${MAX_TOKENS:-12288}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-20480}"
@@ -44,9 +46,11 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
     --worker-id) WORKER_ID="$2"; shift 2 ;;
+    --session) PINNED_SESSION="$2"; shift 2 ;;
     --chunks) CHUNKS="$2"; shift 2 ;;
     --pool-file) POOL_FILE="$2"; shift 2 ;;
     --gdrive-dest) GDRIVE_DEST="$2"; shift 2 ;;
+    --effort-max-tokens) EFFORT_MAX_TOKENS="$2"; shift 2 ;;
     --max-wall-min) MAX_WALL_MIN="$2"; shift 2 ;;
     --pilot) PILOT=1; shift ;;
     --parallel-3) PARALLEL_3=1; shift ;;
@@ -121,11 +125,11 @@ if [ "${DRY_RUN}" -eq 1 ]; then
   cat << SUMMARY
 === Phase 6 Parallel Generator (Colab G4 vLLM FP8) Dry-Run ===
 REPO_DIR      : ${REPO_DIR}
-BASE_SESSION  : ${BASE_SESSION}
+BASE_SESSION  : ${BASE_SESSION}${PINNED_SESSION:+ (pinned=${PINNED_SESSION})}
 DOMAIN/WORKER : domain=${DOMAIN} worker_id=${WORKER_ID} chunks=${CHUNKS:-ALL} keep_alive=${KEEP_ALIVE}
 POOL_FILE     : ${POOL_FILE}
 MODEL_ID      : ${MODEL_ID} (mode=${MODE}, quant=${QUANTIZATION}, T=${TEMPERATURE}, top_p=${TOP_P}, top_k=${TOP_K}, greedy=${GREEDY_RATIO})
-CONTEXT       : max_tokens=${MAX_TOKENS}, max_model_len=${MAX_MODEL_LEN}, max_wall_min=${MAX_WALL_MIN}
+CONTEXT       : max_tokens=${MAX_TOKENS}, effort_max_tokens=${EFFORT_MAX_TOKENS:-pool_default}, max_model_len=${MAX_MODEL_LEN}, max_wall_min=${MAX_WALL_MIN}
 GDRIVE_DEST   : ${GDRIVE_DEST} (worker subdir=${GDRIVE_DEST}/${WORKER_ID})
 SUMMARY
   exit 0
@@ -200,46 +204,53 @@ cleanup_extra_sessions() {
 }
 
 for ROUND in $(seq 1 200); do
-  EXISTING="$(colab sessions 2>/dev/null | grep -oE "\[${BASE_SESSION}(-[a-z0-9]+)?\]" | tr -d '[]' | head -n 1 || true)"
-  if [ -n "${EXISTING}" ]; then
-    SESSION="${EXISTING}"
-    ACQUIRED="existing_warm"
+  ACTIVE_SESS_LIST="$(colab sessions 2>/dev/null || true)"
+  if [ -n "${PINNED_SESSION}" ] && printf '%s\n' "${ACTIVE_SESS_LIST}" | grep -qF "[${PINNED_SESSION}]"; then
+    SESSION="${PINNED_SESSION}"
+    ACQUIRED="pinned_warm"
   else
-    rm -f "${WINNER_FILE}"
-    PIDS=()
-    for TAG in g4a g4b; do
-      [ -s "${WINNER_FILE}" ] && break
-      SNAME="${BASE_SESSION}-${TAG}"
-      echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: G4 (${SNAME})..."
-      (
-        if timeout "${REQ_TIMEOUT}" colab new --session "${SNAME}" --gpu G4 < /dev/null; then
-          [ ! -s "${WINNER_FILE}" ] && echo "${SNAME}:G4" > "${WINNER_FILE}"
+    PINNED_SESSION=""
+    EXISTING="$(printf '%s\n' "${ACTIVE_SESS_LIST}" | grep -oE "\[${BASE_SESSION}(-[a-z0-9]+)?\]" | tr -d '[]' | head -n 1 || true)"
+    if [ -n "${EXISTING}" ]; then
+      SESSION="${EXISTING}"
+      ACQUIRED="existing_warm"
+    else
+      rm -f "${WINNER_FILE}"
+      PIDS=()
+      for TAG in g4a g4b; do
+        [ -s "${WINNER_FILE}" ] && break
+        SNAME="${BASE_SESSION}-${TAG}"
+        echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: G4 (${SNAME})..."
+        (
+          if timeout "${REQ_TIMEOUT}" colab new --session "${SNAME}" --gpu G4 < /dev/null; then
+            [ ! -s "${WINNER_FILE}" ] && echo "${SNAME}:G4" > "${WINNER_FILE}"
+          fi
+        ) &
+        PIDS+=($!)
+        sleep "${STAGGER_SEC}"
+      done
+      while true; do
+        if [ -s "${WINNER_FILE}" ]; then
+          for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+          wait "${PIDS[@]}" 2>/dev/null || true
+          break
         fi
-      ) &
-      PIDS+=($!)
-      sleep "${STAGGER_SEC}"
-    done
-    while true; do
+        ANY_ALIVE=0
+        for pid in "${PIDS[@]}"; do kill -0 "$pid" 2>/dev/null && ANY_ALIVE=1 && break; done
+        [ "$ANY_ALIVE" -eq 0 ] && break
+        sleep 1
+      done
       if [ -s "${WINNER_FILE}" ]; then
-        for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
-        wait "${PIDS[@]}" 2>/dev/null || true
-        break
+        SESSION="$(cut -d: -f1 "${WINNER_FILE}")"
+        ACQUIRED="G4"
+        sleep 1
+        cleanup_extra_sessions "${SESSION}"
       fi
-      ANY_ALIVE=0
-      for pid in "${PIDS[@]}"; do kill -0 "$pid" 2>/dev/null && ANY_ALIVE=1 && break; done
-      [ "$ANY_ALIVE" -eq 0 ] && break
-      sleep 1
-    done
-    if [ -s "${WINNER_FILE}" ]; then
-      SESSION="$(cut -d: -f1 "${WINNER_FILE}")"
-      ACQUIRED="G4"
-      sleep 1
-      cleanup_extra_sessions "${SESSION}"
     fi
   fi
 
   if [ -n "${ACQUIRED}" ]; then
-    VRAM_OK="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << 'PYEOF' 2>/dev/null || echo "FAIL"
+    VRAM_OK="$(colab_exec_retry 35 25 << 'PYEOF' 2>/dev/null || echo "FAIL"
 import torch
 gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
 name = torch.cuda.get_device_properties(0).name
@@ -250,9 +261,17 @@ PYEOF
     if echo "${VRAM_OK}" | grep -q "OK=1"; then
       notify "gpu_ready" "Phase6 生成 G4確保 (${DOMAIN}/${WORKER_ID})" "${VRAM_OK} (${SESSION}, ${ACQUIRED})"
       break
-    else
+    elif echo "${VRAM_OK}" | grep -q "OK=0"; then
       colab stop -s "${SESSION}" || true
-      cleanup_extra_sessions ""
+      [ "${ACQUIRED}" != "pinned_warm" ] && cleanup_extra_sessions ""
+      PINNED_SESSION=""
+      SESSION="${BASE_SESSION}"
+      ACQUIRED=""
+    else
+      # Transient connection failure: clear pinned only if session vanished from server
+      if ! colab sessions 2>/dev/null | grep -qF "[${SESSION}]"; then
+        PINNED_SESSION=""
+      fi
       SESSION="${BASE_SESSION}"
       ACQUIRED=""
     fi
@@ -417,6 +436,8 @@ cmd = [
 ]
 if "${CHUNKS}":
     cmd.extend(["--chunks", "${CHUNKS}"])
+if "${EFFORT_MAX_TOKENS}":
+    cmd.extend(["--effort-max-tokens", "${EFFORT_MAX_TOKENS}"])
 if "${ALLOW_GATE_WARNINGS}" == "1":
     cmd.append("--allow-gate-warnings")
 logf = open("${REMOTE_DIR}/${WORKER_ID}/gen.log", "wb")
@@ -427,6 +448,7 @@ print("GEN_PID:", proc.pid, "ALIVE:", proc.poll() is None)
 PYEOF
 
 # 5. Watch until manifest_${WORKER_ID}.json finishes; KEEP_ALIVE=1 leaves warm VM running!
+CONSEC_EXEC_FAIL=0
 while true; do
   STATUS="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << PYEOF 2>/dev/null || echo "EXEC_FAIL"
 import os, json, subprocess
@@ -448,6 +470,20 @@ print(f"ALIVE={int(alive)} DONE={done} STATUS={status or 'running'} LAST={tail}"
 PYEOF
 )"
   echo "[$(date -Is)] ${STATUS}"
+  if [ "${STATUS}" = "EXEC_FAIL" ]; then
+    CONSEC_EXEC_FAIL=$((CONSEC_EXEC_FAIL + 1))
+    if [ "${CONSEC_EXEC_FAIL}" -ge 10 ]; then
+      if ! colab sessions 2>/dev/null | grep -qF "[${SESSION}]"; then
+        echo "[$(date -Is)] ERROR: Session ${SESSION} lost/preempted; exiting for outer resume."
+        notify "train_error" "Phase6 VM喪失 (${DOMAIN}/${WORKER_ID})" "セッション ${SESSION} が消失したため終了します（GDriveから再開可能）。"
+        exit 2
+      fi
+      CONSEC_EXEC_FAIL=0
+    fi
+    sleep 45
+    continue
+  fi
+  CONSEC_EXEC_FAIL=0
   if echo "${STATUS}" | grep -q "DONE=1"; then
     if [ "${KEEP_ALIVE}" -eq 0 ]; then
       echo "[$(date -Is)] Batch COMPLETE & uploaded to ${GDRIVE_DEST}/${WORKER_ID}! Stopping ${SESSION} (--stop-on-done)."

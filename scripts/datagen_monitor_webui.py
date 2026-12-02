@@ -436,12 +436,8 @@ class DatagenMonitorState:
             gdrive_map = {k: list(v) for k, v in self._gdrive_files.items()}
             peeks = {k: dict(v) for k, v in self._peeks.items()}
 
-        workers: list[dict[str, Any]] = []
-        total_gen_tok_s = 0.0
-        total_done = 0
-        total_target = 0
-        active_gpus = 0
-
+        session_by_name = {s.get("name", ""): s for s in sessions if s.get("name")}
+        parsed_by_dom: dict[str, tuple[dict[str, Any], dict[str, Any], float, Path]] = {}
         for dom in doms:
             pool_rep_path = self.runs_root / "p6_prompt_pools" / dom / "pool_report.json"
             pool_report: dict[str, Any] = {}
@@ -464,18 +460,37 @@ class DatagenMonitorState:
                     log_text = ""
 
             parsed = parse_worker_log(log_text, chunk_size=chunk_size, pool_total=pool_total)
+            parsed_by_dom[dom] = (parsed, pool_report, log_mtime, launch_log_path)
 
-            # Match live session from `colab sessions` cleanly by domain prefix
+        # Pass 1: let actively-running workers claim their exact log session (prevents stale completed domain stealing a reused VM)
+        claimed_sessions: dict[str, str] = {}
+        for dom in doms:
+            parsed = parsed_by_dom[dom][0]
+            sname = parsed.get("session", "")
+            if parsed.get("phase") not in ("idle", "done") and sname in session_by_name and sname not in claimed_sessions:
+                claimed_sessions[sname] = dom
+
+        workers: list[dict[str, Any]] = []
+        total_gen_tok_s = 0.0
+        total_done = 0
+        total_target = 0
+
+        for dom in doms:
+            parsed, pool_report, log_mtime, launch_log_path = parsed_by_dom[dom]
             matched_sess = None
-            for sess in sessions:
-                sname = sess.get("name", "")
-                if sname.startswith(f"p6gen-{dom}-"):
-                    matched_sess = sess
-                    break
+            sname = parsed.get("session", "")
+            if sname in session_by_name and claimed_sessions.get(sname) == dom:
+                matched_sess = session_by_name[sname]
+            else:
+                for sess in sessions:
+                    cand = sess.get("name", "")
+                    if cand.startswith(f"p6gen-{dom}-") and cand not in claimed_sessions:
+                        matched_sess = sess
+                        claimed_sessions[cand] = dom
+                        break
             if matched_sess:
                 parsed["live_session"] = matched_sess
                 parsed["session"] = matched_sess["name"]
-                active_gpus += 1
             else:
                 parsed["live_session"] = None
 
@@ -524,7 +539,7 @@ class DatagenMonitorState:
             },
             "summary": {
                 "domains": doms,
-                "active_vms": active_gpus if sessions else (usage.get("active_assignments") or 0),
+                "active_vms": len(sessions) if sessions else (usage.get("active_assignments") or 0),
                 "combined_gen_tok_s": round(total_gen_tok_s, 1),
                 "total_done": total_done,
                 "total_target": total_target,
@@ -547,10 +562,17 @@ class DatagenMonitorState:
         if not VALID_DOMAIN_RE.match(domain) or domain not in self._effective_domains():
             return 400, {"error": f"Unknown domain {domain!r}"}
 
-        # Refresh session list cleanly first
-        self._refresh_colab_cli()
-        with self._lock:
-            matched = next((s for s in self._sessions if s.get("name", "").startswith(f"p6gen-{domain}-")), None)
+        # Refresh session list cleanly first and match the worker's assigned (possibly pinned/reused) VM
+        snap = self.refresh_once(force_colab=True, force_gdrive=False)
+        worker_entry = next((w for w in snap.get("workers", []) if w.get("domain") == domain), None)
+        matched = worker_entry.get("live_session") if worker_entry else None
+        if not matched and worker_entry and worker_entry.get("session"):
+            sname = worker_entry["session"]
+            with self._lock:
+                matched = next((s for s in self._sessions if s.get("name") == sname), None)
+        if not matched:
+            with self._lock:
+                matched = next((s for s in self._sessions if s.get("name", "").startswith(f"p6gen-{domain}-")), None)
         if not matched:
             return 409, {"error": f"No live Colab session active for domain {domain!r}"}
         sess_name = matched["name"]
@@ -684,7 +706,7 @@ def render_html(token: str) -> str:
   }}
   .grid-3 {{
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
     gap: 14px;
     align-items: start;
   }}
