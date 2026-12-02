@@ -65,6 +65,7 @@ To close the `en` (`2.9199`) and `code` (`3.0791`) deficit vs `math` (`4.0399`) 
 1. **EOS & Repetition Loop Filtering**: Loop detectors + clean `<|im_end|>` check (`finish_reason == "stop"`), plus logging per-effort counts and `effort_stop_counts` (trainable rows after loop/truncation filtering) in `manifest.json`.
 2. **Held-Out Split, Anti-Leakage Decontamination & Revision Pinning**: Deterministic `~1%` hash held-out split (`is_heldout`), fail-fast normalized prompt-hash removal (`--decontam-file` raises `FileNotFoundError` if path is missing), and mandatory HF revision pinning (`--en-think-revision`, `--code-think-revision`, `--math-think-revision` hashed into `resume_state.pt` before Stage 6C training).
 3. **Manifest & `>8192` Truncation Policy (`validate_manifest_gates`)**: Audits **post-filter `effort_stop_counts`** shares (>5% deviation), loop/truncation rates, and `>8192`-token overflow (>20%), failing by default unless `--allow-gate-warnings` is passed. Run a **500-prompt/domain pilot** first: if `>8192` overflow exceeds `20%` on `xhigh`, Stage 6C must either tighten `--max-tokens` / `xhigh` share before full datagen or enable `16384` training buckets explicitly before ingesting long shards.
+4. **3-Parallel Colab G4 Execution Plan**: Full sub-domain DFly-SFT prompt recipes, reuse of existing JA shards (`higa2515/ja-think-qwen38-27b` + `ja-think-qwen38-27b-t10`), immutable local CPU pool building, decontamination, and collision-free 3-worker sharding are detailed in [`docs/PHASE6_DATAGEN_COLAB_PLAN.md`](PHASE6_DATAGEN_COLAB_PLAN.md).
 
 ---
 
