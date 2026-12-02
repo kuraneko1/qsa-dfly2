@@ -104,7 +104,8 @@ def test_own_ja_filters():
     assert dv.conv_own_ja(good).mask == [False, True, True]
     assert dv.conv_own_ja({**good, "finish_reason": "exact_loop_abort"}) is None
     assert dv.conv_own_ja({**good, "has_think_close": False}) is None
-    assert dv.conv_own_ja({**good, "n_answer_tokens": 5}) is None
+    assert dv.conv_own_ja({**good, "n_answer_tokens": 2}) is None
+    assert dv.conv_own_ja({**good, "n_answer_tokens": 4}) is not None
 
 
 def test_pretok_and_jonas_masks():

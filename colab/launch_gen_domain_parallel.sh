@@ -1,0 +1,362 @@
+#!/usr/bin/env bash
+# 3-Parallel Colab G4 vLLM FP8 On-Policy Generator Launcher (Qwen/Qwen3.8-27B)
+#
+# Key guarantees:
+#   - KEEP_ALIVE=1 by default: NEVER auto-stops Colab instances after pilot or chunks complete
+#     unless --stop-on-done is explicitly passed! Warm VMs seamlessly continue to next chunks.
+#   - Isolated per-worker BASE_SESSION ("p6gen-${DOMAIN}-${WORKER_ID}") and LOCAL_RUN_DIR so
+#     cleanup_extra_sessions never kills sibling VMs running concurrently.
+#   - Supports single-worker mode OR 3-parallel orchestrated mode (--parallel-3).
+#
+# Examples:
+#   ./colab/launch_gen_domain_parallel.sh --domain code --pilot --dry-run
+#   ./colab/launch_gen_domain_parallel.sh --parallel-3 --pilot --dry-run
+#   ./colab/launch_gen_domain_parallel.sh --domain code --worker-id w0 --chunks 0-0
+#   ./colab/launch_gen_domain_parallel.sh --parallel-3 --pilot
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+DOMAIN="${DOMAIN:-code}"
+WORKER_ID="${WORKER_ID:-w0}"
+CHUNKS="${CHUNKS:-}"
+POOL_FILE="${POOL_FILE:-}"
+GDRIVE_DEST="${GDRIVE_DEST:-}"
+MODEL_ID="${MODEL_ID:-Qwen/Qwen3.8-27B}"
+MODE="${MODE:-mixed}"
+SHARD_SIZE="${SHARD_SIZE:-500}"
+MAX_TOKENS="${MAX_TOKENS:-12288}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-20480}"
+TEMPERATURE="${TEMPERATURE:-1.0}"
+TOP_P="${TOP_P:-0.95}"
+TOP_K="${TOP_K:-20}"
+GREEDY_RATIO="${GREEDY_RATIO:-0.10}"
+QUANTIZATION="${QUANTIZATION:-fp8}"
+MAX_WALL_MIN="${MAX_WALL_MIN:-0}"
+KEEP_ALIVE="${KEEP_ALIVE:-1}"
+ALLOW_GATE_WARNINGS="${ALLOW_GATE_WARNINGS:-0}"
+DRY_RUN=0
+PILOT=0
+PARALLEL_3=0
+PARALLEL_STAGGER_SEC="${PARALLEL_STAGGER_SEC:-25}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --domain) DOMAIN="$2"; shift 2 ;;
+    --worker-id) WORKER_ID="$2"; shift 2 ;;
+    --chunks) CHUNKS="$2"; shift 2 ;;
+    --pool-file) POOL_FILE="$2"; shift 2 ;;
+    --gdrive-dest) GDRIVE_DEST="$2"; shift 2 ;;
+    --max-wall-min) MAX_WALL_MIN="$2"; shift 2 ;;
+    --pilot) PILOT=1; shift ;;
+    --parallel-3) PARALLEL_3=1; shift ;;
+    --stop-on-done) KEEP_ALIVE=0; shift ;;
+    --keep-alive) KEEP_ALIVE=1; shift ;;
+    --allow-gate-warnings) ALLOW_GATE_WARNINGS=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help)
+      head -n 16 "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [ "${PILOT}" -eq 1 ] && [ -z "${CHUNKS}" ]; then
+  CHUNKS="0-0"
+fi
+if [ "${PILOT}" -eq 1 ]; then
+  # 500-prompt pilot shards can have small binomial variance around effort targets; inspect warnings instead of aborting VM
+  ALLOW_GATE_WARNINGS=1
+fi
+
+if [ "${PARALLEL_3}" -eq 1 ]; then
+  if [ -z "${CHUNKS}" ]; then
+    CHUNKS_CODE="0-29"
+    CHUNKS_MATH="0-23"
+    CHUNKS_EN="0-29"
+  else
+    CHUNKS_CODE="${CHUNKS}"
+    CHUNKS_MATH="${CHUNKS}"
+    CHUNKS_EN="${CHUNKS}"
+  fi
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    "$0" --domain code --worker-id w0 --chunks "${CHUNKS_CODE}" --max-wall-min "${MAX_WALL_MIN}" $([ "${KEEP_ALIVE}" -eq 0 ] && echo "--stop-on-done" || echo "--keep-alive") $([ "${ALLOW_GATE_WARNINGS}" -eq 1 ] && echo "--allow-gate-warnings") --dry-run
+    "$0" --domain math --worker-id w0 --chunks "${CHUNKS_MATH}" --max-wall-min "${MAX_WALL_MIN}" $([ "${KEEP_ALIVE}" -eq 0 ] && echo "--stop-on-done" || echo "--keep-alive") $([ "${ALLOW_GATE_WARNINGS}" -eq 1 ] && echo "--allow-gate-warnings") --dry-run
+    "$0" --domain en   --worker-id w0 --chunks "${CHUNKS_EN}"   --max-wall-min "${MAX_WALL_MIN}" $([ "${KEEP_ALIVE}" -eq 0 ] && echo "--stop-on-done" || echo "--keep-alive") $([ "${ALLOW_GATE_WARNINGS}" -eq 1 ] && echo "--allow-gate-warnings") --dry-run
+    exit 0
+  fi
+  "$0" --domain code --worker-id w0 --chunks "${CHUNKS_CODE}" --max-wall-min "${MAX_WALL_MIN}" $([ "${KEEP_ALIVE}" -eq 0 ] && echo "--stop-on-done" || echo "--keep-alive") $([ "${ALLOW_GATE_WARNINGS}" -eq 1 ] && echo "--allow-gate-warnings") &
+  PID_CODE=$!
+  sleep "${PARALLEL_STAGGER_SEC}"
+  "$0" --domain math --worker-id w0 --chunks "${CHUNKS_MATH}" --max-wall-min "${MAX_WALL_MIN}" $([ "${KEEP_ALIVE}" -eq 0 ] && echo "--stop-on-done" || echo "--keep-alive") $([ "${ALLOW_GATE_WARNINGS}" -eq 1 ] && echo "--allow-gate-warnings") &
+  PID_MATH=$!
+  sleep "${PARALLEL_STAGGER_SEC}"
+  "$0" --domain en   --worker-id w0 --chunks "${CHUNKS_EN}"   --max-wall-min "${MAX_WALL_MIN}" $([ "${KEEP_ALIVE}" -eq 0 ] && echo "--stop-on-done" || echo "--keep-alive") $([ "${ALLOW_GATE_WARNINGS}" -eq 1 ] && echo "--allow-gate-warnings") &
+  PID_EN=$!
+  wait "${PID_CODE}" "${PID_MATH}" "${PID_EN}"
+  exit $?
+fi
+
+if [ -z "${POOL_FILE}" ]; then
+  POOL_FILE="${REPO_DIR}/runs/p6_prompt_pools/${DOMAIN}/prompts_pool.json"
+fi
+if [ -z "${GDRIVE_DEST}" ]; then
+  GDRIVE_DEST="gdrive:qsa-dfly2-archive/p6-${DOMAIN}-qwen38-27b"
+fi
+
+BASE_SESSION="${BASE_SESSION:-p6gen-${DOMAIN}-${WORKER_ID}}"
+SESSION="${BASE_SESSION}"
+LOCAL_RUN_DIR="${REPO_DIR}/runs/p6_datagen/${DOMAIN}_${WORKER_ID}"
+REMOTE_DIR="/content/p6_${DOMAIN}_out"
+LOG="${LOCAL_RUN_DIR}/launch.log"
+
+if [ "${DRY_RUN}" -eq 1 ]; then
+  cat << SUMMARY
+=== Phase 6 Parallel Generator (Colab G4 vLLM FP8) Dry-Run ===
+REPO_DIR      : ${REPO_DIR}
+BASE_SESSION  : ${BASE_SESSION}
+DOMAIN/WORKER : domain=${DOMAIN} worker_id=${WORKER_ID} chunks=${CHUNKS:-ALL} keep_alive=${KEEP_ALIVE}
+POOL_FILE     : ${POOL_FILE}
+MODEL_ID      : ${MODEL_ID} (mode=${MODE}, quant=${QUANTIZATION}, T=${TEMPERATURE}, top_p=${TOP_P}, top_k=${TOP_K}, greedy=${GREEDY_RATIO})
+CONTEXT       : max_tokens=${MAX_TOKENS}, max_model_len=${MAX_MODEL_LEN}, max_wall_min=${MAX_WALL_MIN}
+GDRIVE_DEST   : ${GDRIVE_DEST} (worker subdir=${GDRIVE_DEST}/${WORKER_ID})
+SUMMARY
+  exit 0
+fi
+
+if [ ! -f "${POOL_FILE}" ]; then
+  echo "FATAL: Frozen prompts pool not found: ${POOL_FILE}" >&2
+  echo "Run scripts/build_p6_prompt_pools.py locally first." >&2
+  exit 1
+fi
+
+HF_TOKEN=""
+if [ -f "$HOME/.cache/huggingface/token" ]; then
+  HF_TOKEN="$(tr -d '\r\n' < "$HOME/.cache/huggingface/token")"
+fi
+
+mkdir -p "${LOCAL_RUN_DIR}"
+if [ -f "${LOG}" ]; then
+  mv -f "${LOG}" "${LOCAL_RUN_DIR}/launch.$(date +%Y%m%d-%H%M%S).log.bak"
+fi
+exec >> "${LOG}" 2>&1
+
+notify() {
+  python3 "${REPO_DIR}/scripts/webpush.py" --event "$1" --title "$2" --body "$3" >/dev/null 2>&1 || true
+}
+
+_on_err() {
+  local rc=$?
+  echo "[$(date -Is)] ERROR: launch_gen_domain_parallel.sh (${DOMAIN}/${WORKER_ID}) exited with rc=${rc}"
+  notify "train_error" "Phase6 生成異常終了 (${DOMAIN}/${WORKER_ID})" "終了コード ${rc}。KEEP_ALIVE=${KEEP_ALIVE}。ログを確認してください。"
+}
+trap '_on_err' ERR
+
+echo "[$(date -Is)] === Starting generator (domain=${DOMAIN}, worker=${WORKER_ID}, chunks=${CHUNKS:-ALL}, keep_alive=${KEEP_ALIVE}) ==="
+
+# 1. Acquire or REUSE existing warm G4 session isolated by BASE_SESSION prefix
+export COLAB_CLI_ASSIGN_RETRIES=0
+export COLAB_CLI_RETRY_BACKOFF=0
+REQ_TIMEOUT="${REQ_TIMEOUT:-25}"
+STAGGER_SEC="${STAGGER_SEC:-3}"
+WINNER_FILE="${LOCAL_RUN_DIR}/.winner_session"
+ACQUIRED=""
+
+cleanup_extra_sessions() {
+  local keep="$1"
+  local active
+  active="$(colab sessions 2>/dev/null | grep -oE "\[${BASE_SESSION}(-[a-z0-9]+)?\]" | tr -d '[]' || true)"
+  for s in $active; do
+    if [ "$s" != "$keep" ]; then
+      echo "[$(date -Is)] [guard] Stopping extra own-prefix session '$s'..."
+      colab stop -s "$s" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+for ROUND in $(seq 1 200); do
+  EXISTING="$(colab sessions 2>/dev/null | grep -oE "\[${BASE_SESSION}(-[a-z0-9]+)?\]" | tr -d '[]' | head -n 1 || true)"
+  if [ -n "${EXISTING}" ]; then
+    SESSION="${EXISTING}"
+    ACQUIRED="existing_warm"
+  else
+    rm -f "${WINNER_FILE}"
+    PIDS=()
+    for TAG in g4a g4b; do
+      [ -s "${WINNER_FILE}" ] && break
+      SNAME="${BASE_SESSION}-${TAG}"
+      echo "[$(date -Is)] [Round ${ROUND}] Requesting Colab GPU: G4 (${SNAME})..."
+      (
+        if timeout "${REQ_TIMEOUT}" colab new --session "${SNAME}" --gpu G4 < /dev/null; then
+          [ ! -s "${WINNER_FILE}" ] && echo "${SNAME}:G4" > "${WINNER_FILE}"
+        fi
+      ) &
+      PIDS+=($!)
+      sleep "${STAGGER_SEC}"
+    done
+    while true; do
+      if [ -s "${WINNER_FILE}" ]; then
+        for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+        wait "${PIDS[@]}" 2>/dev/null || true
+        break
+      fi
+      ANY_ALIVE=0
+      for pid in "${PIDS[@]}"; do kill -0 "$pid" 2>/dev/null && ANY_ALIVE=1 && break; done
+      [ "$ANY_ALIVE" -eq 0 ] && break
+      sleep 1
+    done
+    if [ -s "${WINNER_FILE}" ]; then
+      SESSION="$(cut -d: -f1 "${WINNER_FILE}")"
+      ACQUIRED="G4"
+      sleep 1
+      cleanup_extra_sessions "${SESSION}"
+    fi
+  fi
+
+  if [ -n "${ACQUIRED}" ]; then
+    VRAM_OK="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << 'PYEOF' 2>/dev/null || echo "FAIL"
+import torch
+gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+name = torch.cuda.get_device_properties(0).name
+print(f"GPU={name} VRAM={gb:.1f}GB OK={int(gb >= 65.0)}")
+PYEOF
+)"
+    echo "[$(date -Is)] GPU check (${SESSION}, ${ACQUIRED}): ${VRAM_OK}"
+    if echo "${VRAM_OK}" | grep -q "OK=1"; then
+      notify "gpu_ready" "Phase6 生成 G4確保 (${DOMAIN}/${WORKER_ID})" "${VRAM_OK} (${SESSION}, ${ACQUIRED})"
+      break
+    else
+      colab stop -s "${SESSION}" || true
+      cleanup_extra_sessions ""
+      SESSION="${BASE_SESSION}"
+      ACQUIRED=""
+    fi
+  fi
+  sleep "${STAGGER_SEC}"
+done
+
+if [ -z "${ACQUIRED}" ]; then
+  echo "[$(date -Is)] ERROR: Could not acquire G4 GPU."
+  exit 1
+fi
+
+# 2. Upload scripts, src/qsa_dfly2/data_v2.py, frozen pool & rclone.conf
+timeout 30 colab exec --session "${SESSION}" --timeout 20 -f /dev/stdin << PYEOF
+import os
+for d in ["/content/qsa-dfly2/scripts", "/content/qsa-dfly2/src/qsa_dfly2", "/root/.config/rclone", "${REMOTE_DIR}/${WORKER_ID}"]:
+    os.makedirs(d, exist_ok=True)
+PYEOF
+colab upload -s "${SESSION}" "${REPO_DIR}/scripts/gen_ja_think_vllm.py" /content/qsa-dfly2/scripts/gen_ja_think_vllm.py
+colab upload -s "${SESSION}" "${REPO_DIR}/scripts/gen_domain_think_vllm.py" /content/qsa-dfly2/scripts/gen_domain_think_vllm.py
+colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/__init__.py" /content/qsa-dfly2/src/qsa_dfly2/__init__.py
+colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/data_v2.py" /content/qsa-dfly2/src/qsa_dfly2/data_v2.py
+colab upload -s "${SESSION}" "${POOL_FILE}" "${REMOTE_DIR}/prompts_pool.json"
+colab upload -s "${SESSION}" "$HOME/.config/rclone/rclone.conf" /root/.config/rclone/rclone.conf
+
+# 3. Install rclone + vllm + datasets only if missing (fast when warm VM reused)
+echo "[$(date -Is)] Ensuring rclone + vllm setup on ${SESSION}..."
+timeout 300 colab exec --session "${SESSION}" --timeout 280 -f /dev/stdin << PYEOF
+import os, subprocess, pathlib, zipfile, shutil, importlib.util
+tok = "${HF_TOKEN}"
+if tok:
+    tp = pathlib.Path.home() / ".cache" / "huggingface" / "token"
+    tp.parent.mkdir(parents=True, exist_ok=True)
+    tp.write_text(tok)
+if shutil.which("rclone") is None:
+    subprocess.run("curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rc.zip", shell=True, check=True)
+    with zipfile.ZipFile("/tmp/rc.zip") as z:
+        m = [n for n in z.namelist() if n.endswith("/rclone")][0]
+        z.extract(m, "/tmp")
+        shutil.move("/tmp/" + m, "/usr/local/bin/rclone")
+    os.chmod("/usr/local/bin/rclone", 0o755)
+    os.remove("/tmp/rc.zip")
+if importlib.util.find_spec("vllm") is None or importlib.util.find_spec("datasets") is None:
+    subprocess.run("pip install -q vllm datasets", shell=True, check=True)
+print("SETUP_OK")
+PYEOF
+
+# 4. Launch generator detached on Colab (with clear previous manifest check)
+echo "[$(date -Is)] Launching gen_domain_think_vllm.py (${DOMAIN}/${WORKER_ID}, chunks=${CHUNKS:-ALL})..."
+timeout 40 colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
+import os, pathlib, subprocess, time
+mp = pathlib.Path("${REMOTE_DIR}/${WORKER_ID}/manifest_${WORKER_ID}.json")
+mp.unlink(missing_ok=True)
+env = os.environ.copy()
+env["PYTHONUNBUFFERED"] = "1"
+env["PYTHONPATH"] = "/content/qsa-dfly2/src:" + env.get("PYTHONPATH", "")
+if "${HF_TOKEN}":
+    env["HF_TOKEN"] = "${HF_TOKEN}"
+cmd = [
+    "python3", "/content/qsa-dfly2/scripts/gen_domain_think_vllm.py",
+    "--domain", "${DOMAIN}",
+    "--worker-id", "${WORKER_ID}",
+    "--require-frozen-pool",
+    "--pool-file", "${REMOTE_DIR}/prompts_pool.json",
+    "--model-id", "${MODEL_ID}",
+    "--mode", "${MODE}",
+    "--out-dir", "${REMOTE_DIR}",
+    "--gdrive-dest", "${GDRIVE_DEST}",
+    "--shard-size", "${SHARD_SIZE}",
+    "--max-tokens", "${MAX_TOKENS}",
+    "--max-model-len", "${MAX_MODEL_LEN}",
+    "--temperature", "${TEMPERATURE}",
+    "--top-p", "${TOP_P}",
+    "--top-k", "${TOP_K}",
+    "--greedy-ratio", "${GREEDY_RATIO}",
+    "--quantization", "${QUANTIZATION}",
+    "--max-wall-min", "${MAX_WALL_MIN}",
+]
+if "${CHUNKS}":
+    cmd.extend(["--chunks", "${CHUNKS}"])
+if "${ALLOW_GATE_WARNINGS}" == "1":
+    cmd.append("--allow-gate-warnings")
+logf = open("${REMOTE_DIR}/${WORKER_ID}/gen.log", "wb")
+proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+logf.close()
+time.sleep(8)
+print("GEN_PID:", proc.pid, "ALIVE:", proc.poll() is None)
+PYEOF
+
+# 5. Watch until manifest_${WORKER_ID}.json finishes; KEEP_ALIVE=1 leaves warm VM running!
+while true; do
+  STATUS="$(timeout 35 colab exec --session "${SESSION}" --timeout 25 -f /dev/stdin << PYEOF 2>/dev/null || echo "EXEC_FAIL"
+import os, json, subprocess
+mp = "${REMOTE_DIR}/${WORKER_ID}/manifest_${WORKER_ID}.json"
+status = ""
+if os.path.exists(mp):
+    try:
+        status = str(json.load(open(mp)).get("status") or "")
+    except Exception:
+        pass
+done = int(status in ("done", "wall_limit"))
+alive = subprocess.run(["pgrep", "-f", "gen_domain_think_vllm.py.*--worker-id ${WORKER_ID}"], capture_output=True).returncode == 0
+tail = ""
+lp = "${REMOTE_DIR}/${WORKER_ID}/gen.log"
+if os.path.exists(lp):
+    lines = open(lp).read().strip().splitlines()
+    tail = lines[-1] if lines else ""
+print(f"ALIVE={int(alive)} DONE={done} STATUS={status or 'running'} LAST={tail}")
+PYEOF
+)"
+  echo "[$(date -Is)] ${STATUS}"
+  if echo "${STATUS}" | grep -q "DONE=1"; then
+    if [ "${KEEP_ALIVE}" -eq 0 ]; then
+      echo "[$(date -Is)] Batch COMPLETE & uploaded to ${GDRIVE_DEST}/${WORKER_ID}! Stopping ${SESSION} (--stop-on-done)."
+      colab stop -s "${SESSION}" || true
+    else
+      echo "[$(date -Is)] Batch COMPLETE & uploaded to ${GDRIVE_DEST}/${WORKER_ID}! Keeping warm VM ${SESSION} ALIVE (KEEP_ALIVE=1)."
+    fi
+    notify "train_done" "Phase6 生成完了 (${DOMAIN}/${WORKER_ID})" "chunks=${CHUNKS:-ALL} 完了・Google Drive保存済み (KEEP_ALIVE=${KEEP_ALIVE})"
+    exit 0
+  fi
+  if echo "${STATUS}" | grep -q "ALIVE=0 DONE=0"; then
+    echo "[$(date -Is)] ERROR: gen_domain_think_vllm.py exited before DONE=1! Keeping ${SESSION} alive."
+    notify "train_error" "Phase6 生成異常停止 (${DOMAIN}/${WORKER_ID})" "完了前に停止しました。VM ${SESSION} を保持しています。"
+    exit 1
+  fi
+  sleep 45
+done

@@ -128,7 +128,7 @@ def conv_own_think(source: str = "ja_think") -> Callable[[dict, object], Doc | N
         ids, msk = row.get("input_ids"), row.get("loss_mask")
         if not ids or not msk or len(ids) != len(msk):
             return None
-        min_ans = 1 if is_nothink else 21
+        min_ans = 1 if is_nothink else 3
         if int(row.get("n_answer_tokens") or 0) < min_ans:
             return None
         return Doc(list(ids), [bool(x) for x in msk], source, str(row.get("id")))

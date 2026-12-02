@@ -42,15 +42,39 @@ def _extract_user_prompt(row: dict) -> str | None:
                 role = str(m.get("role") or m.get("from") or "").lower()
                 if role in ("user", "human"):
                     txt = m.get("content") or m.get("value") or ""
-                    if isinstance(txt, str) and 10 <= len(txt.strip()) <= 4000:
-                        return txt.strip()
-    for key in ("instruction", "input", "prompt", "question"):
-        txt = row.get(key)
-        if isinstance(txt, str) and 10 <= len(txt.strip()) <= 4000:
-            inp = row.get("input") if key == "instruction" else ""
-            if isinstance(inp, str) and inp.strip():
-                return f"{txt.strip()}\n\n{inp.strip()}"
-            return txt.strip()
+                    if isinstance(txt, str):
+                        s = txt.strip()
+                        if 10 <= len(s) <= 4000:
+                            return s
+                    return None
+            return None
+
+    body = row.get("question_body")
+    if isinstance(body, str) and body.strip():
+        title = row.get("title")
+        t_str = title.strip() if isinstance(title, str) else ""
+        b_str = body.strip()
+        combined = f"{t_str}\n\n{b_str}" if t_str else b_str
+        return combined if 10 <= len(combined) <= 4000 else None
+
+    inst = row.get("instruction")
+    if isinstance(inst, str) and inst.strip():
+        combined = inst.strip()
+        inp = row.get("input")
+        if isinstance(inp, str) and inp.strip():
+            combined = f"{combined}\n\n{inp.strip()}"
+        return combined if 10 <= len(combined) <= 4000 else None
+
+    for key in ("problem_ja", "problem", "question", "prompt", "input"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            s = val.strip()
+            return s if 10 <= len(s) <= 4000 else None
+
+    if "output" in row and isinstance(row.get("text"), str) and row["text"].strip():
+        s = row["text"].strip()
+        return s if 10 <= len(s) <= 4000 else None
+
     return None
 
 
