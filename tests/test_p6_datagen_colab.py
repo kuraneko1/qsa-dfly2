@@ -14,6 +14,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import build_p6_prompt_pools as bp  # noqa: E402
+import datagen_monitor_webui as dmw  # noqa: E402
 import gen_domain_think_vllm as gdt  # noqa: E402
 import gen_ja_think_vllm as gj  # noqa: E402
 import publish_domain_think_hf as pub  # noqa: E402
@@ -316,3 +317,61 @@ def test_split_collision_prevention_and_shortfall_backfill() -> None:
     assert report2["source_stats"]["tiny/ds[-/train]"]["selected"] == 4
     assert report2["source_stats"]["big/ds[-/train]"]["selected"] == 26
     assert report2["source_stats"]["big/ds[-/train]"]["backfill"] == 11
+
+
+def test_datagen_monitor_webui_log_parser() -> None:
+    log_gen = "\n".join([
+        "[2026-12-03T01:52:48+09:00] === Starting generator (domain=code, worker=w0, chunks=0-0, keep_alive=1) ===",
+        "[2026-12-03T01:52:52+09:00] GPU check (p6gen-code-w0-g4a, existing_warm): GPU=NVIDIA RTX PRO 6000 Blackwell VRAM=95.0GB OK=1",
+        "[2026-12-03T01:53:24+09:00] Launching detached setup on p6gen-code-w0-g4a...",
+        "[2026-12-03T01:55:21+09:00] [setup 7/30] STATUS=OK:POOL=1",
+        "[2026-12-03T01:55:21+09:00] Launching gen_domain_think_vllm.py (code/w0, chunks=0-0)...",
+        "[2026-12-03T02:02:16+09:00] ALIVE=1 DONE=0 STATUS=running LAST=(MainProcess pid=3858) INFO Engine 000: Avg prompt throughput: 633.7 tokens/s, Avg generation throughput: 2201.4 tokens/s, Running: 128 reqs, Waiting: 128 reqs, GPU KV cache usage: 47.8%, Prefix cache hit rate: 12.5%",
+        "[2026-12-03T02:03:04+09:00] ALIVE=1 DONE=0 STATUS=running LAST=[progress:code:w0] done=250/500 active=128 gen_tok=0.84M (2150 tok/s)",
+    ])
+    st_gen = dmw.parse_worker_log(log_gen)
+    assert st_gen["phase"] == "generating"
+    assert st_gen["session"] == "p6gen-code-w0-g4a"
+    assert st_gen["chunks"] == "0-0"
+    assert st_gen["target_count"] == 500
+    assert st_gen["done_count"] == 250
+    assert st_gen["gen_tok_s"] == pytest.approx(2150.0)
+    assert st_gen["prompt_tok_s"] == pytest.approx(633.7)
+    assert st_gen["kv_cache_pct"] == pytest.approx(47.8)
+    assert st_gen["prefix_hit_pct"] == pytest.approx(12.5)
+    assert len(st_gen["history"]) == 2
+
+    log_412 = "\n".join([
+        "[2026-12-03T01:53:03+09:00] === Starting generator (domain=math, worker=w0, chunks=0-0, keep_alive=1) ===",
+        "[2026-12-03T02:03:40+09:00] [Round 30] Requesting Colab GPU: G4 (p6gen-math-w0-g4a)...",
+        "[colab] Allocation refused (precondition failed). This can mean too many active sessions...",
+    ])
+    st_412 = dmw.parse_worker_log(log_412)
+    assert st_412["phase"] == "acquiring"
+    assert st_412["round"] == 30
+    assert st_412["wait_reason"] == "412_limit"
+
+    log_503 = "\n".join([
+        "[2026-12-03T01:55:00+09:00] === Starting generator (domain=math, worker=w0, chunks=0-0, keep_alive=1) ===",
+        "[2026-12-03T01:55:01+09:00] [Round 4] Requesting Colab GPU: G4 (p6gen-math-w0-g4a)...",
+        "ColabRequestError: Service Unavailable",
+    ])
+    assert dmw.parse_worker_log(log_503)["wait_reason"] == "503_unavailable"
+
+    log_setup = "\n".join([
+        "[2026-12-03T02:00:00+09:00] === Starting generator (domain=en, worker=w0, chunks=0-0, keep_alive=1) ===",
+        "[2026-12-03T02:01:00+09:00] GPU check (p6gen-en-w0-g4b, G4): GPU=RTX PRO 6000 VRAM=95.0GB OK=1",
+        "[2026-12-03T02:02:06+09:00] [setup 5/30] WAIT alive=1",
+    ])
+    st_setup = dmw.parse_worker_log(log_setup)
+    assert st_setup["phase"] == "setup"
+    assert st_setup["setup_progress"] == "5/30 WAIT alive=1"
+
+    log_done = log_gen + "\n[2026-12-03T02:10:00+09:00] ALIVE=0 DONE=1 STATUS=done LAST=ok\n[2026-12-03T02:10:00+09:00] Batch COMPLETE & uploaded to gdrive:x/w0! Keeping warm VM p6gen-code-w0-g4a ALIVE (KEEP_ALIVE=1)."
+    st_done = dmw.parse_worker_log(log_done)
+    assert st_done["phase"] == "done"
+    assert st_done["done_count"] == 250  # preserves exact reported done count once seen
+
+    # Verify HTML renders without formatting errors
+    html = dmw.render_html("tok123")
+    assert "Phase 6 DFly-SFT" in html and "tok123" in html
