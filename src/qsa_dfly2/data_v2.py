@@ -117,15 +117,19 @@ def is_heldout(key: str, val_pct: float) -> bool:
 # Per-source row converters (pure functions; return None to skip a row)
 # --------------------------------------------------------------------------------------------------------------
 def conv_own_think(source: str = "ja_think") -> Callable[[dict, object], Doc | None]:
-    """Converter for self-generated on-policy Qwen3.8-27B JSONL shards (JA/EN/Code/Math)."""
+    """Converter for self-generated on-policy Qwen3.8-27B JSONL shards (JA/EN/Code/Math, think & nothink)."""
 
     def _conv(row: dict, tok=None) -> Doc | None:
-        if row.get("finish_reason") != "stop" or not row.get("has_think_close"):
+        if row.get("finish_reason") != "stop":
+            return None
+        is_nothink = str(row.get("mode") or "think").strip().lower() == "nothink"
+        if not is_nothink and not row.get("has_think_close"):
             return None
         ids, msk = row.get("input_ids"), row.get("loss_mask")
         if not ids or not msk or len(ids) != len(msk):
             return None
-        if int(row.get("n_answer_tokens") or 0) <= 20:
+        min_ans = 1 if is_nothink else 21
+        if int(row.get("n_answer_tokens") or 0) < min_ans:
             return None
         return Doc(list(ids), [bool(x) for x in msk], source, str(row.get("id")))
 
@@ -386,11 +390,12 @@ def make_sources(ja_nothink_weight: float = 0.4,
 
     def _blend_own(dom: str, hf_id: str, own_w: float, base: list[tuple[Source, float]]) -> list[tuple[Source, float]]:
         clean_id = (hf_id or "").strip()
-        if not clean_id:
+        w_val = float(own_w)
+        if not clean_id or w_val <= 0.0:
             return base
         src_name = f"{dom}_think"
         own_src = Source(src_name, clean_id, src_name, "shard_*.jsonl", conv_own_think(src_name), (), key_fn=_id_key)
-        w = 1.0 if own_w <= 0.0 else min(1.0, float(own_w))
+        w = min(1.0, w_val)
         if w >= 1.0:
             return [(own_src, 1.0)]
         base_tot = max(1e-12, sum(float(bw) for _, bw in base))
@@ -496,8 +501,15 @@ def sample_anchors(pool, anchors_per_seq: int, anchor_batch: int, generator=None
     if boost <= 0.0:
         return pool[torch.randperm(n, generator=generator)[:k]]
 
-    origin = int(pool[0].item())
-    early_mask = (pool - origin) < int(early_window)
+    origin_sorted, _ = torch.sort(pool)
+    if origin_sorted.numel() > 1:
+        gap = (origin_sorted[1:] - origin_sorted[:-1]) > 1
+        turn_starts = torch.cat((origin_sorted[:1], origin_sorted[1:][gap]))
+    else:
+        turn_starts = origin_sorted[:1]
+    start_idx = (torch.searchsorted(turn_starts, pool, right=True) - 1).clamp(min=0)
+    turn_offsets = pool - turn_starts[start_idx]
+    early_mask = turn_offsets < int(early_window)
     early_pool = pool[early_mask]
     late_pool = pool[~early_mask]
     n_early = min(int(early_pool.numel()), int(round(k * boost)))

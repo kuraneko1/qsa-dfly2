@@ -67,17 +67,25 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def save_weights(state_dict: dict[str, torch.Tensor], path: Path) -> Path:
-    """Atomically save weights as safetensors when available, falling back to .pt."""
+def save_weights(
+    state_dict: dict[str, torch.Tensor],
+    path: Path,
+    metadata: dict[str, str] | None = None,
+) -> Path:
+    """Atomically save weights as safetensors (with optional string metadata), falling back to .pt."""
     path.parent.mkdir(parents=True, exist_ok=True)
     cpu_sd = {k: v.detach().cpu().contiguous() for k, v in state_dict.items()}
+    meta_arg = {str(k): str(v) for k, v in metadata.items()} if metadata else None
     try:
         from safetensors.torch import save_file
 
         target_path = path if path.suffix == ".safetensors" else path.with_suffix(".safetensors")
         tmp_path = target_path.with_name(target_path.name + ".tmp")
         try:
-            save_file(cpu_sd, str(tmp_path))
+            if meta_arg is not None:
+                save_file(cpu_sd, str(tmp_path), metadata=meta_arg)
+            else:
+                save_file(cpu_sd, str(tmp_path))
             os.replace(tmp_path, target_path)
         except BaseException:
             tmp_path.unlink(missing_ok=True)

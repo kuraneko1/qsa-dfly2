@@ -493,6 +493,48 @@ def sampling_acceptance_metrics(
 
 
 @torch.no_grad()
+def compute_observable_confidence_targets(
+    pred_ids: torch.Tensor,
+    t_arg: torch.Tensor,
+    data_ids: torch.Tensor,
+    semantics: str = "conditional",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute observable confidence labels and validity mask under teacher-vs-data agreement.
+
+    After the teacher's greedy prediction diverges from the recorded trajectory (`t_arg != data_ids`),
+    subsequent cached teacher hidden states are conditioned on `data_ids` rather than `pred_ids`, so
+    any unrejected prefix's outcome beyond that divergence point is unobservable and must be masked out.
+
+    - ``"conditional"``: predicts P(accept_k | prefix_{<k} accepted); valid[k] holds iff prefix_{<k} was
+      both accepted (`acc`) and remained on the teacher-verified trajectory (`cont`), with target `acc[k]`.
+    - ``"cumulative"``: predicts P(all slots <= k accepted); valid[k] holds while on the oracle path OR
+      after a verified rejection on an oracle-valid prefix, with target `cumprod(acc)[k]`.
+    """
+    if semantics not in ("conditional", "cumulative"):
+        raise ValueError(f"confidence semantics must be 'conditional' or 'cumulative', got {semantics!r}")
+    acc = pred_ids == t_arg
+    cont = t_arg == data_ids
+    gamma = pred_ids.shape[1]
+    if semantics == "conditional":
+        valid_cols: list[torch.Tensor] = []
+        cur_valid = torch.ones_like(acc[:, 0])
+        for k in range(gamma):
+            valid_cols.append(cur_valid)
+            cur_valid = cur_valid & acc[:, k] & cont[:, k]
+        return acc.float(), torch.stack(valid_cols, dim=1)
+
+    valid_cols = []
+    oracle_ok = torch.ones_like(acc[:, 0])
+    rejected_before = torch.zeros_like(acc[:, 0])
+    for k in range(gamma):
+        valid_cols.append(oracle_ok | rejected_before)
+        rejected_before = rejected_before | (oracle_ok & (~acc[:, k]))
+        oracle_ok = oracle_ok & cont[:, k]
+    cum_hits = torch.cumprod(acc.long(), dim=-1).float()
+    return cum_hits, torch.stack(valid_cols, dim=1)
+
+
+@torch.no_grad()
 def ar_greedy_chain_metrics(
     pred_ids: torch.Tensor,
     teacher_hidden: torch.Tensor,
@@ -501,8 +543,9 @@ def ar_greedy_chain_metrics(
     target_norm: nn.Module | None = None,
     chunk_blocks: int = 64,
     conf_probs: torch.Tensor | None = None,
+    confidence_semantics: str = "conditional",
 ) -> dict:
-    """Evaluate TRUE autoregressive predicted token chains against target greedy argmax."""
+    """Evaluate autoregressive intra-block predicted token chains against target greedy argmax."""
     n_blocks, gamma = pred_ids.shape[0], pred_ids.shape[1]
     tot_tau = 0.0
     oracle_tot = 0.0
@@ -511,7 +554,8 @@ def ar_greedy_chain_metrics(
     reached_acc = torch.zeros(gamma, dtype=torch.float64, device=teacher_hidden.device)
     conf_abs_sum = 0.0
     conf_sq_sum = 0.0
-    conf_cnt = 0
+    conf_target_sum = 0.0
+    conf_valid_cnt = 0
 
     for start in range(0, n_blocks, chunk_blocks):
         end = min(n_blocks, start + chunk_blocks)
@@ -546,24 +590,38 @@ def ar_greedy_chain_metrics(
 
         if conf_probs is not None:
             cp = conf_probs[start:end].to(hits.device).float().clamp(0.0, 1.0)
-            hits_f = hits.float()
-            conf_abs_sum += float((cp - hits_f).abs().double().sum())
-            conf_sq_sum += float((cp - hits_f).pow(2).double().sum())
-            conf_cnt += int(hits_f.numel())
+            conf_tgt, conf_valid = compute_observable_confidence_targets(
+                p_ids, t_arg, d_ids, semantics=confidence_semantics
+            )
+            vf = conf_valid.double()
+            conf_abs_sum += float(((cp - conf_tgt).abs().double() * vf).sum())
+            conf_sq_sum += float(((cp - conf_tgt).pow(2).double() * vf).sum())
+            conf_target_sum += float((conf_tgt.double() * vf).sum())
+            conf_valid_cnt += int(conf_valid.sum().item())
 
     n = max(1, n_blocks)
-    out = {
+    reached_acc_counts = [float(reached_acc[k]) for k in range(gamma)]
+    reached_counts = [float(reached_cnt[k]) for k in range(gamma)]
+    out: dict = {
         "tau": tot_tau / n,
         "slot_acc": [round(float(x) / n, 4) for x in slot_acc],
         "reached_acc": [
-            round(float(reached_acc[k]) / max(1.0, float(reached_cnt[k])), 4) for k in range(gamma)
+            round(reached_acc_counts[k] / max(1.0, reached_counts[k]), 4) for k in range(gamma)
         ],
+        "reached_acc_counts": reached_acc_counts,
+        "reached_counts": reached_counts,
         "oracle_tau": oracle_tot / n,
         "n": n_blocks,
+        "conf_abs_sum": conf_abs_sum,
+        "conf_sq_sum": conf_sq_sum,
+        "conf_target_sum": conf_target_sum,
+        "conf_valid_cnt": conf_valid_cnt,
     }
-    if conf_probs is not None and conf_cnt > 0:
-        out["conf_mae"] = round(conf_abs_sum / conf_cnt, 4)
-        out["conf_brier"] = round(conf_sq_sum / conf_cnt, 4)
+    if conf_probs is not None and conf_valid_cnt > 0:
+        out["conf_mae"] = round(conf_abs_sum / conf_valid_cnt, 4)
+        out["conf_brier"] = round(conf_sq_sum / conf_valid_cnt, 4)
+        mean_y = conf_target_sum / conf_valid_cnt
+        out["conf_brier_base"] = round(mean_y * (1.0 - mean_y), 4)
     return out
 
 

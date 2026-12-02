@@ -41,6 +41,7 @@ from gen_ja_think_vllm import (  # noqa: E402
 
 SUPPORTED_DOMAINS = ("en", "code", "math", "ja")
 VALID_EFFORTS = ("xhigh", "medium", "low")
+VALID_GREEDY_EFFORTS = ("xhigh", "medium", "low", "none")
 
 
 def parse_effort_mix(spec: str) -> list[tuple[str, float]]:
@@ -71,6 +72,23 @@ def parse_effort_mix(spec: str) -> list[tuple[str, float]]:
     return [(eff, w / total) for eff, w in items]
 
 
+def parse_greedy_efforts(spec: str) -> tuple[str, ...]:
+    """Parse comma-separated effort levels allowed to use T=0 greedy generation."""
+    text = (spec or "").strip()
+    if not text:
+        return ()
+    out: list[str] = []
+    for part in text.split(","):
+        eff = part.strip()
+        if not eff:
+            continue
+        if eff not in VALID_GREEDY_EFFORTS:
+            raise ValueError(f"Unsupported greedy effort {eff!r}; expected one of {VALID_GREEDY_EFFORTS}")
+        if eff not in out:
+            out.append(eff)
+    return tuple(out)
+
+
 def pick_reasoning_effort(prompt_id: str, effort_weights: list[tuple[str, float]]) -> str:
     """Deterministically map a prompt ID to a reasoning effort matching ``effort_weights``."""
     if len(effort_weights) == 1:
@@ -83,6 +101,127 @@ def pick_reasoning_effort(prompt_id: str, effort_weights: list[tuple[str, float]
         if u < cum:
             return eff
     return effort_weights[-1][0]
+
+
+def pick_is_greedy(
+    prompt_id: str,
+    greedy_ratio: float,
+    effort: str,
+    greedy_efforts: tuple[str, ...] = ("low", "medium", "none"),
+) -> bool:
+    """Deterministically decide whether ``prompt_id`` uses T=0 greedy decoding (reproducible across resumes)."""
+    ratio = float(greedy_ratio)
+    if ratio <= 0.0 or (greedy_efforts and effort not in greedy_efforts):
+        return False
+    if ratio >= 1.0:
+        return True
+    digest = hashlib.sha1(f"greedy:{prompt_id}".encode("utf-8", "ignore")).hexdigest()[:8]
+    u = int(digest, 16) / float(0x100000000)
+    return u < ratio
+
+
+def _norm_prompt_hash(text: str) -> str:
+    return hashlib.sha1(" ".join(text.split()).lower().encode("utf-8", "ignore")).hexdigest()
+
+
+def load_decontam_texts(path: Path | None) -> list[str]:
+    """Load blocked prompts from a JSON, JSONL, or plain-text file."""
+    if path is None or not path.exists():
+        return []
+    raw = path.read_text(encoding="utf-8", errors="ignore").strip()
+    if not raw:
+        return []
+    texts: list[str] = []
+    if raw.startswith("[") or raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            rows = obj if isinstance(obj, list) else obj.get("prompts", [obj])
+            for r in rows:
+                if isinstance(r, str):
+                    texts.append(r)
+                elif isinstance(r, dict):
+                    val = r.get("prompt") or r.get("text") or r.get("question")
+                    if isinstance(val, str):
+                        texts.append(val)
+            return texts
+        except json.JSONDecodeError:
+            pass
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("{"):
+            try:
+                r = json.loads(s)
+                if isinstance(r, dict):
+                    val = r.get("prompt") or r.get("text") or r.get("question")
+                    if isinstance(val, str):
+                        texts.append(val)
+                        continue
+            except json.JSONDecodeError:
+                pass
+        texts.append(s)
+    return texts
+
+
+def decontaminate_prompts(pool: list[dict], blocked_texts: list[str] | tuple[str, ...]) -> tuple[list[dict], int]:
+    """Drop prompts matching normalized SHA-1 of held-out/eval texts."""
+    if not blocked_texts:
+        return pool, 0
+    blocked = {_norm_prompt_hash(t) for t in blocked_texts if isinstance(t, str) and t.strip()}
+    if not blocked:
+        return pool, 0
+    kept = [item for item in pool if _norm_prompt_hash(str(item.get("prompt", ""))) not in blocked]
+    return kept, len(pool) - len(kept)
+
+
+def clamp_max_tokens(prompt_len: int, max_tokens: int, max_model_len: int, safety_margin: int = 16) -> int:
+    """Clamp per-request max_tokens so prompt + output cannot exceed vLLM max_model_len."""
+    avail = int(max_model_len) - int(prompt_len) - int(safety_margin)
+    if avail <= 0:
+        return 0
+    return min(int(max_tokens), avail)
+
+
+def validate_manifest_gates(
+    manifest: dict,
+    effort_weights: list[tuple[str, float]],
+    *,
+    max_effort_dev: float = 0.05,
+    max_trunc_rate: float = 0.25,
+    max_loop_rate: float = 0.05,
+    max_over_8192_rate: float = 0.20,
+) -> list[str]:
+    """Audit post-datagen manifest stats against acceptance thresholds; return list of gate warnings."""
+    warnings: list[str] = []
+    n_run = max(
+        1,
+        int(manifest.get("total_stop_this_run", 0))
+        + int(manifest.get("total_trunc_this_run", 0))
+        + int(manifest.get("total_exact_loop_this_run", 0))
+        + int(manifest.get("total_soft_loop_this_run", 0)),
+    )
+    trunc_rate = int(manifest.get("total_trunc_this_run", 0)) / n_run
+    loop_rate = (
+        int(manifest.get("total_exact_loop_this_run", 0)) + int(manifest.get("total_soft_loop_this_run", 0))
+    ) / n_run
+    over_8192_rate = int(manifest.get("n_over_8192_this_run", 0)) / n_run
+    if trunc_rate > max_trunc_rate:
+        warnings.append(f"trunc_rate={trunc_rate:.3f} exceeds {max_trunc_rate:.3f}")
+    if loop_rate > max_loop_rate:
+        warnings.append(f"loop_rate={loop_rate:.3f} exceeds {max_loop_rate:.3f}")
+    if over_8192_rate > max_over_8192_rate:
+        warnings.append(f"over_8192_rate={over_8192_rate:.3f} exceeds {max_over_8192_rate:.3f}")
+    effort_counts = manifest.get("effort_counts") or {}
+    tot_eff = sum(int(v) for v in effort_counts.values())
+    if tot_eff > 0 and manifest.get("mode", "think") == "think":
+        for eff, target_w in effort_weights:
+            actual_w = int(effort_counts.get(eff, 0)) / tot_eff
+            if abs(actual_w - target_w) > max_effort_dev:
+                warnings.append(
+                    f"effort {eff!r} share {actual_w:.3f} deviates > {max_effort_dev:.2f} from target {target_w:.3f}"
+                )
+    return warnings
 
 
 def _collect_prompts_from_specs(
@@ -213,6 +352,12 @@ def main() -> None:
     p.add_argument("--top-k", type=int, default=20)
     p.add_argument("--greedy-ratio", type=float, default=0.0,
                    help="Fraction of prompts sampled greedily (T=0); recommended 0.10-0.15 for hybrid greedy+sampling trajectory coverage")
+    p.add_argument("--greedy-efforts", type=str, default="low,medium,none",
+                   help="Comma-separated effort modes eligible for T=0 greedy generation (default avoids xhigh loops)")
+    p.add_argument("--decontam-file", type=Path, default=None,
+                   help="Optional JSON/JSONL/text file of held-out/eval prompts to exclude from generation")
+    p.add_argument("--no-gdrive", action="store_true",
+                   help="Disable rclone preflight/restore/upload even if --gdrive-dest is non-empty")
     p.add_argument("--mode", type=str, default="think", choices=["think", "nothink"])
     p.add_argument("--effort-mix", type=str, default="xhigh:0.55,medium:0.20,low:0.25",
                    help="Weighted reasoning_effort mix in think mode, e.g. 'xhigh:0.55,medium:0.20,low:0.25'")
@@ -224,10 +369,14 @@ def main() -> None:
 
     if args.out_dir is None:
         args.out_dir = Path(f"/content/{args.domain}_think_out")
-    if not args.gdrive_dest:
+    gd_raw = str(args.gdrive_dest or "").strip()
+    if args.no_gdrive or gd_raw.lower() == "none":
+        args.gdrive_dest = ""
+    elif not gd_raw:
         args.gdrive_dest = f"gdrive:qsa-dfly2-archive/{args.domain}-think-qwen38-27b-t10"
 
     effort_weights = parse_effort_mix(args.effort_mix) if args.mode == "think" else [("none", 1.0)]
+    greedy_efforts = parse_greedy_efforts(args.greedy_efforts)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.gdrive_dest:
         r = subprocess.run(["rclone", "mkdir", args.gdrive_dest], capture_output=True, text=True)
@@ -236,7 +385,7 @@ def main() -> None:
         print(f"[gdrive-preflight] OK: {args.gdrive_dest}", flush=True)
 
     pool_path = args.out_dir / "prompts_pool.json"
-    if not pool_path.exists() and try_restore_remote_file(args.gdrive_dest, "prompts_pool.json", pool_path):
+    if not pool_path.exists() and args.gdrive_dest and try_restore_remote_file(args.gdrive_dest, "prompts_pool.json", pool_path):
         print(f"[prompts] restored prompts_pool.json from {args.gdrive_dest}", flush=True)
     if pool_path.exists():
         pool = json.loads(pool_path.read_text(encoding="utf-8"))
@@ -244,10 +393,16 @@ def main() -> None:
     else:
         pool = collect_domain_prompts(args.domain, args.num_prompts, args.seed)
         pool_path.write_text(json.dumps(pool, ensure_ascii=False), encoding="utf-8")
-        rclone_copy(pool_path, args.gdrive_dest)
+        if args.gdrive_dest:
+            rclone_copy(pool_path, args.gdrive_dest)
 
-    remote_shards = list_remote_shards(args.gdrive_dest)
-    done_ids = load_completed_ids_from_gdrive(args.gdrive_dest, remote_shards, args.out_dir)
+    blocked_texts = load_decontam_texts(args.decontam_file)
+    pool, decontam_removed = decontaminate_prompts(pool, blocked_texts)
+    if decontam_removed:
+        print(f"[prompts:{args.domain}] decontaminated {decontam_removed} overlap prompts", flush=True)
+
+    remote_shards = list_remote_shards(args.gdrive_dest) if args.gdrive_dest else []
+    done_ids = load_completed_ids_from_gdrive(args.gdrive_dest, remote_shards, args.out_dir) if args.gdrive_dest else set()
     next_shard_idx = 0
     if remote_shards:
         nums = []
@@ -258,6 +413,20 @@ def main() -> None:
                 pass
         if nums:
             next_shard_idx = max(nums) + 1
+    else:
+        local_shards = sorted(args.out_dir.glob("shard_*.jsonl"))
+        if local_shards:
+            for lp in local_shards:
+                for line in lp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.strip():
+                        try:
+                            done_ids.add(json.loads(line)["id"])
+                        except Exception:
+                            pass
+            try:
+                next_shard_idx = max(int(lp.stem.split("_")[1]) for lp in local_shards) + 1
+            except Exception:
+                pass
 
     remaining_pool = [item for item in pool if item["id"] not in done_ids]
     total_prompts = len(pool)
@@ -306,16 +475,8 @@ def main() -> None:
     engine = LLMEngine.from_engine_args(EngineArgs(**ea_kwargs))
     stop_ids = [tokenizer.eos_token_id] if tokenizer.eos_token_id is not None else None
     extra_sp = {"output_kind": _delta_kind} if use_delta else {}
-    sp_sample = SamplingParams(
-        temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
-        max_tokens=args.max_tokens, stop_token_ids=stop_ids, **extra_sp,
-    )
-    sp_greedy = SamplingParams(
-        temperature=0.0, max_tokens=args.max_tokens, stop_token_ids=stop_ids, **extra_sp,
-    )
 
-    rng_s = random.Random(args.seed + 7919)
-    upload_pool = ThreadPoolExecutor(max_workers=2)
+    upload_pool = ThreadPoolExecutor(max_workers=2) if args.gdrive_dest else None
     upload_futures: list[Future] = []
 
     pending_idx = 0
@@ -331,23 +492,39 @@ def main() -> None:
     shard_t0 = time.time()
     total_saved = already_done
     total_stop = total_trunc = total_exact_loop = total_soft_loop = 0
+    total_greedy = total_skipped_long = n_over_8192 = 0
+    effort_counts: dict[str, int] = {}
+    effort_stop_counts: dict[str, int] = {}
     total_gen_tokens = window_gen_tokens = 0
     t_start = t_last_log = time.time()
 
     def _enqueue_up_to_depth() -> None:
-        nonlocal pending_idx
+        nonlocal pending_idx, total_skipped_long
         while pending_idx < len(remaining_pool) and len(in_flight) < args.queue_depth:
             item = remaining_pool[pending_idx]
             pending_idx += 1
             effort = pick_reasoning_effort(item["id"], effort_weights)
             p_str = render_prompt_for_effort(tokenizer, item["prompt"], args.mode, effort)
-            is_greedy = rng_s.random() < args.greedy_ratio
-            sp = sp_greedy if is_greedy else sp_sample
+            p_ids = tokenizer.encode(p_str, add_special_tokens=False)
+            eff_max_toks = clamp_max_tokens(len(p_ids), args.max_tokens, args.max_model_len)
+            if eff_max_toks < 32:
+                total_skipped_long += 1
+                continue
+            is_greedy = pick_is_greedy(item["id"], args.greedy_ratio, effort, greedy_efforts)
+            if is_greedy:
+                sp = SamplingParams(
+                    temperature=0.0, max_tokens=eff_max_toks, stop_token_ids=stop_ids, **extra_sp,
+                )
+            else:
+                sp = SamplingParams(
+                    temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+                    max_tokens=eff_max_toks, stop_token_ids=stop_ids, **extra_sp,
+                )
             req_id = f"req_{pending_idx}_{item['id']}"
             engine.add_request(req_id, p_str, sp)
             in_flight[req_id] = (item, sp.temperature, effort)
             accumulators[req_id] = OutputAccumulator(delta_mode=use_delta)
-            prompt_ids_map[req_id] = tokenizer.encode(p_str, add_special_tokens=False)
+            prompt_ids_map[req_id] = p_ids
             next_exact_chk[req_id] = 1024
             next_soft_chk[req_id] = 2048
 
@@ -377,7 +554,8 @@ def main() -> None:
             f"vram={query_gpu_vram_gb():.1f}GB total={total_saved}/{total_prompts}",
             flush=True,
         )
-        upload_futures.append(upload_pool.submit(rclone_copy, spath, args.gdrive_dest, True))
+        if upload_pool is not None and args.gdrive_dest:
+            upload_futures.append(upload_pool.submit(rclone_copy, spath, args.gdrive_dest, True))
         next_shard_idx += 1
         shard_buf = []
         shard_gen_toks = 0
@@ -387,6 +565,7 @@ def main() -> None:
 
     def _finalize_record(rid: str, out, finish_reason: str, comp_ratio: float | None = None) -> None:
         nonlocal total_saved, total_stop, total_trunc, total_exact_loop, total_soft_loop
+        nonlocal total_greedy, n_over_8192
         nonlocal shard_gen_toks, shard_stop_cnt, shard_loop_cnt
         item, temp, effort = in_flight.pop(rid)
         acc = accumulators.pop(rid)
@@ -402,9 +581,16 @@ def main() -> None:
             encode_fn=lambda s: tokenizer.encode(s, add_special_tokens=False),
         )
         ratio = comp_ratio if comp_ratio is not None else calc_tail_compress_ratio(text, max_chars=4096)
+        effort_counts[effort] = effort_counts.get(effort, 0) + 1
+        is_greedy_rec = temp == 0.0
+        if is_greedy_rec:
+            total_greedy += 1
+        if len(prompt_ids) + len(comp_ids) > 8192:
+            n_over_8192 += 1
         if finish_reason == "stop":
             total_stop += 1
             shard_stop_cnt += 1
+            effort_stop_counts[effort] = effort_stop_counts.get(effort, 0) + 1
         elif finish_reason == "exact_loop_abort":
             total_exact_loop += 1
             shard_loop_cnt += 1
@@ -421,6 +607,7 @@ def main() -> None:
             "model": args.model_id,
             "mode": args.mode,
             "reasoning_effort": effort,
+            "is_greedy": is_greedy_rec,
             "temperature": temp,
             "top_p": args.top_p,
             "top_k": args.top_k,
@@ -495,7 +682,8 @@ def main() -> None:
     for fut in upload_futures:
         if not fut.result():
             raise RuntimeError("Final Google Drive upload failed!")
-    upload_pool.shutdown(wait=True)
+    if upload_pool is not None:
+        upload_pool.shutdown(wait=True)
 
     manifest = {
         "status": "done",
@@ -506,14 +694,27 @@ def main() -> None:
         "temperature": args.temperature,
         "top_p": args.top_p,
         "top_k": args.top_k,
+        "greedy_ratio": args.greedy_ratio,
+        "greedy_efforts": list(greedy_efforts),
         "total_saved": total_saved,
         "total_stop_this_run": total_stop,
+        "total_trunc_this_run": total_trunc,
+        "total_exact_loop_this_run": total_exact_loop,
+        "total_soft_loop_this_run": total_soft_loop,
+        "total_greedy_this_run": total_greedy,
+        "total_skipped_long_this_run": total_skipped_long,
+        "n_over_8192_this_run": n_over_8192,
+        "decontam_removed": decontam_removed,
+        "effort_counts": effort_counts,
+        "effort_stop_counts": effort_stop_counts,
         "total_gen_tokens_this_run": total_gen_tokens,
         "elapsed_sec": round(time.time() - t_start, 1),
     }
+    manifest["gate_warnings"] = validate_manifest_gates(manifest, effort_weights)
     mpath = args.out_dir / "manifest.json"
     mpath.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    rclone_copy(mpath, args.gdrive_dest)
+    if args.gdrive_dest:
+        rclone_copy(mpath, args.gdrive_dest)
     print(f"[gen:{args.domain}] ALL DONE: {manifest}", flush=True)
 
 

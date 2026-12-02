@@ -35,18 +35,27 @@ class DFly2Config:
     use_last_hidden_injection: bool = True
     use_intra_block_correction: bool = True
     use_intra_block_context_attn: bool = True
-    context_corr_layer_idx: int = 2
+    context_corr_layer_idx: int = -1
     mtp_fusion_mode: str = "slot0"
     causal_attn: bool = False
     inj_gate_init: float = 0.0
     block_gate_bias_init: float = 0.0
     enable_confidence_head: bool = False
     confidence_detach: bool = True
+    confidence_semantics: str = "conditional"
 
     def __post_init__(self) -> None:
+        if not self.paired_layers:
+            raise ValueError("paired_layers must contain at least one layer index")
+        if self.context_corr_layer_idx < 0:
+            self.context_corr_layer_idx = len(self.paired_layers) - 1
         if self.mtp_fusion_mode not in ("slot0", "slot1", "broadcast"):
             raise ValueError(
                 f"mtp_fusion_mode must be 'slot0', 'slot1', or 'broadcast', got {self.mtp_fusion_mode!r}"
+            )
+        if self.confidence_semantics not in ("conditional", "cumulative"):
+            raise ValueError(
+                f"confidence_semantics must be 'conditional' or 'cumulative', got {self.confidence_semantics!r}"
             )
         if self.gamma < 1 or self.gamma > MAX_BLOCK_SLOTS - 1:
             raise ValueError(f"gamma must be in [1, {MAX_BLOCK_SLOTS - 1}], got {self.gamma}")
@@ -454,38 +463,35 @@ class DFly2Drafter(nn.Module):
         block_gate_bias_init: float = 0.25,
         threshold: float = 0.05,
     ) -> dict[str, bool]:
-        """Reset collapsed near-zero gates on warm-start checkpoints so gradient signal flows."""
+        """Revive collapsed near-zero gates on warm-start checkpoints while preserving learned channel signs."""
+
+        def _wakeup_tensor(t: torch.Tensor, target: float) -> bool:
+            rms = float(t.detach().float().pow(2).mean().sqrt().item())
+            if rms >= threshold:
+                return False
+            if rms > 1e-4:
+                t.mul_(float(target) / rms)
+            else:
+                t.fill_(float(target))
+            return True
+
         woken: dict[str, bool] = {}
         if self.cfg.use_last_hidden_injection and inj_gate_init != 0.0:
-            rms = float(self.inj_gate.detach().float().pow(2).mean().sqrt().item())
-            if rms < threshold:
-                self.inj_gate.data.fill_(float(inj_gate_init))
-                woken["inj_gate"] = True
-            else:
-                woken["inj_gate"] = False
+            woken["inj_gate"] = _wakeup_tensor(self.inj_gate.data, inj_gate_init)
             if self.inj_mask_gate is not None:
-                m_rms = float(self.inj_mask_gate.detach().float().pow(2).mean().sqrt().item())
-                if m_rms < threshold:
-                    self.inj_mask_gate.data.fill_(float(inj_gate_init))
-                    woken["inj_mask_gate"] = True
-                else:
-                    woken["inj_mask_gate"] = False
+                woken["inj_mask_gate"] = _wakeup_tensor(self.inj_mask_gate.data, inj_gate_init)
         if (
             self.correction is not None
             and self.cfg.use_intra_block_context_attn
             and block_gate_bias_init != 0.0
         ):
-            b_rms = float(self.correction.block_gate_bias.detach().float().pow(2).mean().sqrt().item())
-            if b_rms < threshold:
-                self.correction.block_gate_bias.data.fill_(float(block_gate_bias_init))
-                woken["block_gate_bias"] = True
-            else:
-                woken["block_gate_bias"] = False
+            active_bias = self.correction.block_gate_bias.data[:, 1 : 1 + self.cfg.gamma]
+            woken["block_gate_bias"] = _wakeup_tensor(active_bias, block_gate_bias_init)
         return woken
 
     @torch.no_grad()
     def weight_health_stats(self) -> dict[str, float]:
-        """Return RMS diagnostics for gating and correction weights."""
+        """Return RMS diagnostics for gating and correction weights (active block slots only)."""
 
         def _rms(t: torch.Tensor) -> float:
             return round(float(t.detach().float().pow(2).mean().sqrt().item()), 6)
@@ -499,7 +505,8 @@ class DFly2Drafter(nn.Module):
         if self.correction is not None:
             stats["corr_swiglu_down_rms"] = _rms(self.correction.swiglu_down.weight)
             if self.cfg.use_intra_block_context_attn:
-                stats["block_gate_tanh_rms"] = _rms(torch.tanh(self.correction.block_gate_bias))
+                active_bias = self.correction.block_gate_bias[:, 1 : 1 + self.cfg.gamma]
+                stats["block_gate_tanh_rms"] = _rms(torch.tanh(active_bias))
                 stats["corr_o_proj_rms"] = _rms(self.correction.o_proj.weight)
         return stats
 

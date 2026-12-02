@@ -131,11 +131,15 @@ def _summarize_run_result(
     completed_step = int(summary.get("completed_step", -1))
     best_step = int(summary.get("best_step", -1))
     best_tau = summary.get("best_tau")
+    successful_steps = summary.get("successful_steps")
+    skipped_steps = summary.get("skipped_steps")
     result = {
         "run_id": run_id,
         "requested_steps": requested_steps,
         "completed_step": completed_step,
         "steps_trained_this_call": train_steps_observed,
+        "successful_steps": successful_steps,
+        "skipped_steps": skipped_steps,
         "best_step": best_step,
         "best_tau": best_tau,
         "out_dir": str(out_dir),
@@ -144,11 +148,20 @@ def _summarize_run_result(
     if is_smoke:
         if final_status != "done" or completed_step < requested_steps:
             raise RuntimeError(f"Smoke run incomplete: {result}")
-        if train_steps_observed <= 0:
+        if train_steps_observed < requested_steps:
             raise RuntimeError(
-                f"Smoke run trained 0 new steps (completed checkpoint already exists under {out_dir}; "
-                f"use a fresh --run-id): {result}"
+                f"Smoke run observed {train_steps_observed}/{requested_steps} train steps under {out_dir} "
+                f"(use a fresh --run-id if resuming completed run): {result}"
             )
+        if skipped_steps is not None and int(skipped_steps) > 0:
+            raise RuntimeError(f"Smoke run recorded skipped non-finite steps: {result}")
+        if successful_steps is not None:
+            if int(successful_steps) < requested_steps:
+                raise RuntimeError(f"Smoke run completed fewer successful updates than requested: {result}")
+            if not (out_dir / "best.safetensors").is_file():
+                raise RuntimeError(f"Smoke run missing best.safetensors: {result}")
+            if not (out_dir / "checkpoints" / "resume_state.pt").is_file():
+                raise RuntimeError(f"Smoke run missing checkpoints/resume_state.pt: {result}")
     return result
 
 
@@ -199,7 +212,7 @@ _BASE_DEFAULTS: dict[str, object] = {
     "muon_weight_decay": 0.1,
     "muon_momentum": 0.95,
     "muon_ns_steps": 5,
-    "adam_beta2": 0.95,
+    "adam_beta2": 0.999,
     "new_module_lr_scale": 1.0,
     "dpace_target": "overlap",
     "select_metric": "sampling_tau",
@@ -209,6 +222,7 @@ _BASE_DEFAULTS: dict[str, object] = {
     "causal_attn": False,
     "enable_confidence_head": False,
     "no_confidence_detach": False,
+    "confidence_semantics": "conditional",
     "inj_gate_init": 0.0,
     "block_gate_bias_init": 0.0,
     "wakeup_dead_gates": False,
@@ -216,6 +230,7 @@ _BASE_DEFAULTS: dict[str, object] = {
     "confidence_head_weight": 0.0,
     "confidence_target": "overlap",
     "ar_conf_rollout": False,
+    "ar_conf_max_chunks": 1,
     "early_anchor_boost": 0.0,
     "early_anchor_window": 256,
     "reinit_mtp_fusion": False,
@@ -232,30 +247,57 @@ PHASE6_PRESETS: dict[str, dict[str, object]] = {
         "paired_layers": "51,55,59",
         "gamma": 5,
         "mtp_fusion_mode": "slot0",
+        "causal_attn": False,
         "optimizer": "muon",
-        "lr": 3e-4,
+        "lr": 1.5e-4,
         "muon_weight_decay": 0.1,
         "adam_beta2": 0.95,
-        "new_module_lr_scale": 3.0,
+        "new_module_lr_scale": 2.0,
         "e2e_tv_weight": 1.0,
         "inj_gate_init": 0.25,
         "block_gate_bias_init": 0.25,
         "wakeup_dead_gates": True,
-        "early_anchor_boost": 0.25,
+        "ja_nothink_weight": 0.25,
+        "early_anchor_boost": 0.10,
         "loss_mode": "exact",
         "chunk_blocks": 64,
         "select_metric": "ar_greedy_tau",
-        "argmax_ce_weight": 0.1,
+        "argmax_ce_weight": 0.0,
         "warm_start_gdrive": "gdrive:qsa-dfly2-archive/dfly2-p5/best.safetensors",
+    },
+    "phase6-l63-ablation": {
+        "run_id": "dfly2-p6-l63-ablation",
+        "paired_layers": "51,55,59,63",
+        "gamma": 5,
+        "mtp_fusion_mode": "slot0",
+        "causal_attn": False,
+        "optimizer": "muon",
+        "lr": 3e-4,
+        "muon_weight_decay": 0.1,
+        "adam_beta2": 0.95,
+        "new_module_lr_scale": 2.0,
+        "e2e_tv_weight": 1.0,
+        "inj_gate_init": 0.25,
+        "block_gate_bias_init": 0.25,
+        "ja_nothink_weight": 0.25,
+        "early_anchor_boost": 0.10,
+        "loss_mode": "exact",
+        "chunk_blocks": 64,
+        "select_metric": "ar_greedy_tau",
+        "argmax_ce_weight": 0.0,
+        "no_warm_start": True,
     },
     "phase6-angelspec": {
         "run_id": "dfly2-p6-angelspec",
         "paired_layers": "47,51,55,59,63",
         "gamma": 6,
         "mtp_fusion_mode": "broadcast",
+        "causal_attn": True,
         "enable_confidence_head": True,
+        "confidence_semantics": "conditional",
         "confidence_head_weight": 1.0,
         "ar_conf_rollout": True,
+        "ar_conf_max_chunks": 1,
         "optimizer": "muon",
         "lr": 5e-4,
         "muon_weight_decay": 0.1,
@@ -264,25 +306,34 @@ PHASE6_PRESETS: dict[str, dict[str, object]] = {
         "e2e_tv_weight": 1.0,
         "inj_gate_init": 0.25,
         "block_gate_bias_init": 0.25,
-        "early_anchor_boost": 0.25,
+        "ja_nothink_weight": 0.25,
+        "early_anchor_boost": 0.10,
         "loss_mode": "exact",
         "chunk_blocks": 64,
         "select_metric": "ar_greedy_tau",
+        "argmax_ce_weight": 0.0,
         "no_warm_start": True,
     },
 }
 
 
-def resolve_modal_config(cfg: dict[str, object], smoke: bool) -> dict[str, object]:
-    """Apply Phase 6 preset defaults (unless explicitly overridden) and smoke overrides."""
-    out = {**_BASE_DEFAULTS, **cfg}
-    preset = str(out.get("preset", "none") or "none")
+def resolve_modal_config(
+    cfg: dict[str, object],
+    smoke: bool,
+    explicit_keys: set[str] | None = None,
+) -> dict[str, object]:
+    """Apply Phase 6 preset defaults and preserve all explicit user overrides (even if equal to base defaults)."""
+    out = dict(_BASE_DEFAULTS)
+    preset = str(cfg.get("preset") or out.get("preset") or "none")
+    out["preset"] = preset
     if preset != "none":
         if preset not in PHASE6_PRESETS:
             raise ValueError(f"Unknown preset {preset!r}; expected 'none' or one of {tuple(PHASE6_PRESETS)}")
-        for k, val in PHASE6_PRESETS[preset].items():
-            if out.get(k) == _BASE_DEFAULTS[k]:
-                out[k] = val
+        out.update(PHASE6_PRESETS[preset])
+    keys_to_apply = cfg.keys() if explicit_keys is None else explicit_keys
+    for k in keys_to_apply:
+        if k != "preset" and k in cfg and cfg[k] is not None:
+            out[k] = cfg[k]
     run_id, steps, eval_every, save_every, val_samples, warmup_steps, max_wall_min = _resolve_params(
         smoke,
         str(out["run_id"]),
@@ -348,6 +399,7 @@ def _execute_train(
     causal_attn: bool = False,
     enable_confidence_head: bool = False,
     no_confidence_detach: bool = False,
+    confidence_semantics: str = "conditional",
     inj_gate_init: float = 0.0,
     block_gate_bias_init: float = 0.0,
     wakeup_dead_gates: bool = False,
@@ -355,6 +407,7 @@ def _execute_train(
     confidence_head_weight: float = 0.0,
     confidence_target: str = "overlap",
     ar_conf_rollout: bool = False,
+    ar_conf_max_chunks: int = 1,
     early_anchor_boost: float = 0.0,
     early_anchor_window: int = 256,
     reinit_mtp_fusion: bool = False,
@@ -507,6 +560,8 @@ def _execute_train(
             "--e2e-tv-weight", str(e2e_tv_weight),
             "--confidence-head-weight", str(confidence_head_weight),
             "--confidence-target", confidence_target,
+            "--confidence-semantics", confidence_semantics,
+            "--ar-conf-max-chunks", str(ar_conf_max_chunks),
             "--early-anchor-boost", str(early_anchor_boost),
             "--early-anchor-window", str(early_anchor_window),
             "--select-metric", select_metric,
@@ -584,7 +639,7 @@ def _execute_train(
                     sys.stdout.flush()
                     log_f.write(line.encode("utf-8", errors="replace"))
                     log_f.flush()
-                    if "[step " in line and "] loss=" in line:
+                    if "[step " in line and "] loss=" in line and "SKIPPED" not in line:
                         train_steps_observed += 1
                     now = time.time()
                     trig = None
@@ -694,7 +749,7 @@ def _print_dry_run(cfg: dict, smoke: bool) -> None:
     print(f"OPT / LR / WD     : opt={cfg['optimizer']} lr={cfg['lr']} (new_x{cfg['new_module_lr_scale']}) wd={cfg['weight_decay']} muon_wd={cfg['muon_weight_decay']} beta2={cfg['adam_beta2']} warmup={cfg['warmup_steps']} prec={cfg['optimizer_precision']}")
     print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, chunk_blocks={cfg['chunk_blocks']}, early_boost={cfg['early_anchor_boost']}@{cfg['early_anchor_window']}, 1024 anchors/seq")
     print(f"DATA_MIX          : v2 (ja_think={cfg['ja_think_hf_id']}, en={cfg['en_think_hf_id'] or 'legacy'}@{cfg['en_own_weight']}, code={cfg['code_think_hf_id'] or 'legacy'}@{cfg['code_own_weight']}, math={cfg['math_think_hf_id'] or 'legacy'}@{cfg['math_own_weight']})")
-    print(f"LOSS / EVAL       : {cfg['loss_mode']} e2e_tv={cfg['e2e_tv_weight']} conf_w={cfg['confidence_head_weight']}(ar={cfg['ar_conf_rollout']}) argmax_ce={cfg['argmax_ce_weight']} dpace={cfg['dpace_target']} | select={cfg['select_metric']} (T=1.0 k=20 p=0.95)")
+    print(f"LOSS / EVAL       : {cfg['loss_mode']} e2e_tv={cfg['e2e_tv_weight']} conf_w={cfg['confidence_head_weight']}(sem={cfg['confidence_semantics']},ar={cfg['ar_conf_rollout']},max={cfg['ar_conf_max_chunks']}) argmax_ce={cfg['argmax_ce_weight']} dpace={cfg['dpace_target']} | select={cfg['select_metric']} (T=1.0 k=20 p=0.95)")
     print(f"WARM_START        : {'DISABLED' if cfg['no_warm_start'] else cfg['warm_start_gdrive']}")
     print(f"GDRIVE_DEST       : {cfg['gdrive_dest'] or 'Modal Volume only (/vol/runs/' + cfg['run_id'] + ')'}")
     print(f"SECRETS_DETECTED  : {', '.join(_LOCAL_SECRET_KEYS) if _LOCAL_SECRET_KEYS else 'none (HF_TOKEN missing!)'}")
@@ -710,61 +765,63 @@ def main(
     smoke: bool = False,
     dry_run: bool = False,
     preset: str = "none",
-    run_id: str = "dfly2-p5",
-    steps: int = 1500,
-    eval_every: int = 100,
-    save_every: int = 250,
-    val_samples: int = 32,
-    lr: float = 8e-5,
-    weight_decay: float = 0.01,
-    warmup_steps: int = 80,
-    teacher_batch: int = 2,
-    anchor_batch: int = 128,
-    chunk_blocks: int = 128,
-    loss_mode: str = "topk",
-    argmax_ce_weight: float = 0.0,
-    teacher_top_k: int = 0,
-    teacher_top_p: float = 1.0,
-    ja_nothink_weight: float = 0.0,
-    ja_think_hf_id: str = "higa2515/ja-think-qwen38-27b",
-    ja_think_revision: str = "",
-    en_think_hf_id: str = "",
-    en_own_weight: float = 0.0,
-    code_think_hf_id: str = "",
-    code_own_weight: float = 0.0,
-    math_think_hf_id: str = "",
-    math_own_weight: float = 0.0,
-    seed: int = 5001,
-    optimizer: str = "adamw",
-    optimizer_precision: str = "fp32_master",
-    muon_weight_decay: float = 0.1,
-    muon_momentum: float = 0.95,
-    muon_ns_steps: int = 5,
-    adam_beta2: float = 0.95,
-    new_module_lr_scale: float = 1.0,
-    dpace_target: str = "overlap",
-    select_metric: str = "sampling_tau",
-    paired_layers: str = "51,55,59",
-    gamma: int = 5,
-    mtp_fusion_mode: str = "slot0",
-    causal_attn: bool = False,
-    enable_confidence_head: bool = False,
-    no_confidence_detach: bool = False,
-    inj_gate_init: float = 0.0,
-    block_gate_bias_init: float = 0.0,
-    wakeup_dead_gates: bool = False,
-    e2e_tv_weight: float = 0.0,
-    confidence_head_weight: float = 0.0,
-    confidence_target: str = "overlap",
-    ar_conf_rollout: bool = False,
-    early_anchor_boost: float = 0.0,
-    early_anchor_window: int = 256,
-    reinit_mtp_fusion: bool = False,
-    max_pos_offset: int = 0,
-    max_wall_min: float = -1.0,
-    warm_start_gdrive: str = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors",
-    gdrive_dest: str = "",
-    no_warm_start: bool = False,
+    run_id: str | None = None,
+    steps: int | None = None,
+    eval_every: int | None = None,
+    save_every: int | None = None,
+    val_samples: int | None = None,
+    lr: float | None = None,
+    weight_decay: float | None = None,
+    warmup_steps: int | None = None,
+    teacher_batch: int | None = None,
+    anchor_batch: int | None = None,
+    chunk_blocks: int | None = None,
+    loss_mode: str | None = None,
+    argmax_ce_weight: float | None = None,
+    teacher_top_k: int | None = None,
+    teacher_top_p: float | None = None,
+    ja_nothink_weight: float | None = None,
+    ja_think_hf_id: str | None = None,
+    ja_think_revision: str | None = None,
+    en_think_hf_id: str | None = None,
+    en_own_weight: float | None = None,
+    code_think_hf_id: str | None = None,
+    code_own_weight: float | None = None,
+    math_think_hf_id: str | None = None,
+    math_own_weight: float | None = None,
+    seed: int | None = None,
+    optimizer: str | None = None,
+    optimizer_precision: str | None = None,
+    muon_weight_decay: float | None = None,
+    muon_momentum: float | None = None,
+    muon_ns_steps: int | None = None,
+    adam_beta2: float | None = None,
+    new_module_lr_scale: float | None = None,
+    dpace_target: str | None = None,
+    select_metric: str | None = None,
+    paired_layers: str | None = None,
+    gamma: int | None = None,
+    mtp_fusion_mode: str | None = None,
+    causal_attn: bool | None = None,
+    enable_confidence_head: bool | None = None,
+    no_confidence_detach: bool | None = None,
+    confidence_semantics: str | None = None,
+    inj_gate_init: float | None = None,
+    block_gate_bias_init: float | None = None,
+    wakeup_dead_gates: bool | None = None,
+    e2e_tv_weight: float | None = None,
+    confidence_head_weight: float | None = None,
+    confidence_target: str | None = None,
+    ar_conf_rollout: bool | None = None,
+    ar_conf_max_chunks: int | None = None,
+    early_anchor_boost: float | None = None,
+    early_anchor_window: int | None = None,
+    reinit_mtp_fusion: bool | None = None,
+    max_pos_offset: int | None = None,
+    max_wall_min: float | None = None,
+    warm_start_gdrive: str | None = None,
+    gdrive_dest: str | None = None,
+    no_warm_start: bool | None = None,
 ) -> None:
     raw_cfg = dict(
         preset=preset,
@@ -808,6 +865,7 @@ def main(
         causal_attn=causal_attn,
         enable_confidence_head=enable_confidence_head,
         no_confidence_detach=no_confidence_detach,
+        confidence_semantics=confidence_semantics,
         inj_gate_init=inj_gate_init,
         block_gate_bias_init=block_gate_bias_init,
         wakeup_dead_gates=wakeup_dead_gates,
@@ -815,6 +873,7 @@ def main(
         confidence_head_weight=confidence_head_weight,
         confidence_target=confidence_target,
         ar_conf_rollout=ar_conf_rollout,
+        ar_conf_max_chunks=ar_conf_max_chunks,
         early_anchor_boost=early_anchor_boost,
         early_anchor_window=early_anchor_window,
         reinit_mtp_fusion=reinit_mtp_fusion,
@@ -824,7 +883,8 @@ def main(
         gdrive_dest=gdrive_dest,
         no_warm_start=no_warm_start,
     )
-    cfg = resolve_modal_config(raw_cfg, smoke=smoke)
+    explicit_keys = {k for k, v in raw_cfg.items() if k != "preset" and v is not None}
+    cfg = resolve_modal_config(raw_cfg, smoke=smoke, explicit_keys=explicit_keys)
     if dry_run:
         _print_dry_run(cfg, smoke=smoke)
         return
@@ -838,68 +898,83 @@ def main(
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="Modal RTX PRO 6000 Phase 5/6 config inspector / dry-run helper")
-    ap.add_argument("--smoke", action="store_true")
-    ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--preset", choices=["none", "phase6-compat", "phase6-angelspec"], default="none")
-    ap.add_argument("--run-id", default="dfly2-p5")
-    ap.add_argument("--steps", type=int, default=1500)
-    ap.add_argument("--eval-every", type=int, default=100)
-    ap.add_argument("--save-every", type=int, default=250)
-    ap.add_argument("--val-samples", type=int, default=32)
-    ap.add_argument("--lr", type=float, default=8e-5)
-    ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--warmup-steps", type=int, default=80)
-    ap.add_argument("--teacher-batch", type=int, default=2)
-    ap.add_argument("--anchor-batch", type=int, default=128)
-    ap.add_argument("--chunk-blocks", type=int, default=128)
-    ap.add_argument("--loss-mode", default="topk")
-    ap.add_argument("--argmax-ce-weight", type=float, default=0.0)
-    ap.add_argument("--teacher-top-k", type=int, default=0)
-    ap.add_argument("--teacher-top-p", type=float, default=1.0)
-    ap.add_argument("--ja-nothink-weight", type=float, default=0.0)
-    ap.add_argument("--ja-think-hf-id", default="higa2515/ja-think-qwen38-27b")
-    ap.add_argument("--ja-think-revision", default="")
-    ap.add_argument("--en-think-hf-id", default="")
-    ap.add_argument("--en-own-weight", type=float, default=0.0)
-    ap.add_argument("--code-think-hf-id", default="")
-    ap.add_argument("--code-own-weight", type=float, default=0.0)
-    ap.add_argument("--math-think-hf-id", default="")
-    ap.add_argument("--math-own-weight", type=float, default=0.0)
-    ap.add_argument("--seed", type=int, default=5001)
-    ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw")
-    ap.add_argument("--optimizer-precision", choices=["fp32_master", "bf16"], default="fp32_master")
-    ap.add_argument("--muon-weight-decay", type=float, default=0.1)
-    ap.add_argument("--muon-momentum", type=float, default=0.95)
-    ap.add_argument("--muon-ns-steps", type=int, default=5)
-    ap.add_argument("--adam-beta2", type=float, default=0.95)
-    ap.add_argument("--new-module-lr-scale", type=float, default=1.0)
-    ap.add_argument("--dpace-target", default="overlap")
-    ap.add_argument("--select-metric", default="sampling_tau")
-    ap.add_argument("--paired-layers", default="51,55,59")
-    ap.add_argument("--gamma", type=int, default=5)
-    ap.add_argument("--mtp-fusion-mode", choices=["slot0", "slot1", "broadcast"], default="slot0")
-    ap.add_argument("--causal-attn", action="store_true")
-    ap.add_argument("--enable-confidence-head", action="store_true")
-    ap.add_argument("--no-confidence-detach", action="store_true")
-    ap.add_argument("--inj-gate-init", type=float, default=0.0)
-    ap.add_argument("--block-gate-bias-init", type=float, default=0.0)
-    ap.add_argument("--wakeup-dead-gates", action="store_true")
-    ap.add_argument("--e2e-tv-weight", type=float, default=0.0)
-    ap.add_argument("--confidence-head-weight", type=float, default=0.0)
-    ap.add_argument("--confidence-target", choices=["overlap", "greedy"], default="overlap")
-    ap.add_argument("--ar-conf-rollout", action="store_true")
-    ap.add_argument("--early-anchor-boost", type=float, default=0.0)
-    ap.add_argument("--early-anchor-window", type=int, default=256)
-    ap.add_argument("--reinit-mtp-fusion", action="store_true")
-    ap.add_argument("--max-pos-offset", type=int, default=0)
-    ap.add_argument("--max-wall-min", type=float, default=-1.0)
-    ap.add_argument("--warm-start-gdrive", default="gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors")
-    ap.add_argument("--gdrive-dest", default="")
-    ap.add_argument("--no-warm-start", action="store_true")
+    ap = argparse.ArgumentParser(
+        description="Modal RTX PRO 6000 Phase 5/6 config inspector / dry-run helper",
+        argument_default=argparse.SUPPRESS,
+    )
+    ap.add_argument("--smoke", action="store_true", default=False)
+    ap.add_argument("--dry-run", action="store_true", default=False)
+    ap.add_argument(
+        "--preset",
+        choices=["none", "phase6-compat", "phase6-l63-ablation", "phase6-angelspec"],
+        default="none",
+    )
+    ap.add_argument("--run-id")
+    ap.add_argument("--steps", type=int)
+    ap.add_argument("--eval-every", type=int)
+    ap.add_argument("--save-every", type=int)
+    ap.add_argument("--val-samples", type=int)
+    ap.add_argument("--lr", type=float)
+    ap.add_argument("--weight-decay", type=float)
+    ap.add_argument("--warmup-steps", type=int)
+    ap.add_argument("--teacher-batch", type=int)
+    ap.add_argument("--anchor-batch", type=int)
+    ap.add_argument("--chunk-blocks", type=int)
+    ap.add_argument("--loss-mode")
+    ap.add_argument("--argmax-ce-weight", type=float)
+    ap.add_argument("--teacher-top-k", type=int)
+    ap.add_argument("--teacher-top-p", type=float)
+    ap.add_argument("--ja-nothink-weight", type=float)
+    ap.add_argument("--ja-think-hf-id")
+    ap.add_argument("--ja-think-revision")
+    ap.add_argument("--en-think-hf-id")
+    ap.add_argument("--en-own-weight", type=float)
+    ap.add_argument("--code-think-hf-id")
+    ap.add_argument("--code-own-weight", type=float)
+    ap.add_argument("--math-think-hf-id")
+    ap.add_argument("--math-own-weight", type=float)
+    ap.add_argument("--seed", type=int)
+    ap.add_argument("--optimizer", choices=["adamw", "muon"])
+    ap.add_argument("--optimizer-precision", choices=["fp32_master", "bf16"])
+    ap.add_argument("--muon-weight-decay", type=float)
+    ap.add_argument("--muon-momentum", type=float)
+    ap.add_argument("--muon-ns-steps", type=int)
+    ap.add_argument("--adam-beta2", type=float)
+    ap.add_argument("--new-module-lr-scale", type=float)
+    ap.add_argument("--dpace-target")
+    ap.add_argument("--select-metric")
+    ap.add_argument("--paired-layers")
+    ap.add_argument("--gamma", type=int)
+    ap.add_argument("--mtp-fusion-mode", choices=["slot0", "slot1", "broadcast"])
+    ap.add_argument("--causal-attn", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--enable-confidence-head", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--confidence-detach", dest="no_confidence_detach", action="store_false")
+    ap.add_argument("--no-confidence-detach", dest="no_confidence_detach", action="store_true")
+    ap.add_argument("--confidence-semantics", choices=["conditional", "cumulative"])
+    ap.add_argument("--inj-gate-init", type=float)
+    ap.add_argument("--block-gate-bias-init", type=float)
+    ap.add_argument("--wakeup-dead-gates", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--e2e-tv-weight", type=float)
+    ap.add_argument("--confidence-head-weight", type=float)
+    ap.add_argument("--confidence-target", choices=["overlap", "greedy"])
+    ap.add_argument("--ar-conf-rollout", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--ar-conf-max-chunks", type=int)
+    ap.add_argument("--early-anchor-boost", type=float)
+    ap.add_argument("--early-anchor-window", type=int)
+    ap.add_argument("--reinit-mtp-fusion", action=argparse.BooleanOptionalAction)
+    ap.add_argument("--max-pos-offset", type=int)
+    ap.add_argument("--max-wall-min", type=float)
+    ap.add_argument("--warm-start-gdrive")
+    ap.add_argument("--gdrive-dest")
+    ap.add_argument("--warm-start", dest="no_warm_start", action="store_false")
+    ap.add_argument("--no-warm-start", dest="no_warm_start", action="store_true")
     ns = ap.parse_args()
-    if not ns.dry_run:
+    ns_dict = vars(ns)
+    smoke_flag = bool(ns_dict.pop("smoke", False))
+    dry_run_flag = bool(ns_dict.pop("dry_run", False))
+    if not dry_run_flag:
         print("Use 'modal run scripts/modal_train_phase5.py ...' to execute remotely, or pass --dry-run.", file=sys.stderr)
         sys.exit(2)
-    cfg = resolve_modal_config(vars(ns), smoke=ns.smoke)
-    _print_dry_run(cfg, smoke=ns.smoke)
+    explicit_keys = {k for k in ns_dict.keys() if k != "preset"}
+    cfg = resolve_modal_config(ns_dict, smoke=smoke_flag, explicit_keys=explicit_keys)
+    _print_dry_run(cfg, smoke=smoke_flag)

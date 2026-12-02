@@ -24,42 +24,34 @@ Phase 5 (`runs/dfly2-p5/metrics.jsonl`, steps `0 -> 1500`) improved `sampling_ta
 All core training mechanisms are implemented in code and verified locally (`59 passed` in `pytest`, plus both `--dry-run` presets on Modal):
 
 ### 2.1 AngelSpec-Parity Muon + AdamW Hybrid (`src/qsa_dfly2/optim.py`)
-- **`MasterWeightMuonAdamW`**: Maintains FP32 master weights alongside BF16 parameters so small orthogonalized updates never underflow in BF16 (matching `MasterWeightAdamW`'s FP32 precision guarantee and non-finite step skipping).
-- **`zeropower_via_newtonschulz5`**: 5-step Newton-Schulz orthogonalization (`cpu fp32` / `cuda bf16`) applied to eligible 2D matrices selected by `is_muon_matrix`, scaled by `adjust_lr_for_muon`.
-- **Scalar/Gate/Embedding Routing + Per-Module LR Boost**:
-  - `build_new_module_lr_scales` + `build_optimizer_param_groups(..., new_module_lr_scale)` apply boosted LR scaling to `inj_`, `mask_emb`, `correction.`, and `confidence_head.` parameters.
-  - Supports AngelSpec reference schedule targets (`learning_rate: 5e-4`, `min_lr: 5e-5`, `muon_weight_decay: 0.1`, `adam_beta2: 0.95`) and unified `set_lr` scheduling across both optimizer variants.
+- **`MasterWeightMuonAdamW`**: Maintains FP32 master weights alongside BF16 parameters so small orthogonalized updates never underflow in BF16.
+- **`zeropower_via_newtonschulz5`**: 5-step Newton-Schulz orthogonalization (`cpu fp32` / `cuda bf16`) applied to eligible 2D matrices (`is_muon_matrix`), scaled by `adjust_lr_for_muon`.
+- **Strict Resume State Verification**: `state_dict()` / `load_state_dict()` validate parameter names, shapes, Muon momentum buffers, and non-null inner AdamW state, loaded strictly on CPU (`map_location="cpu"`). Silent fallback to fresh optimizer state on resume is blocked unless `--allow-fresh-optimizer-on-resume` is explicitly supplied, and legacy `--adam-beta2` defaults remain `0.999` for non-preset runs (presets explicitly set `0.95`).
 
-### 2.2 Gate Wakeup & Checkpoint Warmstart (`model.py`, `train_dfly2_online.py`)
-- `DFly2Drafter.wakeup_dead_gates()` + `--wakeup-dead-gates` revives near-zero `inj_gate` and `block_gate_bias` tensors when loading Phase 5 `best.safetensors`.
-- `load_drafter_warmstart` safely transfers compatible shapes when migrating or initializing Track A (`phase6-compat`) vs Track B (`phase6-angelspec`), avoiding silent shape failures.
-- Legacy Phase 5 `resume_state.pt` and resume fingerprint compatibility are preserved.
+### 2.2 Gate Wakeup & Warmstart Policy (`model.py`, `train_dfly2_online.py`)
+- `DFly2Drafter.wakeup_dead_gates()` + `--wakeup-dead-gates` uses **sign-preserving rescaling** on active parameters (`inj_gate`, `inj_mask_gate`, and active `block_gate_bias[:, 1:1+gamma]`) and refuses `--optimizer adamw --optimizer-precision bf16` to avoid ULP underflow. Step-0 validation executes immediately post-wakeup (`post_wakeup=True` logged in metrics).
+- Partial 3L→5L warm-start is explicitly rejected (`load_drafter_warmstart` stays strictly shape-checked); Track B (`phase6-angelspec`) and 4L `phase6-l63-ablation` start cleanly from target-copied paired layers (`no_warm_start=True`).
 
 ### 2.3 Joint Loss Stack (`src/qsa_dfly2/fast_ops.py`, `train_dfly2_online.py`)
-- **KL + DPACE + E2E-TV (`_lk_dpace_from_logits_lean`, `_topk_dpace_from_logits`, `fast_chunked_lk_dpace_loss`)**: Combines per-slot distribution distillation with `e2e_tv_weight` weighting cumulative block total-variation survival (`--e2e-tv-weight`).
-- **Confidence Head BCE (`compute_ar_confidence_loss`, `--ar-conf-rollout`)**: Trains `AcceptRatePredictor` via BCE (`confidence_logits`, `confidence_head_weight`, `confidence_target`) against actual acceptance outcomes during closed-loop / rollout evaluation, with configurable gradient detachment (`confidence_detach`).
-- **Greedy Alignment Hook (`--greedy-ratio` + optional `argmax_ce_weight`)**: Reinforces `T=0` argmax tokens gently inside the unified distributional objective rather than splitting into 4 separate runs for `greedy`, `low`, `medium`, and `xhigh`.
+- **KL + DPACE + E2E-TV (`_lk_dpace_from_logits_lean`, `_topk_dpace_from_logits`, `fast_chunked_lk_dpace_loss`)**: Combines per-slot distribution distillation with `e2e_tv_weight=1.0`; controlled Stage 6B starts with `argmax_ce_weight=0.0` on all arms.
+- **Unified Confidence Calibration (`compute_observable_confidence_targets`, `compute_ar_confidence_loss`)**: Both AR rollout training BCE and validation `ar_conf_mae`/`ar_conf_brier` (plus `ar_conf_brier_base`) share identical `conditional` ($P(\text{accept}_k \mid \text{prefix}_{<k}\text{ accepted})$) target masking over observable (`cont`-valid) prefix slots. `--ar-conf-max-chunks 1` samples 1 anchor chunk per domain per step with independent domain normalization.
 
-### 2.4 True Closed-Loop Validation & Model Selection (`run_validation`, `fast_ops.py`)
-- Executes `DFly2Drafter.rollout_autoregressive()` during validation and computes `ar_greedy_chain_metrics()` (`tau`, `slot_acc`, `reached_acc`, `oracle_tau`, `conf_mae`, `conf_brier`) alongside `weight_health_stats()`.
-- Best checkpoint selection defaults/switches cleanly to **`--select-metric ar_greedy_tau`**, aligning checkpoint selection directly with real multi-step speculative decoding performance.
-
-### 2.5 Modal Preset Wiring (`scripts/modal_train_phase5.py`)
-- Preserves existing Docker `image = (...)` layers untouched (no slow image rebuild).
-- Introduces `_BASE_DEFAULTS`, `PHASE6_PRESETS` (`phase6-compat`, `phase6-angelspec`), and `resolve_modal_config`, exposing all Phase 6 flags identically across `_execute_train`, `_print_dry_run`, and CLI entrypoint (`--dry-run` verified exit 0 for both presets).
+### 2.4 Honest Validation, Step Accounting & Presets (`train_dfly2_online.py`, `modal_train_phase5.py`)
+- Validation pools raw `reached_acc_counts` / `reached_counts` across sequences (`ar_reached_counts` logged) rather than averaging ratios weighted by `gn`, exports `.safetensors` `__metadata__`, logs `data_stats` truncation rates, and tracks `successful_steps` / `skipped_steps` in `manifest.json`.
+- Docker `image = (...)` in `modal_train_phase5.py` remains byte-identical (`48d348233611...`); `resolve_modal_config` respects explicit overrides equal to base defaults; `_summarize_run_result` enforces `skipped_steps == 0`, full `successful_steps >= requested_steps`, and presence of `best.safetensors` & `checkpoints/resume_state.pt`.
 
 ---
 
 ## 3. Staged Execution Plan & Cost-Gated Progression
 
-No full Modal run launches until all PR reviews are resolved. Once approved, execution follows four strict go/no-go stages:
+No full Modal run launches without user sign-off. Cost estimates below reflect the launcher's `7s/step` @ `$3.48/hr` baseline **before container startup / eval overhead**:
 
-| Stage | Config / Preset | Steps | Est. Modal Cost | Primary Goal | Go / No-Go Gate |
+| Stage | Config / Preset | Steps | Est. Modal Compute Cost | Primary Goal | Go / No-Go Gate |
 |---|---|---:|---:|---|---|
-| **6A — Smoke** | `phase6-compat` + `phase6-angelspec` (`--smoke`) | `20` each | `~$0.26` | Verify Muon numerics, zero NaNs, `weight_health_stats`, AR rollout eval, checkpoint save/resume | Zero NaN/Inf steps; `inj_gate`/`block_gate_bias` RMS actively grows; `ar_greedy_tau` + `conf_brier` finite; `resume_state` roundtrips cleanly |
-| **6B — Track A vs B A/B** | `phase6-compat` (3L, warmstart + wakeup) vs `phase6-angelspec` (5L, Layer 63, `gamma=6`, `causal_attn`) | `150` each | `~$1.00` | Measure Muon + E2E-TV on Track A vs architectural ceiling of Track B on identical data stream | Track A beats P5 baseline at matching step/compute; Track B establishes clear `ar_greedy_tau` slope & slot-3..5 accuracy gain justifying Z170 C++ upgrade |
-| **6C — Production Train** | Winning Track (+ refreshed `en`/`code` own-think mix) | `1500+` | `~$9.50` | Full convergence across `en`, `code`, `math`, `ja` and `xhigh`/`medium`/`low`/`NoThink` | `ar_greedy_tau` advances substantially toward AngelSpec (`3.6–4.1`), `en`/`code` gap vs `ja`/`math` narrows cleanly, calibrated `conf_mae`/`conf_brier` |
-| **6D — Z170 GPU 1 Eval** | Best `best.safetensors` (`CUDA_VISIBLE_DEVICES=1`) | Inference bench | `$0` (local) | Measure real Z170 `tok/s` and non-looping `tau` across efforts/domains | Strictly outperforms `47.73 tok/s` / `tau=2.796` (`eval_gpu1.log`), zero `<|im_end|>` loop artifacts (`first_eos` clean) |
+| **6A — Smoke** | `phase6-compat` + `phase6-angelspec` (`--smoke`) | `20` each (`eval_every=10, save_every=20`) | `~$0.27` (+compile/eval) | Verify CUDA BF16 Muon/FP8 numerics, zero skips, AR rollout metrics, and a real fresh-process `--resume` continuation check | `skipped_steps == 0`, `successful_steps == 20`, finite losses/grad norms, post-wakeup step-0 + step-20 evals, clean fresh-process resume parity |
+| **6B — Controlled Pilots** | `phase6-compat` (`lr=1.5e-4, causal=False`) + `phase6-angelspec` (`5L, gamma=6, causal=True`) [+ `phase6-l63-ablation` 4L / `--no-causal-attn` A/B] | `150` each (`warmup=20, eval_every=25, save_every=75`) | `~$2.03` (2 arms; `+$1.02`/extra arm) | Isolate Layer 63, `causal_attn`, Muon + E2E-TV, and 5L `gamma=6` gains on identical fixed anchors | Positive paired document-bootstrap lower CI bound on common-depth `ar_greedy_tau` and positive pooled `ar_reached_acc` slope on slots `3..5` with reported denominators |
+| **6C — Production Train** | Winning Track (+ pinned refreshed `en`/`code` own-think blend capped `<=0.6`/`0.7`, `ja_nothink=0.25`) | `1500` | `~$10.15` (+overhead) | Full convergence with fresh `run_id` (clean schedule, no Stage 6B LR jump) | Balanced gains across `en`, `code`, `math`, `ja`; held-out `ar_conf_brier < ar_conf_brier_base` |
+| **6D — Z170 GPU 1 Eval** | Re-baselined P5 vs Phase 6 (`CUDA_VISIBLE_DEVICES=1`) | Inference bench | `$0` (local) | Measure real wall-clock `tok/s` & first-EOS-guarded `tau` across domains/efforts | Strictly beats EOS-guarded P5 baseline and `47.73 tok/s` / `tau=2.796` on identical prompts |
 
 ---
 

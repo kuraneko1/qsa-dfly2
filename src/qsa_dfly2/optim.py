@@ -279,6 +279,8 @@ class MasterWeightMuonAdamW:
         return {
             "format": "fp32_master_muon_adamw_v1",
             "base_lr": self._base_lr,
+            "param_names": list(self._param_names),
+            "param_shapes": [list(mp.shape) for mp in self._master_params],
             "inner_optimizer": self._opt.state_dict() if self._opt is not None else None,
             "master_weights": [mp.detach().to(device="cpu", copy=True) for mp in self._master_params],
             "muon_bufs": {
@@ -290,16 +292,35 @@ class MasterWeightMuonAdamW:
     def load_state_dict(self, state: dict) -> None:
         if not isinstance(state, dict) or state.get("format") != "fp32_master_muon_adamw_v1":
             raise ValueError("incompatible optimizer state format for MasterWeightMuonAdamW")
+        saved_names = state.get("param_names")
+        if saved_names is not None and list(saved_names) != list(self._param_names):
+            raise ValueError("parameter name mismatch in MasterWeightMuonAdamW checkpoint")
         saved_weights = state.get("master_weights") or []
         if len(saved_weights) != len(self._master_params):
             raise ValueError(
                 f"master weight count mismatch: {len(saved_weights)} vs {len(self._master_params)}"
             )
+        for name, mp, saved_w in zip(self._param_names, self._master_params, saved_weights):
+            if tuple(saved_w.shape) != tuple(mp.shape):
+                raise ValueError(
+                    f"master weight shape mismatch for {name}: {tuple(saved_w.shape)} vs {tuple(mp.shape)}"
+                )
         saved_bufs = state.get("muon_bufs") or {}
         if len(saved_bufs) != len(self._muon_bufs):
             raise ValueError(f"muon buffer count mismatch: {len(saved_bufs)} vs {len(self._muon_bufs)}")
+        for idx, buf in self._muon_bufs.items():
+            key = idx if idx in saved_bufs else str(idx)
+            if key not in saved_bufs:
+                raise ValueError(f"missing muon momentum buffer for index {idx} ({self._param_names[idx]})")
+            if tuple(saved_bufs[key].shape) != tuple(buf.shape):
+                raise ValueError(
+                    f"muon buffer shape mismatch for {self._param_names[idx]}: "
+                    f"{tuple(saved_bufs[key].shape)} vs {tuple(buf.shape)}"
+                )
         inner_state = state.get("inner_optimizer")
-        if self._opt is not None and inner_state is not None:
+        if self._opt is not None:
+            if inner_state is None:
+                raise ValueError("missing inner AdamW optimizer state in MasterWeightMuonAdamW checkpoint")
             self._opt.load_state_dict(inner_state)
             for group, scale in zip(self._opt.param_groups, self._group_lr_scales):
                 group["lr_scale"] = scale

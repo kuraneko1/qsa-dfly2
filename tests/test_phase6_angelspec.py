@@ -374,11 +374,465 @@ def test_trainer_phase6_wiring_warmstart_and_modal_presets(tmp_path: Path, monke
         assert c_compat["run_id"] == "dfly2-p6-compat-smoke"
         assert c_compat["optimizer"] == "muon" and c_compat["e2e_tv_weight"] == 1.0
         assert c_compat["wakeup_dead_gates"] is True and c_compat["lr"] == pytest.approx(4e-4)
-        assert c_compat["steps"] == 20 and c_compat["argmax_ce_weight"] == pytest.approx(0.1)
+        assert c_compat["steps"] == 20 and c_compat["argmax_ce_weight"] == pytest.approx(0.0)
+        assert c_compat["ja_nothink_weight"] == pytest.approx(0.25)
+        assert c_compat["early_anchor_boost"] == pytest.approx(0.10)
 
         c_full = mtp.resolve_modal_config({"preset": "phase6-angelspec"}, smoke=False)
         assert c_full["paired_layers"] == "47,51,55,59,63" and c_full["gamma"] == 6
         assert c_full["mtp_fusion_mode"] == "broadcast" and c_full["enable_confidence_head"] is True
         assert c_full["no_warm_start"] is True and c_full["steps"] == 1500
+        assert c_full["causal_attn"] is True
+        assert c_full["ja_nothink_weight"] == pytest.approx(0.25)
+        assert c_full["early_anchor_boost"] == pytest.approx(0.10)
+
+        c_l63 = mtp.resolve_modal_config({"preset": "phase6-l63-ablation"}, smoke=False)
+        assert c_l63["paired_layers"] == "51,55,59,63"
     finally:
         sys.modules.pop("modal_train_phase5", None)
+
+
+def test_observable_confidence_targets_eval_and_loss(monkeypatch) -> None:
+    import torch
+    from qsa_dfly2.fast_ops import ar_greedy_chain_metrics, compute_observable_confidence_targets
+    from qsa_dfly2.model import DFly2Config, DFly2Drafter
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    monkeypatch.syspath_prepend(scripts_dir)
+    import train_dfly2_online as tdo
+
+    pred = torch.tensor(
+        [
+            [1, 2, 3, 4],  # row 0: matches teacher at slot 0, teacher != data at slot 0
+            [8, 2, 3, 4],  # row 1: rejected by teacher at slot 0 (on oracle path)
+            [1, 2, 3, 4],  # row 2: slot 0 on oracle path; slot 1 accepted but teacher != data
+        ],
+        dtype=torch.long,
+    )
+    t_arg = torch.tensor(
+        [
+            [1, 5, 6, 7],
+            [1, 5, 6, 7],
+            [1, 2, 8, 9],
+        ],
+        dtype=torch.long,
+    )
+    data = torch.tensor(
+        [
+            [9, 5, 6, 7],
+            [1, 9, 9, 9],
+            [1, 7, 8, 9],
+        ],
+        dtype=torch.long,
+    )
+
+    tgt_c, val_c = compute_observable_confidence_targets(pred, t_arg, data, semantics="conditional")
+    assert val_c.tolist() == [
+        [True, False, False, False],
+        [True, False, False, False],
+        [True, True, False, False],
+    ]
+    assert tgt_c[0, 0].item() == pytest.approx(1.0)
+    assert tgt_c[1, 0].item() == pytest.approx(0.0)
+    assert tgt_c[2, :2].tolist() == pytest.approx([1.0, 1.0])
+
+    tgt_u, val_u = compute_observable_confidence_targets(pred, t_arg, data, semantics="cumulative")
+    assert val_u.tolist() == [
+        [True, False, False, False],
+        [True, True, True, True],
+        [True, True, False, False],
+    ]
+    assert tgt_u[0, 0].item() == pytest.approx(1.0)
+    assert tgt_u[1].tolist() == pytest.approx([0.0, 0.0, 0.0, 0.0])
+    assert tgt_u[2, :2].tolist() == pytest.approx([1.0, 1.0])
+
+    with pytest.raises(ValueError, match="semantics"):
+        compute_observable_confidence_targets(pred, t_arg, data, semantics="unknown")
+
+    vocab = 16
+    lm_head_w = torch.eye(vocab, dtype=torch.float32)
+    teacher_h = torch.nn.functional.one_hot(t_arg, num_classes=vocab).float() * 10.0
+    conf_probs = torch.full((3, 4), 0.5)
+    metrics = ar_greedy_chain_metrics(
+        pred,
+        teacher_h,
+        lm_head_w,
+        data,
+        conf_probs=conf_probs,
+        confidence_semantics="conditional",
+    )
+    assert metrics["reached_counts"] == [3.0, 1.0, 0.0, 0.0]
+    assert metrics["reached_acc_counts"] == [2.0, 1.0, 0.0, 0.0]
+    assert metrics["conf_valid_cnt"] == 4
+    assert metrics["conf_abs_sum"] == pytest.approx(2.0)
+    assert metrics["conf_sq_sum"] == pytest.approx(1.0)
+    assert metrics["conf_target_sum"] == pytest.approx(3.0)
+    assert metrics["conf_brier_base"] == pytest.approx(0.75 * 0.25, abs=1e-4)
+
+    cfg = DFly2Config(
+        hidden_size=vocab,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rope_dim=4,
+        paired_layers=(3,),
+        gamma=4,
+        enable_confidence_head=True,
+    )
+    drafter = DFly2Drafter(cfg)
+    draft_h_ar = torch.randn(3, 4, vocab, requires_grad=True)
+    for sem in ("conditional", "cumulative"):
+        loss = tdo.compute_ar_confidence_loss(
+            drafter,
+            draft_h_ar,
+            pred,
+            teacher_h,
+            lm_head_w,
+            None,
+            confidence_head_weight=0.2,
+            data_ids=data,
+            confidence_semantics=sem,
+        )
+        assert torch.isfinite(loss) and loss.item() > 0.0
+
+
+def test_block_gate_bias_active_slice_and_sign_preserving_wakeup() -> None:
+    import torch
+    from qsa_dfly2.model import DFly2Config, DFly2Drafter
+
+    cfg = DFly2Config(
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        rope_dim=4,
+        paired_layers=(3, 7),
+        gamma=4,
+        use_intra_block_context_attn=True,
+        use_last_hidden_injection=True,
+    )
+    m = DFly2Drafter(cfg)
+    assert m.correction is not None
+    with torch.no_grad():
+        m.correction.block_gate_bias.zero_()
+        m.correction.block_gate_bias[:, 0] = 0.90  # inactive slot 0
+        signed_active = torch.tensor(
+            [[-0.01, 0.02, -0.02, 0.01], [0.01, -0.01, 0.02, -0.02]],
+            dtype=m.correction.block_gate_bias.dtype,
+        )
+        m.correction.block_gate_bias[:, 1 : 1 + cfg.gamma].copy_(signed_active)
+        m.inj_gate.fill_(1e-6)
+
+    pre_stats = m.weight_health_stats()
+    assert pre_stats["block_gate_tanh_rms"] < 0.05
+
+    woken = m.wakeup_dead_gates(inj_gate_init=0.25, block_gate_bias_init=0.30, threshold=0.05)
+    assert woken["inj_gate"] is True
+    assert woken["block_gate_bias"] is True
+
+    active_after = m.correction.block_gate_bias[:, 1 : 1 + cfg.gamma]
+    rms_after = float(active_after.detach().float().pow(2).mean().sqrt().item())
+    assert rms_after == pytest.approx(0.30, abs=1e-4)
+    assert torch.allclose(m.correction.block_gate_bias[:, 0], torch.full((2,), 0.90))
+    assert torch.equal(active_after > 0, signed_active > 0)
+    assert torch.allclose(m.inj_gate, torch.full_like(m.inj_gate, 0.25))
+
+
+def test_checkpoint_metadata_paired_layers_optim_validation_and_fingerprint(tmp_path: Path, monkeypatch) -> None:
+    import argparse
+    import torch
+    from safetensors import safe_open
+    from qsa_dfly2.model import DFly2Config
+    from qsa_dfly2.optim import MasterWeightMuonAdamW
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    monkeypatch.syspath_prepend(scripts_dir)
+    from train_dfly2 import save_weights
+    import train_dfly2_online as tdo
+
+    assert tdo.parse_paired_layers("47,51,55,59,63") == (47, 51, 55, 59, 63)
+    for bad in ("", "48", "64", "55,51", "51,51"):
+        with pytest.raises(ValueError):
+            tdo.parse_paired_layers(bad)
+
+    cfg = DFly2Config(
+        paired_layers=(47, 51, 55, 59, 63),
+        gamma=6,
+        context_corr_layer_idx=-1,
+        mtp_fusion_mode="broadcast",
+        causal_attn=True,
+        enable_confidence_head=True,
+        confidence_semantics="conditional",
+    )
+    meta = tdo.build_checkpoint_metadata(cfg)
+    assert meta["context_corr_layer_idx"] == "4"
+    assert meta["confidence_semantics"] == "conditional"
+    ckpt = tmp_path / "test_meta.safetensors"
+    save_weights({"w": torch.ones(2, 2)}, ckpt, metadata=meta)
+    with safe_open(ckpt, framework="pt", device="cpu") as f:
+        loaded_meta = f.metadata()
+    assert loaded_meta["paired_layers"] == "47,51,55,59,63"
+    assert loaded_meta["gamma"] == "6"
+    assert loaded_meta["causal_attn"] == "true"
+
+    lin = torch.nn.Linear(4, 4, bias=True)
+    opt = MasterWeightMuonAdamW(lin, lr=1e-3)
+    state = opt.state_dict()
+    assert "param_names" in state and "param_shapes" in state
+    opt.load_state_dict(state)
+
+    bad_names = {**state, "param_names": ["wrong", *state["param_names"][1:]]}
+    with pytest.raises(ValueError):
+        opt.load_state_dict(bad_names)
+    bad_inner = {k: v for k, v in state.items() if k != "inner_optimizer"}
+    with pytest.raises(ValueError):
+        opt.load_state_dict(bad_inner)
+
+    def _ns(**over):
+        base = dict(
+            data_mix="weighted",
+            loss_mode="e2e_kl_ce",
+            dpace_target="both",
+            teacher_top_k=0,
+            teacher_top_p=1.0,
+            ja_nothink_weight=0.25,
+            ja_think_hf_id="higa2515/ja-think-qwen38-27b",
+            ja_think_revision="",
+            en_think_hf_id="",
+            en_own_weight=0.0,
+            code_think_hf_id="",
+            code_own_weight=0.0,
+            math_think_hf_id="",
+            math_own_weight=0.0,
+            optimizer_precision="bf16",
+            seed=2026,
+            select_metric="ar_tau",
+            reinit_mtp_fusion=True,
+            seq_len=8192,
+            weight_decay=0.05,
+            lr=1.5e-4,
+            warmup_steps=50,
+            paired_layers="51,55,59,63",
+            gamma=6,
+            mtp_fusion_mode="slot0",
+            causal_attn=True,
+            enable_confidence_head=True,
+            confidence_semantics="conditional",
+            confidence_head_weight=0.1,
+            confidence_target="overlap",
+            ar_conf_rollout=True,
+            ar_conf_max_chunks=1,
+            early_anchor_boost=0.10,
+            early_anchor_window=256,
+            argmax_ce_weight=0.0,
+            adam_beta2=0.999,
+            muon_momentum=0.95,
+            muon_ns_steps=5,
+            new_module_lr_scale=2.0,
+            optimizer="muon",
+        )
+        base.update(over)
+        return argparse.Namespace(**base)
+
+    base_fp = tdo.build_resume_fingerprint(_ns())
+    for key, val in [
+        ("en_think_hf_id", "user/en-t"),
+        ("en_own_weight", 0.5),
+        ("code_think_hf_id", "user/code-t"),
+        ("code_own_weight", 0.5),
+        ("math_think_hf_id", "user/math-t"),
+        ("math_own_weight", 0.5),
+        ("early_anchor_window", 128),
+        ("lr", 2e-4),
+        ("adam_beta2", 0.95),
+        ("argmax_ce_weight", 0.1),
+        ("confidence_semantics", "cumulative"),
+        ("ar_conf_max_chunks", 2),
+    ]:
+        assert tdo.build_resume_fingerprint(_ns(**{key: val})) != base_fp, f"fingerprint missed {key}"
+
+
+def test_data_v2_nothink_blend_zero_and_multiturn_anchors() -> None:
+    import torch
+    import qsa_dfly2.data_v2 as dv
+
+    conv = dv.conv_own_think("ja_nothink")
+    nt_row = {
+        "id": "nt-1",
+        "mode": "nothink",
+        "finish_reason": "stop",
+        "has_think_close": False,
+        "n_answer_tokens": 2,
+        "input_ids": [1, 2, 3],
+        "loss_mask": [False, True, True],
+    }
+    doc = conv(nt_row, None)
+    assert doc is not None and doc.source == "ja_nothink" and len(doc.ids) == 3
+
+    think_no_close = {**nt_row, "mode": "think"}
+    assert conv(think_no_close, None) is None
+
+    srcs_zero = dv.make_sources(en_think_hf_id="user/en-think", en_own_weight=0.0)
+    en_names_zero = [s.name for s, _ in srcs_zero["en"]]
+    assert "en_think" not in en_names_zero
+    assert "ukisai" in en_names_zero and "whittle_en" in en_names_zero
+
+    srcs_half = dv.make_sources(en_think_hf_id="user/en-think", en_own_weight=0.5)
+    en_names_half = [s.name for s, _ in srcs_half["en"]]
+    assert "en_think" in en_names_half and "ukisai" in en_names_half
+    assert sum(w for _, w in srcs_half["en"]) == pytest.approx(1.0, abs=1e-5)
+
+    pool = torch.cat([torch.arange(10, 610), torch.arange(1000, 1600)])
+    gen = torch.Generator().manual_seed(42)
+    picked = dv.sample_anchors(pool, anchors_per_seq=64, anchor_batch=8, generator=gen, early_boost=1.0, early_window=100)
+    assert picked.numel() == 64
+    in_turn1_early = (picked >= 10) & (picked < 110)
+    in_turn2_early = (picked >= 1000) & (picked < 1100)
+    assert bool(torch.all(in_turn1_early | in_turn2_early))
+    assert int(in_turn1_early.sum()) > 0 and int(in_turn2_early.sum()) > 0
+
+
+def test_gen_domain_think_helpers_and_gates(monkeypatch) -> None:
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    monkeypatch.syspath_prepend(scripts_dir)
+    import gen_domain_think_vllm as gv
+
+    assert gv.pick_is_greedy("p1", 0.5, "high") is False
+    assert gv.pick_is_greedy("p1", 0.5, "xhigh") is False
+    assert gv.pick_is_greedy("p1", 1.0, "low") is True
+    assert gv.pick_is_greedy("p1", 0.0, "low") is False
+    assert gv.pick_is_greedy("p1", 0.5, "low") == gv.pick_is_greedy("p1", 0.5, "low")
+
+    kept, dropped = gv.decontaminate_prompts(
+        [{"id": "a", "prompt": "  Hello   World! "}, {"id": "b", "prompt": "Unique prompt"}],
+        ["hello world!"],
+    )
+    assert dropped == 1 and [x["id"] for x in kept] == ["b"]
+
+    assert gv.clamp_max_tokens(32000, 16384, 32768, safety_margin=16) == 752
+    assert gv.clamp_max_tokens(32760, 100, 32768, safety_margin=16) == 0
+
+    weights = [("low", 0.2), ("medium", 0.3), ("high", 0.3), ("xhigh", 0.2)]
+    clean_manifest = {
+        "mode": "think",
+        "total_stop_this_run": 90,
+        "total_trunc_this_run": 10,
+        "total_exact_loop_this_run": 0,
+        "total_soft_loop_this_run": 0,
+        "n_over_8192_this_run": 10,
+        "effort_counts": {"low": 20, "medium": 30, "high": 30, "xhigh": 20},
+    }
+    assert gv.validate_manifest_gates(clean_manifest, weights) == []
+
+    bad_manifest = {
+        "mode": "think",
+        "total_stop_this_run": 50,
+        "total_trunc_this_run": 40,
+        "total_exact_loop_this_run": 5,
+        "total_soft_loop_this_run": 5,
+        "n_over_8192_this_run": 35,
+        "effort_counts": {"low": 60, "medium": 20, "high": 10, "xhigh": 10},
+    }
+    warns = gv.validate_manifest_gates(bad_manifest, weights)
+    assert len(warns) >= 4
+
+
+def test_modal_explicit_zero_override_and_strict_smoke_summary(tmp_path: Path, monkeypatch) -> None:
+    import json
+    import sys
+    import types
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    monkeypatch.syspath_prepend(scripts_dir)
+
+    fake_modal = types.ModuleType("modal")
+
+    class _FakeApp:
+        def __init__(self, *a, **kw):
+            pass
+
+        def function(self, *a, **kw):
+            return lambda fn: fn
+
+        def local_entrypoint(self, *a, **kw):
+            return lambda fn: fn
+
+    class _FakeImage:
+        def __getattr__(self, _name):
+            return lambda *a, **kw: self
+
+    fake_modal.App = _FakeApp
+    fake_modal.Image = _FakeImage()
+    fake_modal.Volume = types.SimpleNamespace(from_name=lambda *a, **kw: None)
+    fake_modal.Secret = types.SimpleNamespace(from_name=lambda *a, **kw: None, from_dict=lambda *a, **kw: None)
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    sys.modules.pop("modal_train_phase5", None)
+
+    try:
+        mtp = importlib.import_module("modal_train_phase5")
+        ov = mtp.resolve_modal_config(
+            {"preset": "phase6-compat", "lr": 8e-5, "early_anchor_boost": 0.0, "causal_attn": False},
+            smoke=True,
+            explicit_keys={"lr", "early_anchor_boost", "causal_attn"},
+        )
+        assert ov["lr"] == pytest.approx(8e-5)
+        assert ov["early_anchor_boost"] == pytest.approx(0.0)
+        assert ov["causal_attn"] is False
+
+        ov_angel = mtp.resolve_modal_config(
+            {"preset": "phase6-angelspec", "causal_attn": False},
+            smoke=True,
+            explicit_keys={"causal_attn"},
+        )
+        assert ov_angel["causal_attn"] is False
+
+        run_dir = tmp_path / "smoke_ok"
+        (run_dir / "checkpoints").mkdir(parents=True)
+        (run_dir / "best.safetensors").write_bytes(b"ok")
+        (run_dir / "checkpoints" / "resume_state.pt").write_bytes(b"ok")
+        manifest = {
+            "summary": {
+                "status": "done",
+                "completed_step": 20,
+                "successful_steps": 20,
+                "skipped_steps": 0,
+                "best_step": 20,
+                "best_tau": 2.5,
+            }
+        }
+        (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        res = mtp._summarize_run_result(run_dir, "r-ok", 20, 20, is_smoke=True)
+        assert res["skipped_steps"] == 0 and res["successful_steps"] == 20
+
+        (run_dir / "manifest.json").write_text(
+            json.dumps({"summary": {**manifest["summary"], "skipped_steps": 1}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="skipped"):
+            mtp._summarize_run_result(run_dir, "r-skip", 20, 20, is_smoke=True)
+
+        (run_dir / "manifest.json").write_text(
+            json.dumps({"summary": {**manifest["summary"], "successful_steps": 19}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(RuntimeError, match="successful"):
+            mtp._summarize_run_result(run_dir, "r-short", 20, 20, is_smoke=True)
+
+        (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (run_dir / "checkpoints" / "resume_state.pt").unlink()
+        with pytest.raises(RuntimeError, match="resume_state.pt"):
+            mtp._summarize_run_result(run_dir, "r-noresume", 20, 20, is_smoke=True)
+
+        legacy_dir = tmp_path / "smoke_legacy_stub"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "manifest.json").write_text(
+            json.dumps({"summary": {"status": "done", "completed_step": 2, "best_step": 2, "best_tau": 2.0}}),
+            encoding="utf-8",
+        )
+        res_legacy = mtp._summarize_run_result(legacy_dir, "r-legacy", 2, 2, is_smoke=True)
+        assert res_legacy["completed_step"] == 2
+    finally:
+        sys.modules.pop("modal_train_phase5", None)
+
