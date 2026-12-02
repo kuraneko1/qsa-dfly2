@@ -164,10 +164,28 @@ echo "[$(date -Is)] === Starting generator (domain=${DOMAIN}, worker=${WORKER_ID
 # 1. Acquire or REUSE existing warm G4 session isolated by BASE_SESSION prefix
 export COLAB_CLI_ASSIGN_RETRIES=0
 export COLAB_CLI_RETRY_BACKOFF=0
-REQ_TIMEOUT="${REQ_TIMEOUT:-25}"
+REQ_TIMEOUT="${REQ_TIMEOUT:-45}"
 STAGGER_SEC="${STAGGER_SEC:-3}"
 WINNER_FILE="${LOCAL_RUN_DIR}/.winner_session"
 ACQUIRED=""
+
+colab_exec_retry() {
+  local wall_timeout="$1"
+  local rpc_timeout="$2"
+  local code out rc
+  code="$(cat)"
+  for attempt in 1 2 3 4; do
+    if out="$(printf '%s' "${code}" | timeout "${wall_timeout}" colab exec --session "${SESSION}" --timeout "${rpc_timeout}" -f /dev/stdin 2>&1)"; then
+      printf '%s\n' "${out}"
+      return 0
+    fi
+    rc=$?
+    echo "[$(date -Is)] [retry ${attempt}/4] colab exec failed (rc=${rc}); retrying in 4s..." >&2
+    sleep 4
+  done
+  printf '%s\n' "${out:-EXEC_FAIL}" >&2
+  return 1
+}
 
 cleanup_extra_sessions() {
   local keep="$1"
@@ -248,7 +266,7 @@ if [ -z "${ACQUIRED}" ]; then
 fi
 
 # 2. Upload scripts, stub __init__.py + data_v2.py, and rclone.conf (avoid importing qsa_dfly2.model on Colab)
-timeout 30 colab exec --session "${SESSION}" --timeout 20 -f /dev/stdin << PYEOF
+colab_exec_retry 35 25 << PYEOF
 import os, pathlib
 for d in ["/content/qsa-dfly2/scripts", "/content/qsa-dfly2/src/qsa_dfly2", "/root/.config/rclone", "${REMOTE_DIR}/${WORKER_ID}"]:
     os.makedirs(d, exist_ok=True)
@@ -259,48 +277,116 @@ colab upload -s "${SESSION}" "${REPO_DIR}/scripts/gen_domain_think_vllm.py" /con
 colab upload -s "${SESSION}" "${REPO_DIR}/src/qsa_dfly2/data_v2.py" /content/qsa-dfly2/src/qsa_dfly2/data_v2.py
 colab upload -s "${SESSION}" "$HOME/.config/rclone/rclone.conf" /root/.config/rclone/rclone.conf
 
-# 3. Install rclone + vllm + datasets only if missing, and fetch frozen prompts_pool.json fast from GDrive
-echo "[$(date -Is)] Ensuring rclone + vllm + prompts_pool.json on ${SESSION}..."
-POOL_STATE="$(timeout 300 colab exec --session "${SESSION}" --timeout 280 -f /dev/stdin << PYEOF
-import os, subprocess, pathlib, zipfile, shutil, importlib.util
-tok = "${HF_TOKEN}"
-if tok:
-    tp = pathlib.Path.home() / ".cache" / "huggingface" / "token"
-    tp.parent.mkdir(parents=True, exist_ok=True)
-    tp.write_text(tok)
-if shutil.which("rclone") is None:
-    subprocess.run("curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rc.zip", shell=True, check=True)
-    with zipfile.ZipFile("/tmp/rc.zip") as z:
-        m = [n for n in z.namelist() if n.endswith("/rclone")][0]
-        z.extract(m, "/tmp")
-        shutil.move("/tmp/" + m, "/usr/local/bin/rclone")
-    os.chmod("/usr/local/bin/rclone", 0o755)
-    os.remove("/tmp/rc.zip")
-pool_dst = "${REMOTE_DIR}/prompts_pool.json"
-if not os.path.exists(pool_dst) and "${GDRIVE_DEST}" and "${GDRIVE_DEST}".lower() != "none":
-    tmp_p = pool_dst + ".tmp"
-    rc = subprocess.run([
-        "rclone", "copyto", "--timeout=60s", "--contimeout=30s", "--retries=3",
-        "${GDRIVE_DEST}/prompts_pool.json", tmp_p,
-    ])
-    if rc.returncode == 0 and os.path.exists(tmp_p) and os.path.getsize(tmp_p) > 0:
-        os.replace(tmp_p, pool_dst)
-    elif os.path.exists(tmp_p):
-        os.remove(tmp_p)
-if importlib.util.find_spec("vllm") is None or importlib.util.find_spec("datasets") is None:
-    subprocess.run("pip install -q vllm datasets", shell=True, check=True)
-print("SETUP_OK", "POOL_READY=" + str(int(os.path.exists(pool_dst))))
+# 3. Run rclone + vllm + datasets + GDrive pool restore detached (immune to Colab WebSocket timeouts)
+echo "[$(date -Is)] Launching detached setup on ${SESSION}..."
+colab_exec_retry 35 25 << PYEOF
+import json, os, pathlib, subprocess, time
+status_path = "/tmp/p6_setup_${WORKER_ID}.status"
+log_path = "/tmp/p6_setup_${WORKER_ID}.log"
+runner_path = "/tmp/p6_setup_runner_${WORKER_ID}.py"
+for p in (status_path, status_path + ".tmp"):
+    if os.path.exists(p):
+        os.remove(p)
+
+runner_code = r"""
+import importlib.util, os, pathlib, shutil, subprocess, sys, zipfile
+
+tok = os.environ.get("HF_TOKEN_SETUP", "")
+gdrive_dest = os.environ["GDRIVE_DEST_SETUP"]
+remote_dir = os.environ["REMOTE_DIR_SETUP"]
+status_path = os.environ["STATUS_PATH_SETUP"]
+
+try:
+    if tok:
+        tp = pathlib.Path.home() / ".cache" / "huggingface" / "token"
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tp.write_text(tok)
+    if shutil.which("rclone") is None:
+        print("[setup] installing rclone...", flush=True)
+        subprocess.run("curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rc.zip", shell=True, check=True)
+        with zipfile.ZipFile("/tmp/rc.zip") as z:
+            m = [n for n in z.namelist() if n.endswith("/rclone")][0]
+            z.extract(m, "/tmp")
+            shutil.move("/tmp/" + m, "/usr/local/bin/rclone")
+        os.chmod("/usr/local/bin/rclone", 0o755)
+        os.remove("/tmp/rc.zip")
+    pool_dst = os.path.join(remote_dir, "prompts_pool.json")
+    if not os.path.exists(pool_dst) and gdrive_dest and gdrive_dest.lower() != "none":
+        print(f"[setup] fetching {gdrive_dest}/prompts_pool.json...", flush=True)
+        tmp_p = pool_dst + ".tmp"
+        rc = subprocess.run([
+            "rclone", "copyto", "--timeout=60s", "--contimeout=30s", "--retries=3",
+            f"{gdrive_dest}/prompts_pool.json", tmp_p,
+        ])
+        if rc.returncode == 0 and os.path.exists(tmp_p) and os.path.getsize(tmp_p) > 0:
+            os.replace(tmp_p, pool_dst)
+        elif os.path.exists(tmp_p):
+            os.remove(tmp_p)
+    if importlib.util.find_spec("vllm") is None or importlib.util.find_spec("datasets") is None:
+        print("[setup] installing vllm & datasets...", flush=True)
+        subprocess.run(["pip", "install", "-q", "vllm", "datasets"], check=True)
+    res = "OK:POOL=" + str(int(os.path.exists(pool_dst)))
+    print(f"[setup] {res}", flush=True)
+except Exception as exc:
+    res = f"ERR:{exc}"
+    print(f"[setup] {res}", file=sys.stderr, flush=True)
+
+tmp_s = status_path + ".tmp"
+pathlib.Path(tmp_s).write_text(res, encoding="utf-8")
+os.replace(tmp_s, status_path)
+"""
+pathlib.Path(runner_path).write_text(runner_code, encoding="utf-8")
+env = os.environ.copy()
+env["PYTHONUNBUFFERED"] = "1"
+env["HF_TOKEN_SETUP"] = "${HF_TOKEN}"
+env["GDRIVE_DEST_SETUP"] = "${GDRIVE_DEST}"
+env["REMOTE_DIR_SETUP"] = "${REMOTE_DIR}"
+env["STATUS_PATH_SETUP"] = status_path
+logf = open(log_path, "wb")
+proc = subprocess.Popen(["python3", runner_path], env=env, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+logf.close()
+time.sleep(2)
+print("SETUP_PID:", proc.pid, "ALIVE:", proc.poll() is None)
+PYEOF
+
+SETUP_RESULT=""
+for ATTEMPT in $(seq 1 30); do
+  POLL_OUT="$(colab_exec_retry 35 25 << PYEOF 2>/dev/null || echo "WAIT"
+import os, pathlib, subprocess
+sp = "/tmp/p6_setup_${WORKER_ID}.status"
+if os.path.exists(sp):
+    print("STATUS=" + pathlib.Path(sp).read_text(encoding="utf-8").strip())
+else:
+    alive = subprocess.run(["pgrep", "-f", "p6_setup_runner_${WORKER_ID}.py"], capture_output=True).returncode == 0
+    print(f"WAIT alive={int(alive)}")
 PYEOF
 )"
-echo "[$(date -Is)] Setup status: ${POOL_STATE}"
-if ! echo "${POOL_STATE}" | grep -q "POOL_READY=1"; then
+  echo "[$(date -Is)] [setup ${ATTEMPT}/30] ${POLL_OUT}"
+  if echo "${POLL_OUT}" | grep -q "^STATUS="; then
+    SETUP_RESULT="$(echo "${POLL_OUT}" | grep "^STATUS=" | head -n 1 | sed 's/^STATUS=//')"
+    break
+  fi
+  sleep 15
+done
+
+if [ -z "${SETUP_RESULT}" ] || echo "${SETUP_RESULT}" | grep -q "^ERR:"; then
+  echo "[$(date -Is)] ERROR: detached setup failed on ${SESSION} (${SETUP_RESULT:-TIMEOUT}). Setup log tail:" >&2
+  colab_exec_retry 30 20 << PYEOF >&2 || true
+import pathlib
+lp = pathlib.Path("/tmp/p6_setup_${WORKER_ID}.log")
+print("\n".join(lp.read_text(encoding="utf-8", errors="ignore").splitlines()[-20:]) if lp.exists() else "NO_LOG")
+PYEOF
+  exit 1
+fi
+
+if ! echo "${SETUP_RESULT}" | grep -q "POOL=1"; then
   echo "[$(date -Is)] Falling back to direct colab upload for ${POOL_FILE}..."
   colab upload -s "${SESSION}" "${POOL_FILE}" "${REMOTE_DIR}/prompts_pool.json"
 fi
 
 # 4. Launch generator detached on Colab (with clear previous manifest check)
 echo "[$(date -Is)] Launching gen_domain_think_vllm.py (${DOMAIN}/${WORKER_ID}, chunks=${CHUNKS:-ALL})..."
-timeout 40 colab exec --session "${SESSION}" --timeout 30 -f /dev/stdin << PYEOF
+colab_exec_retry 40 30 << PYEOF
 import os, pathlib, subprocess, time
 mp = pathlib.Path("${REMOTE_DIR}/${WORKER_ID}/manifest_${WORKER_ID}.json")
 mp.unlink(missing_ok=True)
