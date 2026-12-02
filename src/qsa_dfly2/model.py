@@ -36,6 +36,20 @@ class DFly2Config:
     use_intra_block_correction: bool = True
     use_intra_block_context_attn: bool = True
     context_corr_layer_idx: int = 2
+    mtp_fusion_mode: str = "slot0"
+    causal_attn: bool = False
+    inj_gate_init: float = 0.0
+    block_gate_bias_init: float = 0.0
+    enable_confidence_head: bool = False
+    confidence_detach: bool = True
+
+    def __post_init__(self) -> None:
+        if self.mtp_fusion_mode not in ("slot0", "slot1", "broadcast"):
+            raise ValueError(
+                f"mtp_fusion_mode must be 'slot0', 'slot1', or 'broadcast', got {self.mtp_fusion_mode!r}"
+            )
+        if self.gamma < 1 or self.gamma > MAX_BLOCK_SLOTS - 1:
+            raise ValueError(f"gamma must be in [1, {MAX_BLOCK_SLOTS - 1}], got {self.gamma}")
 
     @property
     def num_layers(self) -> int:
@@ -86,13 +100,15 @@ def _gqa_sdpa(
     n_kv: int,
     n_rep: int,
 ) -> torch.Tensor:
-    """Run non-causal GQA SDPA via query-head folding so fused BF16 kernels run without KV expansion."""
+    """Run GQA SDPA via query-head folding so fused BF16 kernels run without KV expansion."""
+    bsz, _, l_q, head_dim = q.shape
     if n_rep > 1 and (
         attn_mask is None
-        or (attn_mask.ndim == 4 and attn_mask.shape[1] == 1 and attn_mask.shape[2] == 1)
+        or (attn_mask.ndim == 4 and attn_mask.shape[1] == 1 and attn_mask.shape[2] in (1, l_q))
     ):
-        bsz, _, l_q, head_dim = q.shape
         q_folded = q.reshape(bsz, n_kv, n_rep * l_q, head_dim)
+        if attn_mask is not None and attn_mask.shape[2] == l_q and l_q > 1:
+            attn_mask = attn_mask.repeat(1, 1, n_rep, 1)
         out = F.scaled_dot_product_attention(
             q_folded, k, v, attn_mask=attn_mask, is_causal=False, enable_gqa=False
         )
@@ -154,7 +170,19 @@ class DFly2GQAAttention(nn.Module):
         v_all = torch.cat((ctx_v, v_blk), dim=2)
 
         attn_mask = None
-        if ctx_valid_mask is not None:
+        if self.cfg.causal_attn:
+            ctx_len = ctx_k.shape[2]
+            if ctx_valid_mask is not None:
+                ctx_mask = ctx_valid_mask.expand(bsz, 1, l_blk, ctx_len)
+            else:
+                ctx_mask = torch.ones(
+                    bsz, 1, l_blk, ctx_len, dtype=torch.bool, device=h_blk.device
+                )
+            q_idx = torch.arange(l_blk, device=h_blk.device).unsqueeze(1)
+            k_idx = torch.arange(l_blk, device=h_blk.device).unsqueeze(0)
+            blk_causal = (k_idx <= q_idx).view(1, 1, l_blk, l_blk).expand(bsz, 1, l_blk, l_blk)
+            attn_mask = torch.cat((ctx_mask, blk_causal), dim=-1)
+        elif ctx_valid_mask is not None:
             blk_valid = torch.ones(
                 bsz, 1, 1, l_blk, dtype=torch.bool, device=h_blk.device
             )
@@ -238,7 +266,9 @@ class IntraBlockCorrection(nn.Module):
             self.v_blk_proj = nn.Linear(h, self.n_kv * self.head_dim, bias=False)
             self.k_blk_norm = ZeroCenteredRMSNorm(self.head_dim, cfg.rms_norm_eps)
             self.block_gate = nn.Linear(2 * h, self.n_q, bias=False)
-            self.block_gate_bias = nn.Parameter(torch.zeros(self.n_q, MAX_BLOCK_SLOTS))
+            self.block_gate_bias = nn.Parameter(
+                torch.full((self.n_q, MAX_BLOCK_SLOTS), float(cfg.block_gate_bias_init))
+            )
             self.o_proj = nn.Linear(self.n_q * self.head_dim, h, bias=False)
             nn.init.zeros_(self.o_proj.weight)
             nn.init.zeros_(self.block_gate.weight)
@@ -360,6 +390,17 @@ class IntraBlockCorrection(nn.Module):
         return out
 
 
+class AcceptRatePredictor(nn.Module):
+    """Per-position acceptance-probability head matching AngelSpec's AcceptRatePredictor."""
+
+    def __init__(self, hidden_size: int) -> None:
+        super().__init__()
+        self.proj = nn.Linear(int(hidden_size), 1)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return self.proj(features).squeeze(-1)
+
+
 class DFly2Drafter(nn.Module):
     """Complete GQA-adapted DFly2 block-parallel drafter."""
 
@@ -373,11 +414,23 @@ class DFly2Drafter(nn.Module):
             self.inj_norm_emb = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
             self.inj_norm_hid = ZeroCenteredRMSNorm(cfg.hidden_size, cfg.rms_norm_eps)
             self.inj_proj = nn.Linear(2 * cfg.hidden_size, cfg.hidden_size, bias=False)
-            self.inj_gate = nn.Parameter(torch.zeros(cfg.hidden_size))
+            self.inj_gate = nn.Parameter(
+                torch.full((cfg.hidden_size,), float(cfg.inj_gate_init))
+            )
+            self.inj_mask_gate = (
+                nn.Parameter(torch.full((cfg.hidden_size,), float(cfg.inj_gate_init)))
+                if cfg.mtp_fusion_mode == "broadcast"
+                else None
+            )
+        else:
+            self.inj_mask_gate = None
 
         self.layers = nn.ModuleList([DFly2Layer(cfg) for _ in range(cfg.num_layers)])
         self.correction = (
             IntraBlockCorrection(cfg) if cfg.use_intra_block_correction else None
+        )
+        self.confidence_head = (
+            AcceptRatePredictor(cfg.hidden_size) if cfg.enable_confidence_head else None
         )
 
     @torch.no_grad()
@@ -394,6 +447,69 @@ class DFly2Drafter(nn.Module):
         self.inj_norm_hid.weight.copy_(pre_fc_norm_hid_weight)
         self.inj_proj.weight.copy_(fc_weight)
 
+    @torch.no_grad()
+    def wakeup_dead_gates(
+        self,
+        inj_gate_init: float = 0.25,
+        block_gate_bias_init: float = 0.25,
+        threshold: float = 0.05,
+    ) -> dict[str, bool]:
+        """Reset collapsed near-zero gates on warm-start checkpoints so gradient signal flows."""
+        woken: dict[str, bool] = {}
+        if self.cfg.use_last_hidden_injection and inj_gate_init != 0.0:
+            rms = float(self.inj_gate.detach().float().pow(2).mean().sqrt().item())
+            if rms < threshold:
+                self.inj_gate.data.fill_(float(inj_gate_init))
+                woken["inj_gate"] = True
+            else:
+                woken["inj_gate"] = False
+            if self.inj_mask_gate is not None:
+                m_rms = float(self.inj_mask_gate.detach().float().pow(2).mean().sqrt().item())
+                if m_rms < threshold:
+                    self.inj_mask_gate.data.fill_(float(inj_gate_init))
+                    woken["inj_mask_gate"] = True
+                else:
+                    woken["inj_mask_gate"] = False
+        if (
+            self.correction is not None
+            and self.cfg.use_intra_block_context_attn
+            and block_gate_bias_init != 0.0
+        ):
+            b_rms = float(self.correction.block_gate_bias.detach().float().pow(2).mean().sqrt().item())
+            if b_rms < threshold:
+                self.correction.block_gate_bias.data.fill_(float(block_gate_bias_init))
+                woken["block_gate_bias"] = True
+            else:
+                woken["block_gate_bias"] = False
+        return woken
+
+    @torch.no_grad()
+    def weight_health_stats(self) -> dict[str, float]:
+        """Return RMS diagnostics for gating and correction weights."""
+
+        def _rms(t: torch.Tensor) -> float:
+            return round(float(t.detach().float().pow(2).mean().sqrt().item()), 6)
+
+        stats: dict[str, float] = {"mask_emb_rms": _rms(self.mask_emb)}
+        if self.cfg.use_last_hidden_injection:
+            stats["inj_gate_rms"] = _rms(self.inj_gate)
+            stats["inj_gate_mean"] = round(float(self.inj_gate.detach().float().mean().item()), 6)
+            if self.inj_mask_gate is not None:
+                stats["inj_mask_gate_rms"] = _rms(self.inj_mask_gate)
+        if self.correction is not None:
+            stats["corr_swiglu_down_rms"] = _rms(self.correction.swiglu_down.weight)
+            if self.cfg.use_intra_block_context_attn:
+                stats["block_gate_tanh_rms"] = _rms(torch.tanh(self.correction.block_gate_bias))
+                stats["corr_o_proj_rms"] = _rms(self.correction.o_proj.weight)
+        return stats
+
+    def predict_confidence(self, draft_h: torch.Tensor) -> torch.Tensor | None:
+        """Predict per-slot acceptance logits from draft hidden states."""
+        if self.confidence_head is None:
+            return None
+        feat = draft_h.detach() if self.cfg.confidence_detach else draft_h
+        return self.confidence_head(feat.to(self.confidence_head.proj.weight.dtype))
+
     def forward_block(
         self,
         anchor_emb: torch.Tensor,
@@ -406,15 +522,23 @@ class DFly2Drafter(nn.Module):
     ) -> torch.Tensor:
         """Run parallel block forward pass returning hidden states [B, 1 + gamma, hidden]."""
         bsz = anchor_emb.shape[0]
+        masks = self.mask_emb.unsqueeze(0).expand(bsz, -1, -1).to(anchor_emb.dtype)
+        anchor = anchor_emb
         if self.cfg.use_last_hidden_injection and last_hidden is not None:
-            fused = torch.cat(
-                (self.inj_norm_emb(anchor_emb), self.inj_norm_hid(last_hidden)), dim=-1
+            fused = self.inj_proj(
+                torch.cat((self.inj_norm_emb(anchor_emb), self.inj_norm_hid(last_hidden)), dim=-1)
             )
-            anchor = anchor_emb + self.inj_gate.to(anchor_emb.dtype) * self.inj_proj(fused)
-        else:
-            anchor = anchor_emb
+            mode = self.cfg.mtp_fusion_mode
+            if mode == "slot0":
+                anchor = anchor_emb + self.inj_gate.to(anchor_emb.dtype) * fused
+            elif mode == "slot1":
+                delta_s1 = (self.inj_gate.to(anchor_emb.dtype) * fused).unsqueeze(1)
+                masks = torch.cat((masks[:, :1] + delta_s1, masks[:, 1:]), dim=1)
+            elif mode == "broadcast":
+                anchor = anchor_emb + self.inj_gate.to(anchor_emb.dtype) * fused
+                assert self.inj_mask_gate is not None
+                masks = masks + (self.inj_mask_gate.to(anchor_emb.dtype) * fused).unsqueeze(1)
 
-        masks = self.mask_emb.unsqueeze(0).expand(bsz, -1, -1).to(anchor.dtype)
         h = torch.cat((anchor.unsqueeze(1), masks), dim=1)
 
         for i, layer in enumerate(self.layers):
@@ -443,6 +567,74 @@ class DFly2Drafter(nn.Module):
                 ctx_k=ctx_ks[ci], ctx_v=ctx_vs[ci], ctx_valid_mask=corr_vmask,
             )
         return h_blk[:, 1:]
+
+    @torch.no_grad()
+    def rollout_autoregressive(
+        self,
+        anchor_emb: torch.Tensor,
+        last_hidden: torch.Tensor | None,
+        ctx_ks: Sequence[torch.Tensor],
+        ctx_vs: Sequence[torch.Tensor],
+        cos_blk: torch.Tensor,
+        sin_blk: torch.Tensor,
+        emb_w: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+        target_norm: nn.Module | None = None,
+        ctx_valid_masks: Sequence[torch.Tensor | None] | None = None,
+        draft_vocab_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """True serving-time autoregressive rollout over slots 1..gamma using drafter's own tokens."""
+        h_blk = self.forward_block(
+            anchor_emb, last_hidden, ctx_ks, ctx_vs, cos_blk, sin_blk, ctx_valid_masks
+        )
+        dmask = None if draft_vocab_mask is None else draft_vocab_mask.to(lm_head_weight.device)
+
+        def _greedy_tok(h_states: torch.Tensor) -> torch.Tensor:
+            hn = target_norm(h_states) if target_norm is not None else h_states
+            logits = F.linear(hn.to(lm_head_weight.dtype), lm_head_weight).float()
+            if dmask is not None:
+                logits = logits.masked_fill(~dmask, float("-inf"))
+            return logits.argmax(dim=-1)
+
+        if self.correction is None:
+            draft_h_ar = h_blk[:, 1:]
+            pred_ids = _greedy_tok(draft_h_ar)
+        else:
+            if self.cfg.use_intra_block_context_attn:
+                ci = min(self.cfg.context_corr_layer_idx, len(ctx_ks) - 1)
+                corr_k = ctx_ks[ci]
+                corr_v = ctx_vs[ci]
+                corr_vmask = None if ctx_valid_masks is None else ctx_valid_masks[ci]
+                k_pre_rep, v_pre_rep = self.correction.precompute_block_kv(h_blk, cos_blk, sin_blk)
+            else:
+                corr_k = corr_v = corr_vmask = k_pre_rep = v_pre_rep = None
+
+            h_list: list[torch.Tensor] = []
+            tok_list: list[torch.Tensor] = []
+            prev_tok: torch.Tensor | None = None
+            for slot_idx in range(1, 1 + self.cfg.gamma):
+                prev_emb = anchor_emb if slot_idx == 1 else F.embedding(prev_tok, emb_w)
+                h_s = self.correction.forward_slot(
+                    slot_idx=slot_idx,
+                    h_k=h_blk[:, slot_idx],
+                    prev_emb=prev_emb,
+                    cos_k=cos_blk[:, :, slot_idx : slot_idx + 1],
+                    sin_k=sin_blk[:, :, slot_idx : slot_idx + 1],
+                    k_pre_rep=k_pre_rep,
+                    v_pre_rep=v_pre_rep,
+                    ctx_k=corr_k,
+                    ctx_v=corr_v,
+                    ctx_valid_mask=corr_vmask,
+                )
+                prev_tok = _greedy_tok(h_s)
+                h_list.append(h_s)
+                tok_list.append(prev_tok)
+            draft_h_ar = torch.stack(h_list, dim=1)
+            pred_ids = torch.stack(tok_list, dim=1)
+
+        conf_logits = self.predict_confidence(draft_h_ar)
+        conf_probs = None if conf_logits is None else torch.sigmoid(conf_logits.float())
+        return draft_h_ar, pred_ids, conf_probs
 
 
 def dpace_position_weights(

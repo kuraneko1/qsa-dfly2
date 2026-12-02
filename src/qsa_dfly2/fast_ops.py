@@ -138,8 +138,10 @@ def _lk_dpace_from_logits_lean(
     teacher_temp: float = 1.0,
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
-) -> torch.Tensor:
-    """Exact full-vocab DFly2 Eq. (12) LK + D-PACE loss."""
+    e2e_tv_weight: float = 0.0,
+    return_accept_targets: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact full-vocab DFly2 Eq. (12) LK + D-PACE + optional E2E-TV loss."""
     if teacher_temp <= 0.0:
         raise ValueError(f"teacher_temp must be > 0, got {teacher_temp}")
     log_q = F.log_softmax(d_logits.float(), dim=-1)
@@ -182,10 +184,18 @@ def _lk_dpace_from_logits_lean(
         target_log_q = log_q.detach().gather(-1, ref.unsqueeze(-1)).squeeze(-1)
         dpace_p = target_log_q.exp()
     else:
-        dpace_p = overlap.detach()
+        dpace_p = accept
 
     w = dpace_position_weights(dpace_p, alpha=dpace_alpha)
-    return (w * slot_loss).sum(dim=-1).mean()
+    loss = (w * slot_loss).sum(dim=-1).mean()
+    if e2e_tv_weight > 0.0:
+        prefix_prod = torch.cumprod(overlap.clamp(1e-7, 1.0), dim=-1)
+        e2e_tv = 1.0 - prefix_prod.sum(dim=-1).mean() / max(1, overlap.shape[-1])
+        loss = loss + float(e2e_tv_weight) * e2e_tv
+    if return_accept_targets:
+        greedy_hit = (d_logits.detach().argmax(dim=-1) == t_argmax).float()
+        return loss, accept, greedy_hit
+    return loss
 
 
 def _topk_dpace_from_logits(
@@ -199,8 +209,10 @@ def _topk_dpace_from_logits(
     teacher_temp: float = 1.0,
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
-) -> torch.Tensor:
-    """Tail-aware Top-K Teacher LK + D-PACE loss (exact full-vocab logZ + residual tail bucket).
+    e2e_tv_weight: float = 0.0,
+    return_accept_targets: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Tail-aware Top-K Teacher LK + D-PACE + optional E2E-TV loss.
 
     Using exact full-vocab logZ for both Teacher and Drafter plus a lumped residual probability
     bucket `(1 - sum(topK))` guarantees that `d_logits == t_logits` yields exact 0.0 KL and 0.0 TV.
@@ -268,10 +280,18 @@ def _topk_dpace_from_logits(
         t_d = d_f32.detach().gather(-1, ref.unsqueeze(-1)) - lse_d.detach()
         dpace_p = t_d.squeeze(-1).exp()
     else:
-        dpace_p = overlap.detach()
+        dpace_p = accept
 
     w = dpace_position_weights(dpace_p, alpha=dpace_alpha)
-    return (w * slot_loss).sum(dim=-1).mean()
+    loss = (w * slot_loss).sum(dim=-1).mean()
+    if e2e_tv_weight > 0.0:
+        prefix_prod = torch.cumprod(overlap.clamp(1e-7, 1.0), dim=-1)
+        e2e_tv = 1.0 - prefix_prod.sum(dim=-1).mean() / max(1, overlap.shape[-1])
+        loss = loss + float(e2e_tv_weight) * e2e_tv
+    if return_accept_targets:
+        greedy_hit = (d_f32.detach().argmax(dim=-1) == t_argmax).float()
+        return loss, accept, greedy_hit
+    return loss
 
 
 def fast_chunked_lk_dpace_loss(
@@ -289,8 +309,15 @@ def fast_chunked_lk_dpace_loss(
     teacher_temp: float = 1.0,
     teacher_top_k: int = 0,
     teacher_top_p: float = 1.0,
+    e2e_tv_weight: float = 0.0,
+    confidence_logits: torch.Tensor | None = None,
+    confidence_head_weight: float = 0.0,
+    confidence_target: str = "overlap",
 ) -> torch.Tensor:
-    """High-throughput chunked LK + D-PACE loss supporting exact and tail-aware topk modes."""
+    """High-throughput chunked LK + D-PACE + optional E2E-TV + Confidence BCE loss."""
+    if confidence_target not in ("overlap", "greedy"):
+        raise ValueError(f"confidence_target must be 'overlap' or 'greedy', got {confidence_target!r}")
+    want_conf = confidence_logits is not None and confidence_head_weight > 0.0
     n_blocks = draft_hidden.shape[0]
     total_loss = draft_hidden.new_zeros((), dtype=torch.float32)
     for start in range(0, n_blocks, chunk_blocks):
@@ -309,18 +336,32 @@ def fast_chunked_lk_dpace_loss(
             t_logits = F.linear(th_n.to(lm_head_weight.dtype), lm_head_weight)
         t_ids = None if target_ids is None else target_ids[start:end]
 
+        fn = _topk_dpace_from_logits if loss_mode == "topk" else _lk_dpace_from_logits_lean
+        kwargs = dict(
+            target_ids=t_ids,
+            dpace_alpha=dpace_alpha,
+            dpace_target=dpace_target,
+            argmax_ce_weight=argmax_ce_weight,
+            teacher_temp=teacher_temp,
+            teacher_top_k=teacher_top_k,
+            teacher_top_p=teacher_top_p,
+            e2e_tv_weight=e2e_tv_weight,
+            return_accept_targets=want_conf,
+        )
         if loss_mode == "topk":
-            chunk_loss = _topk_dpace_from_logits(
-                d_logits, t_logits, target_ids=t_ids, topk=topk, dpace_alpha=dpace_alpha,
-                dpace_target=dpace_target, argmax_ce_weight=argmax_ce_weight, teacher_temp=teacher_temp,
-                teacher_top_k=teacher_top_k, teacher_top_p=teacher_top_p,
+            kwargs["topk"] = topk
+        res = fn(d_logits, t_logits, **kwargs)
+        if want_conf:
+            chunk_loss, overlap_det, greedy_det = res
+            conf_tgt = overlap_det if confidence_target == "overlap" else greedy_det
+            conf_loss = F.binary_cross_entropy_with_logits(
+                confidence_logits[start:end].float(),
+                conf_tgt,
+                reduction="mean",
             )
+            chunk_loss = chunk_loss + float(confidence_head_weight) * conf_loss
         else:
-            chunk_loss = _lk_dpace_from_logits_lean(
-                d_logits, t_logits, target_ids=t_ids, dpace_alpha=dpace_alpha,
-                dpace_target=dpace_target, argmax_ce_weight=argmax_ce_weight, teacher_temp=teacher_temp,
-                teacher_top_k=teacher_top_k, teacher_top_p=teacher_top_p,
-            )
+            chunk_loss = res
         total_loss = total_loss + chunk_loss * ((end - start) / n_blocks)
     return total_loss
 
@@ -449,6 +490,81 @@ def sampling_acceptance_metrics(
     if return_shortlist_mass:
         return tot_tau / n, slots_out, n_blocks, (mass_sum / max(1, mass_cnt))
     return tot_tau / n, slots_out, n_blocks
+
+
+@torch.no_grad()
+def ar_greedy_chain_metrics(
+    pred_ids: torch.Tensor,
+    teacher_hidden: torch.Tensor,
+    lm_head_weight: torch.Tensor,
+    data_ids: torch.Tensor,
+    target_norm: nn.Module | None = None,
+    chunk_blocks: int = 64,
+    conf_probs: torch.Tensor | None = None,
+) -> dict:
+    """Evaluate TRUE autoregressive predicted token chains against target greedy argmax."""
+    n_blocks, gamma = pred_ids.shape[0], pred_ids.shape[1]
+    tot_tau = 0.0
+    oracle_tot = 0.0
+    slot_acc = torch.zeros(gamma, dtype=torch.float64, device=teacher_hidden.device)
+    reached_cnt = torch.zeros(gamma, dtype=torch.float64, device=teacher_hidden.device)
+    reached_acc = torch.zeros(gamma, dtype=torch.float64, device=teacher_hidden.device)
+    conf_abs_sum = 0.0
+    conf_sq_sum = 0.0
+    conf_cnt = 0
+
+    for start in range(0, n_blocks, chunk_blocks):
+        end = min(n_blocks, start + chunk_blocks)
+        th = teacher_hidden[start:end]
+        if target_norm is not None:
+            th = target_norm(th)
+        t_arg = F.linear(th.to(lm_head_weight.dtype), lm_head_weight).float().argmax(dim=-1)
+        p_ids = pred_ids[start:end].to(t_arg.device)
+        d_ids = data_ids[start:end].to(t_arg.device)
+        acc = p_ids == t_arg
+        cont = t_arg == d_ids
+
+        prev_ok = torch.ones_like(acc[:, 0])
+        oracle_prev = torch.ones_like(acc[:, 0])
+        reached = []
+        oracle_reached = []
+        reached_before = []
+        for k in range(gamma):
+            reached_before.append(prev_ok)
+            hit = prev_ok & acc[:, k]
+            reached.append(hit)
+            prev_ok = hit & cont[:, k]
+            oracle_reached.append(oracle_prev)
+            oracle_prev = oracle_prev & cont[:, k]
+        hits = torch.stack(reached, dim=1)
+        r_before = torch.stack(reached_before, dim=1)
+        slot_acc += hits.double().sum(dim=0)
+        reached_cnt += r_before.double().sum(dim=0)
+        reached_acc += hits.double().sum(dim=0)
+        tot_tau += float((1 + hits.sum(dim=1)).double().sum())
+        oracle_tot += float((1 + torch.stack(oracle_reached, dim=1).sum(dim=1)).double().sum())
+
+        if conf_probs is not None:
+            cp = conf_probs[start:end].to(hits.device).float().clamp(0.0, 1.0)
+            hits_f = hits.float()
+            conf_abs_sum += float((cp - hits_f).abs().double().sum())
+            conf_sq_sum += float((cp - hits_f).pow(2).double().sum())
+            conf_cnt += int(hits_f.numel())
+
+    n = max(1, n_blocks)
+    out = {
+        "tau": tot_tau / n,
+        "slot_acc": [round(float(x) / n, 4) for x in slot_acc],
+        "reached_acc": [
+            round(float(reached_acc[k]) / max(1.0, float(reached_cnt[k])), 4) for k in range(gamma)
+        ],
+        "oracle_tau": oracle_tot / n,
+        "n": n_blocks,
+    }
+    if conf_probs is not None and conf_cnt > 0:
+        out["conf_mae"] = round(conf_abs_sum / conf_cnt, 4)
+        out["conf_brier"] = round(conf_sq_sum / conf_cnt, 4)
+    return out
 
 
 def _build_quant_config(cls, **kwargs):

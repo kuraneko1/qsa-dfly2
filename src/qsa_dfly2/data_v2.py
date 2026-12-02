@@ -116,15 +116,23 @@ def is_heldout(key: str, val_pct: float) -> bool:
 # --------------------------------------------------------------------------------------------------------------
 # Per-source row converters (pure functions; return None to skip a row)
 # --------------------------------------------------------------------------------------------------------------
-def conv_own_ja(row: dict, tok=None) -> Doc | None:
-    if row.get("finish_reason") != "stop" or not row.get("has_think_close"):
-        return None
-    ids, msk = row.get("input_ids"), row.get("loss_mask")
-    if not ids or not msk or len(ids) != len(msk):
-        return None
-    if int(row.get("n_answer_tokens") or 0) <= 20:
-        return None
-    return Doc(list(ids), [bool(x) for x in msk], "ja_think", str(row.get("id")))
+def conv_own_think(source: str = "ja_think") -> Callable[[dict, object], Doc | None]:
+    """Converter for self-generated on-policy Qwen3.8-27B JSONL shards (JA/EN/Code/Math)."""
+
+    def _conv(row: dict, tok=None) -> Doc | None:
+        if row.get("finish_reason") != "stop" or not row.get("has_think_close"):
+            return None
+        ids, msk = row.get("input_ids"), row.get("loss_mask")
+        if not ids or not msk or len(ids) != len(msk):
+            return None
+        if int(row.get("n_answer_tokens") or 0) <= 20:
+            return None
+        return Doc(list(ids), [bool(x) for x in msk], source, str(row.get("id")))
+
+    return _conv
+
+
+conv_own_ja = conv_own_think("ja_think")
 
 
 def conv_takenoko(row: dict, tok) -> Doc | None:
@@ -316,7 +324,13 @@ JONAS_DOMAIN = {"code": "code", "math": "math", "chat": "en"}
 
 def make_sources(ja_nothink_weight: float = 0.4,
                  ja_think_hf_id: str = DEFAULT_JA_THINK_HF_ID,
-                 ja_think_revision: str | None = None) -> dict[str, list[tuple[Source, float]]]:
+                 ja_think_revision: str | None = None,
+                 en_think_hf_id: str = "",
+                 en_own_weight: float = 0.0,
+                 code_think_hf_id: str = "",
+                 code_own_weight: float = 0.0,
+                 math_think_hf_id: str = "",
+                 math_own_weight: float = 0.0) -> dict[str, list[tuple[Source, float]]]:
     """Domain -> [(source, weight)] for the four trainer domains (math / code / en / ja)."""
     w_nt = max(0.0, min(1.0, float(ja_nothink_weight)))
     ja_hf_id = (ja_think_hf_id or DEFAULT_JA_THINK_HF_ID).strip() or DEFAULT_JA_THINK_HF_ID
@@ -369,11 +383,28 @@ def make_sources(ja_nothink_weight: float = 0.4,
         ja_sources = [(takenoko, 1.0)]
     else:
         ja_sources = [(own_ja, round(1.0 - w_nt, 6)), (takenoko, round(w_nt, 6))]
+
+    def _blend_own(dom: str, hf_id: str, own_w: float, base: list[tuple[Source, float]]) -> list[tuple[Source, float]]:
+        clean_id = (hf_id or "").strip()
+        if not clean_id:
+            return base
+        src_name = f"{dom}_think"
+        own_src = Source(src_name, clean_id, src_name, "shard_*.jsonl", conv_own_think(src_name), (), key_fn=_id_key)
+        w = 1.0 if own_w <= 0.0 else min(1.0, float(own_w))
+        if w >= 1.0:
+            return [(own_src, 1.0)]
+        base_tot = max(1e-12, sum(float(bw) for _, bw in base))
+        scaled = [(s, round(float(bw) * (1.0 - w) / base_tot, 6)) for s, bw in base]
+        return [(own_src, round(w, 6))] + scaled
+
+    code_base = [(whittle("code"), 1.0), (dao("code"), 1.0), (mero("code"), 1.0), (jonas("code"), 0.5)]
+    math_base = [(whittle("math"), 1.0), (mero("math"), 1.0), (jonas("math"), 0.5)]
+    en_base = [(dao("en"), 1.0), (mero("en"), 1.0), (jonas("en"), 0.5), (whittle("en"), 1.0), (ukisai, 0.7)]
     return {
         "ja": ja_sources,
-        "code": [(whittle("code"), 1.0), (dao("code"), 1.0), (mero("code"), 1.0), (jonas("code"), 0.5)],
-        "math": [(whittle("math"), 1.0), (mero("math"), 1.0), (jonas("math"), 0.5)],
-        "en": [(dao("en"), 1.0), (mero("en"), 1.0), (jonas("en"), 0.5), (whittle("en"), 1.0), (ukisai, 0.7)],
+        "code": _blend_own("code", code_think_hf_id, code_own_weight, code_base),
+        "math": _blend_own("math", math_think_hf_id, math_own_weight, math_base),
+        "en": _blend_own("en", en_think_hf_id, en_own_weight, en_base),
     }
 
 
@@ -410,9 +441,18 @@ def build_domain_streams(tok, seq_len: int, gamma: int = 5, seed: int = 2026, sp
                          local_dir: str | None = None, stats: dict | None = None,
                          ja_nothink_weight: float = 0.4,
                          ja_think_hf_id: str = DEFAULT_JA_THINK_HF_ID,
-                         ja_think_revision: str | None = None) -> dict[str, Iterator]:
+                         ja_think_revision: str | None = None,
+                         en_think_hf_id: str = "",
+                         en_own_weight: float = 0.0,
+                         code_think_hf_id: str = "",
+                         code_own_weight: float = 0.0,
+                         math_think_hf_id: str = "",
+                         math_own_weight: float = 0.0) -> dict[str, Iterator]:
     srcs = make_sources(ja_nothink_weight=ja_nothink_weight, ja_think_hf_id=ja_think_hf_id,
-                        ja_think_revision=ja_think_revision)
+                        ja_think_revision=ja_think_revision,
+                        en_think_hf_id=en_think_hf_id, en_own_weight=en_own_weight,
+                        code_think_hf_id=code_think_hf_id, code_own_weight=code_own_weight,
+                        math_think_hf_id=math_think_hf_id, math_own_weight=math_own_weight)
     return {dom: domain_row_stream(lst, tok, seq_len, buckets, gamma, seed + 101 * k, split, val_pct, local_dir, stats)
             for k, (dom, lst) in enumerate(srcs.items())}
 
@@ -438,11 +478,14 @@ def anchor_pool_v2(mask, doc_id, gamma: int = 5):
     return cand[ok]
 
 
-def sample_anchors(pool, anchors_per_seq: int, anchor_batch: int, generator=None):
-    """Without replacement, a multiple of anchor_batch, at most anchors_per_seq; one chunk with replacement if the
-    pool is smaller than anchor_batch; empty if the pool is empty."""
+def sample_anchors(pool, anchors_per_seq: int, anchor_batch: int, generator=None,
+                   early_boost: float = 0.0, early_window: int = 256):
+    """Without replacement, a multiple of anchor_batch, at most anchors_per_seq; optional early-response boost."""
     import torch
 
+    boost = float(early_boost)
+    if not (0.0 <= boost <= 1.0):
+        raise ValueError(f"early_boost must be in [0, 1], got {early_boost}")
     n = int(pool.numel())
     if n == 0:
         return pool
@@ -450,4 +493,22 @@ def sample_anchors(pool, anchors_per_seq: int, anchor_batch: int, generator=None
         idx = torch.randint(0, n, (anchor_batch,), generator=generator)
         return pool[idx]
     k = min(anchors_per_seq, (n // anchor_batch) * anchor_batch)
-    return pool[torch.randperm(n, generator=generator)[:k]]
+    if boost <= 0.0:
+        return pool[torch.randperm(n, generator=generator)[:k]]
+
+    origin = int(pool[0].item())
+    early_mask = (pool - origin) < int(early_window)
+    early_pool = pool[early_mask]
+    late_pool = pool[~early_mask]
+    n_early = min(int(early_pool.numel()), int(round(k * boost)))
+    n_late = min(int(late_pool.numel()), k - n_early)
+    if n_early + n_late < k:
+        n_early = min(int(early_pool.numel()), k - n_late)
+
+    parts = []
+    if n_early > 0:
+        parts.append(early_pool[torch.randperm(int(early_pool.numel()), generator=generator)[:n_early]])
+    if n_late > 0:
+        parts.append(late_pool[torch.randperm(int(late_pool.numel()), generator=generator)[:n_late]])
+    chosen = torch.cat(parts, dim=0)
+    return chosen[torch.randperm(chosen.numel(), generator=generator)]
