@@ -1223,9 +1223,16 @@ def verify_resume_checkpoint_parity(
     cfg: DFly2Config | None = None,
 ) -> dict:
     """Restore ``resume_state.pt`` in a clean model+optimizer and verify next-step LR & optimizer step integrity."""
+    import gc
+
     if not resume_path.is_file():
         raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
     state = torch.load(resume_path, map_location="cpu", weights_only=False)
+    saved_step = int(state.get("step", 0))
+    if saved_step <= 0:
+        raise ValueError(
+            f"Resume checkpoint {resume_path} has non-positive step={saved_step}; expected a trained checkpoint"
+        )
     expected_fp = build_resume_fingerprint(args)
     saved_fp = state.get("config_fingerprint")
     if saved_fp is None:
@@ -1237,16 +1244,23 @@ def verify_resume_checkpoint_parity(
         raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={saved_fp} vs current={expected_fp}")
 
     base_cfg = cfg or build_dfly2_config_from_args(args)
-    model_sd = state["model"]
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model_sd = state.pop("model")
     inferred_cfg = _infer_drafter_config_from_state(base_cfg, model_sd)
     ckpt_dtype = next((t.dtype for t in model_sd.values() if torch.is_floating_point(t)), torch.float32)
-    m = DFly2Drafter(inferred_cfg).to(dtype=ckpt_dtype)
+    with torch.device(device):
+        m = DFly2Drafter(inferred_cfg).to(dtype=ckpt_dtype)
     m.load_state_dict(model_sd)
+    del model_sd
+    gc.collect()
+
     opt = build_online_optimizer(m, args, fused=False)
-    opt_sd = state["optimizer"]
+    opt_sd = state.pop("optimizer")
+    del state
     opt.load_state_dict(opt_sd)
-    saved_step = int(state.get("step", 0))
-    if saved_step > 0 and isinstance(opt, (MasterWeightAdamW, MasterWeightMuonAdamW)) and getattr(opt, "_step_count", 0) <= 0:
+    del opt_sd
+    gc.collect()
+    if isinstance(opt, (MasterWeightAdamW, MasterWeightMuonAdamW)) and getattr(opt, "_step_count", 0) <= 0:
         raise ValueError("Trained resume checkpoint is missing populated optimizer step state")
 
     next_step = saved_step + 1
@@ -1261,7 +1275,7 @@ def verify_resume_checkpoint_parity(
     for p in m.parameters():
         if p.requires_grad:
             p.grad = torch.full_like(p.data, 1e-3)
-    gn, stepped = clip_and_step_optimizer(opt, m, torch.tensor(1.0), max_norm=1.0)
+    gn, stepped = clip_and_step_optimizer(opt, m, torch.tensor(1.0, device=device), max_norm=1.0)
     if not stepped or not math.isfinite(gn):
         raise RuntimeError(f"Resume verification step failed (stepped={stepped}, grad_norm={gn})")
     for name, p in m.named_parameters():
@@ -1270,6 +1284,7 @@ def verify_resume_checkpoint_parity(
     return {
         "status": "ok",
         "resume_path": str(resume_path),
+        "device": str(device),
         "saved_step": saved_step,
         "next_step": next_step,
         "next_lr": next_lr,
@@ -1987,6 +2002,7 @@ def train_online(args: argparse.Namespace) -> None:
             sk: {
                 "docs": int(sv.get("docs", 0)),
                 "rows": int(sv.get("rows", 0)),
+                "gen_tok": int(sv.get("gen_tok", 0)),
                 "truncated": int(sv.get("truncated", 0)),
                 "trunc_rate": round(int(sv.get("truncated", 0)) / max(1, int(sv.get("docs", 0))), 4),
             }

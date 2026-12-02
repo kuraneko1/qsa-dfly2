@@ -1047,8 +1047,23 @@ def test_optim_populated_adam_rejection_and_fresh_subprocess_restore_parity(tmp_
         text=True,
         check=True,
     )
-    assert '"status": "ok"' in res_cli.stdout
-    assert '"next_step": 2' in res_cli.stdout
+    import argparse
+    import json
+
+    parity_line = next(
+        ln for ln in res_cli.stdout.splitlines() if ln.startswith("[verify-resume-parity] ")
+    )
+    cli_payload = json.loads(parity_line.split(" ", 1)[1])
+    assert cli_payload["status"] == "ok"
+    assert cli_payload["next_step"] == 2
+    assert cli_payload["device"] in ("cuda", "cpu")
+
+    step0_ckpt_path = tmp_path / "resume_step0.pt"
+    step0_state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    step0_state["step"] = 0
+    torch.save(step0_state, step0_ckpt_path)
+    with pytest.raises(ValueError, match="non-positive step"):
+        tdo.verify_resume_checkpoint_parity(step0_ckpt_path, argparse.Namespace())
 
     # Also verify restored model, FP32 masters, Muon bufs, and Adam moments match uninterrupted step 2 identically
     out_step2_path = tmp_path / "restored_step2.pt"
