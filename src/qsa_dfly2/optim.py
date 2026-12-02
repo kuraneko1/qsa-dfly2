@@ -97,6 +97,43 @@ def build_new_module_lr_scales(model: nn.Module, new_module_lr_scale: float = 1.
     return scales
 
 
+def validate_adamw_inner_state(
+    inner_state: object,
+    expected_params: list[torch.Tensor],
+    expect_populated: bool,
+    owner: str,
+) -> None:
+    """Validate AdamW ``inner_optimizer`` state_dict structure, moment presence, and tensor shapes."""
+    if not isinstance(inner_state, dict):
+        raise ValueError(f"{owner} missing dict inner_optimizer state")
+    param_groups = inner_state.get("param_groups")
+    state_map = inner_state.get("state")
+    if not isinstance(param_groups, list) or not isinstance(state_map, dict):
+        raise ValueError(f"{owner} malformed inner_optimizer state (expected param_groups list and state dict)")
+    expected_ids = [pid for grp in param_groups if isinstance(grp, dict) for pid in (grp.get("params") or [])]
+    if len(expected_ids) != len(expected_params):
+        raise ValueError(
+            f"{owner} AdamW parameter count mismatch: {len(expected_ids)} vs {len(expected_params)}"
+        )
+    has_any_entry = any(state_map.get(pid, state_map.get(str(pid))) is not None for pid in expected_ids)
+    require_all = bool(expect_populated) or has_any_entry
+    for pid, mp in zip(expected_ids, expected_params):
+        entry = state_map.get(pid, state_map.get(str(pid)))
+        if entry is None:
+            if require_all:
+                raise ValueError(f"{owner} missing populated AdamW moment state for param id {pid!r}")
+            continue
+        if not isinstance(entry, dict) or "exp_avg" not in entry or "exp_avg_sq" not in entry or "step" not in entry:
+            raise ValueError(f"{owner} incomplete AdamW moment entry for param id {pid!r}")
+        for mom_key in ("exp_avg", "exp_avg_sq"):
+            mom_t = entry[mom_key]
+            if not isinstance(mom_t, torch.Tensor) or tuple(mom_t.shape) != tuple(mp.shape):
+                got_shape = tuple(mom_t.shape) if isinstance(mom_t, torch.Tensor) else type(mom_t).__name__
+                raise ValueError(
+                    f"{owner} AdamW {mom_key} shape mismatch for param id {pid!r}: {got_shape} vs {tuple(mp.shape)}"
+                )
+
+
 class MasterWeightMuonAdamW:
     """FP32-master hybrid optimizer: Muon for matrices, AdamW for norms/biases/gates/heads."""
 
@@ -128,6 +165,7 @@ class MasterWeightMuonAdamW:
         self._model_params: list[nn.Parameter] = []
         self._master_params: list[nn.Parameter] = []
         self._lr_scales: list[float] = []
+        self._step_count: int = 0
         seen_ids: set[int] = set()
 
         scale_map = lr_scales or {}
@@ -251,6 +289,7 @@ class MasterWeightMuonAdamW:
         self._muon_update()
         if self._opt is not None:
             self._opt.step()
+        self._step_count += 1
         with torch.no_grad():
             for p, mp in zip(self._model_params, self._master_params):
                 if p is not mp:
@@ -279,6 +318,7 @@ class MasterWeightMuonAdamW:
         return {
             "format": "fp32_master_muon_adamw_v1",
             "base_lr": self._base_lr,
+            "step_count": int(self._step_count),
             "param_names": list(self._param_names),
             "param_shapes": [list(mp.shape) for mp in self._master_params],
             "inner_optimizer": self._opt.state_dict() if self._opt is not None else None,
@@ -308,6 +348,7 @@ class MasterWeightMuonAdamW:
         saved_bufs = state.get("muon_bufs") or {}
         if len(saved_bufs) != len(self._muon_bufs):
             raise ValueError(f"muon buffer count mismatch: {len(saved_bufs)} vs {len(self._muon_bufs)}")
+        has_nonzero_muon = False
         for idx, buf in self._muon_bufs.items():
             key = idx if idx in saved_bufs else str(idx)
             if key not in saved_bufs:
@@ -317,13 +358,19 @@ class MasterWeightMuonAdamW:
                     f"muon buffer shape mismatch for {self._param_names[idx]}: "
                     f"{tuple(saved_bufs[key].shape)} vs {tuple(buf.shape)}"
                 )
+            if bool(saved_bufs[key].detach().abs().max().item() > 0.0):
+                has_nonzero_muon = True
         inner_state = state.get("inner_optimizer")
+        expect_adam = (int(state.get("step_count", 0)) > 0) or has_nonzero_muon
         if self._opt is not None:
             if inner_state is None:
                 raise ValueError("missing inner AdamW optimizer state in MasterWeightMuonAdamW checkpoint")
+            adam_params = [p for grp in self._opt.param_groups for p in grp["params"]]
+            validate_adamw_inner_state(inner_state, adam_params, expect_adam, "MasterWeightMuonAdamW")
             self._opt.load_state_dict(inner_state)
             for group, scale in zip(self._opt.param_groups, self._group_lr_scales):
                 group["lr_scale"] = scale
+        self._step_count = int(state.get("step_count", 1 if expect_adam else 0))
         if "base_lr" in state:
             self.set_lr(float(state["base_lr"]))
         with torch.no_grad():

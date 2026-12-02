@@ -126,8 +126,10 @@ def _norm_prompt_hash(text: str) -> str:
 
 def load_decontam_texts(path: Path | None) -> list[str]:
     """Load blocked prompts from a JSON, JSONL, or plain-text file."""
-    if path is None or not path.exists():
+    if path is None:
         return []
+    if not path.exists():
+        raise FileNotFoundError(f"Decontamination file not found: {path}")
     raw = path.read_text(encoding="utf-8", errors="ignore").strip()
     if not raw:
         return []
@@ -212,7 +214,9 @@ def validate_manifest_gates(
         warnings.append(f"loop_rate={loop_rate:.3f} exceeds {max_loop_rate:.3f}")
     if over_8192_rate > max_over_8192_rate:
         warnings.append(f"over_8192_rate={over_8192_rate:.3f} exceeds {max_over_8192_rate:.3f}")
-    effort_counts = manifest.get("effort_counts") or {}
+    raw_eff_counts = manifest.get("effort_counts") or {}
+    stop_eff_counts = manifest.get("effort_stop_counts") or {}
+    effort_counts = stop_eff_counts if sum(int(v) for v in stop_eff_counts.values()) > 0 else raw_eff_counts
     tot_eff = sum(int(v) for v in effort_counts.values())
     if tot_eff > 0 and manifest.get("mode", "think") == "think":
         for eff, target_w in effort_weights:
@@ -358,6 +362,8 @@ def main() -> None:
                    help="Optional JSON/JSONL/text file of held-out/eval prompts to exclude from generation")
     p.add_argument("--no-gdrive", action="store_true",
                    help="Disable rclone preflight/restore/upload even if --gdrive-dest is non-empty")
+    p.add_argument("--allow-gate-warnings", action="store_true",
+                   help="Write manifest and exit 0 even when post-datagen acceptance gate thresholds warn")
     p.add_argument("--mode", type=str, default="think", choices=["think", "nothink"])
     p.add_argument("--effort-mix", type=str, default="xhigh:0.55,medium:0.20,low:0.25",
                    help="Weighted reasoning_effort mix in think mode, e.g. 'xhigh:0.55,medium:0.20,low:0.25'")
@@ -396,6 +402,11 @@ def main() -> None:
         if args.gdrive_dest:
             rclone_copy(pool_path, args.gdrive_dest)
 
+    if args.decontam_file is None and args.num_prompts >= 1000:
+        print(
+            f"[warn:{args.domain}] No --decontam-file passed for {args.num_prompts}-prompt run; decontamination skipped",
+            flush=True,
+        )
     blocked_texts = load_decontam_texts(args.decontam_file)
     pool, decontam_removed = decontaminate_prompts(pool, blocked_texts)
     if decontam_removed:
@@ -704,6 +715,7 @@ def main() -> None:
         "total_greedy_this_run": total_greedy,
         "total_skipped_long_this_run": total_skipped_long,
         "n_over_8192_this_run": n_over_8192,
+        "decontam_file": str(args.decontam_file) if args.decontam_file else None,
         "decontam_removed": decontam_removed,
         "effort_counts": effort_counts,
         "effort_stop_counts": effort_stop_counts,
@@ -716,6 +728,8 @@ def main() -> None:
     if args.gdrive_dest:
         rclone_copy(mpath, args.gdrive_dest)
     print(f"[gen:{args.domain}] ALL DONE: {manifest}", flush=True)
+    if manifest["gate_warnings"] and not args.allow_gate_warnings:
+        raise RuntimeError(f"Datagen acceptance gates failed: {manifest['gate_warnings']}")
 
 
 if __name__ == "__main__":

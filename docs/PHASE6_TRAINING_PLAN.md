@@ -21,24 +21,24 @@ Phase 5 (`runs/dfly2-p5/metrics.jsonl`, steps `0 -> 1500`) improved `sampling_ta
 
 ## 2. Implemented Phase 6 Training Upgrades
 
-All core training mechanisms are implemented in code and verified locally (`59 passed` in `pytest`, plus both `--dry-run` presets on Modal):
+All core training mechanisms are implemented in code and verified locally on CPU (`pytest` + Modal `--dry-run` preset/override checks):
 
 ### 2.1 AngelSpec-Parity Muon + AdamW Hybrid (`src/qsa_dfly2/optim.py`)
 - **`MasterWeightMuonAdamW`**: Maintains FP32 master weights alongside BF16 parameters so small orthogonalized updates never underflow in BF16.
 - **`zeropower_via_newtonschulz5`**: 5-step Newton-Schulz orthogonalization (`cpu fp32` / `cuda bf16`) applied to eligible 2D matrices (`is_muon_matrix`), scaled by `adjust_lr_for_muon`.
-- **Strict Resume State Verification**: `state_dict()` / `load_state_dict()` validate parameter names, shapes, Muon momentum buffers, and non-null inner AdamW state, loaded strictly on CPU (`map_location="cpu"`). Silent fallback to fresh optimizer state on resume is blocked unless `--allow-fresh-optimizer-on-resume` is explicitly supplied, and legacy `--adam-beta2` defaults remain `0.999` for non-preset runs (presets explicitly set `0.95`).
+- **Strict Resume State Verification**: `state_dict()` / `load_state_dict()` validate parameter names, shapes, Muon momentum buffers, non-null inner AdamW state, and **populated `exp_avg`/`exp_avg_sq` moment entries** on stepped checkpoints (`_step_count > 0`), loaded strictly on CPU (`map_location="cpu"`). Missing `config_fingerprint` is rejected unless `--allow-legacy-resume` is explicitly supplied, silent optimizer fallback requires `--allow-fresh-optimizer-on-resume`, and `build_resume_fingerprint` tracks `steps`, `val_pct`, `no_confidence_detach`, `{en,code,math}_think_revision`, LR/warmup/optimizer, and data mix/weights. Legacy `--adam-beta2` defaults remain `0.999` for non-preset runs (presets set `0.95`).
 
 ### 2.2 Gate Wakeup & Warmstart Policy (`model.py`, `train_dfly2_online.py`)
-- `DFly2Drafter.wakeup_dead_gates()` + `--wakeup-dead-gates` uses **sign-preserving rescaling** on active parameters (`inj_gate`, `inj_mask_gate`, and active `block_gate_bias[:, 1:1+gamma]`) and refuses `--optimizer adamw --optimizer-precision bf16` to avoid ULP underflow. Step-0 validation executes immediately post-wakeup (`post_wakeup=True` logged in metrics).
+- `DFly2Drafter.wakeup_dead_gates()` + `--wakeup-dead-gates` uses **sign-preserving rescaling** on active parameters (`inj_gate`, `inj_mask_gate`, and active `block_gate_bias[:, 1:1+gamma]`) and refuses `--optimizer adamw --optimizer-precision bf16`. Step-0 validation logs **both** untouched `pre_wakeup` (`eval_tag="pre_wakeup"`) and `post_wakeup` (`eval_tag="post_wakeup"`) baselines separately.
 - Partial 3L→5L warm-start is explicitly rejected (`load_drafter_warmstart` stays strictly shape-checked); Track B (`phase6-angelspec`) and 4L `phase6-l63-ablation` start cleanly from target-copied paired layers (`no_warm_start=True`).
 
 ### 2.3 Joint Loss Stack (`src/qsa_dfly2/fast_ops.py`, `train_dfly2_online.py`)
-- **KL + DPACE + E2E-TV (`_lk_dpace_from_logits_lean`, `_topk_dpace_from_logits`, `fast_chunked_lk_dpace_loss`)**: Combines per-slot distribution distillation with `e2e_tv_weight=1.0`; controlled Stage 6B starts with `argmax_ce_weight=0.0` on all arms.
-- **Unified Confidence Calibration (`compute_observable_confidence_targets`, `compute_ar_confidence_loss`)**: Both AR rollout training BCE and validation `ar_conf_mae`/`ar_conf_brier` (plus `ar_conf_brier_base`) share identical `conditional` ($P(\text{accept}_k \mid \text{prefix}_{<k}\text{ accepted})$) target masking over observable (`cont`-valid) prefix slots. `--ar-conf-max-chunks 1` samples 1 anchor chunk per domain per step with independent domain normalization.
+- **KL + DPACE + E2E-TV (`_lk_dpace_from_logits_lean`, `_topk_dpace_from_logits`, `fast_chunked_lk_dpace_loss`)**: Logs weighted per-component training scalars (`loss_lk_tv`, `loss_argmax_ce`, `loss_e2e_tv`, `loss_conf_bce`) in `metrics.jsonl`; controlled Stage 6B starts with `argmax_ce_weight=0.0` on all arms.
+- **Unified Confidence Calibration (`compute_observable_confidence_targets`, `compute_ar_confidence_loss`)**: Guards against enabling confidence-head training without `--ar-conf-rollout` (`--allow-non-ar-confidence-head` override), unifies `conditional` target masking across rollout BCE and evaluation, and samples `--ar-conf-max-chunks 1` chunk per active domain.
 
-### 2.4 Honest Validation, Step Accounting & Presets (`train_dfly2_online.py`, `modal_train_phase5.py`)
-- Validation pools raw `reached_acc_counts` / `reached_counts` across sequences (`ar_reached_counts` logged) rather than averaging ratios weighted by `gn`, exports `.safetensors` `__metadata__`, logs `data_stats` truncation rates, and tracks `successful_steps` / `skipped_steps` in `manifest.json`.
-- Docker `image = (...)` in `modal_train_phase5.py` remains byte-identical (`48d348233611...`); `resolve_modal_config` respects explicit overrides equal to base defaults; `_summarize_run_result` enforces `skipped_steps == 0`, full `successful_steps >= requested_steps`, and presence of `best.safetensors` & `checkpoints/resume_state.pt`.
+### 2.4 Honest Validation, Step Accounting, Presets & Executable Restore Gate (`train_dfly2_online.py`, `modal_train_phase5.py`)
+- Validation requires positive anchor counts (`val_anchors > 0`), reads worker `stats` safely under `stats_lock` (`snapshot_stats()`), pools raw `reached_acc_counts` / `reached_counts`, exports `.safetensors` `__metadata__` (via `DFly2Config.checkpoint_metadata()`, including offline `train_dfly2.py`), and logs complete `run_meta.json` fields.
+- Docker `image = (...)` in `modal_train_phase5.py` remains byte-identical (`48d348233611...`); `resolve_modal_config` respects explicit overrides even under `--smoke` (e.g., `--smoke --warmup-steps 80` stays `80`); `_summarize_run_result` unconditionally requires `skipped_steps == 0`, `successful_steps >= requested_steps`, `best.safetensors`, `checkpoints/resume_state.pt`, and valid finite step-0 + step-N evals (plus `ar_conf_*` on Track B), followed by an executable fresh-subprocess `--verify-resume-parity` check.
 
 ---
 

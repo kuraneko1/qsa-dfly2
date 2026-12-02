@@ -58,7 +58,11 @@ from qsa_dfly2.model import (
     ZeroCenteredRMSNorm,
     apply_partial_rope,
 )
-from qsa_dfly2.optim import MasterWeightMuonAdamW, build_new_module_lr_scales
+from qsa_dfly2.optim import (
+    MasterWeightMuonAdamW,
+    build_new_module_lr_scales,
+    validate_adamw_inner_state,
+)
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import train_dfly2 as _td
@@ -465,12 +469,16 @@ class StratifiedTokenStream:
                  ja_think_revision: str | None = None,
                  en_think_hf_id: str = "",
                  en_own_weight: float = 0.0,
+                 en_think_revision: str | None = None,
                  code_think_hf_id: str = "",
                  code_own_weight: float = 0.0,
+                 code_think_revision: str | None = None,
                  math_think_hf_id: str = "",
-                 math_own_weight: float = 0.0) -> None:
+                 math_own_weight: float = 0.0,
+                 math_think_revision: str | None = None) -> None:
         self.tokenizer = tokenizer
         self.stats: dict = {}
+        self.stats_lock = threading.Lock()
         self.seq_len = seq_len
         self.seed = seed
         self.data_mix = data_mix
@@ -489,12 +497,15 @@ class StratifiedTokenStream:
             # generated-token masks only, no raw web text, held-out split (see src/qsa_dfly2/data_v2.py).
             stream_map = data_v2.build_domain_streams(
                 tokenizer, seq_len, gamma=gamma, seed=seed, split=split, val_pct=val_pct,
-                buckets=buckets, local_dir=local_dir, stats=self.stats,
+                buckets=buckets, local_dir=local_dir, stats=self.stats, stats_lock=self.stats_lock,
                 ja_nothink_weight=ja_nothink_weight, ja_think_hf_id=ja_think_hf_id,
                 ja_think_revision=ja_think_revision,
                 en_think_hf_id=en_think_hf_id, en_own_weight=en_own_weight,
+                en_think_revision=en_think_revision,
                 code_think_hf_id=code_think_hf_id, code_own_weight=code_own_weight,
+                code_think_revision=code_think_revision,
                 math_think_hf_id=math_think_hf_id, math_own_weight=math_own_weight,
+                math_think_revision=math_think_revision,
             )
         elif data_mix == "onpolicy":
             # 80% Qwen3.8-27B On-policy generated responses + 20% QSA long-context corpus (all blended at exact seq_len units)
@@ -600,6 +611,15 @@ class StratifiedTokenStream:
             raise item
         return item
 
+    def snapshot_stats(self) -> dict[str, dict[str, int]]:
+        """Thread-safe shallow snapshot of per-source loader stats while workers are running."""
+        with self.stats_lock:
+            return {
+                str(sk): dict(sv)
+                for sk, sv in self.stats.items()
+                if isinstance(sv, dict)
+            }
+
     def close(self) -> None:
         self.stop_event.set()
 
@@ -674,6 +694,7 @@ class MasterWeightAdamW:
         betas: tuple[float, float] = (0.9, 0.999),
     ) -> None:
         self._base_lr = float(lr)
+        self._step_count = 0
         self._pairs: list[tuple[torch.nn.Parameter, torch.nn.Parameter]] = []
         self._model_params: list[torch.nn.Parameter] = []
         self._master_params: list[torch.nn.Parameter] = []
@@ -725,6 +746,7 @@ class MasterWeightAdamW:
 
     def step(self) -> None:
         self._opt.step()
+        self._step_count += 1
         with torch.no_grad():
             for p, mp in self._pairs:
                 p.data.copy_(mp.data)
@@ -738,6 +760,7 @@ class MasterWeightAdamW:
     def state_dict(self) -> dict:
         return {
             "format": "fp32_master_adamw_v1",
+            "step_count": int(self._step_count),
             "inner_optimizer": self._opt.state_dict(),
             "master_weights": [mp.detach().to(device="cpu", copy=True) for _, mp in self._pairs],
         }
@@ -751,9 +774,15 @@ class MasterWeightAdamW:
         for (p, mp), saved_w in zip(self._pairs, saved_weights):
             if tuple(saved_w.shape) != tuple(mp.shape):
                 raise ValueError(f"master weight shape mismatch: {tuple(saved_w.shape)} vs {tuple(mp.shape)}")
-        if state.get("inner_optimizer") is None:
+        inner_state = state.get("inner_optimizer")
+        if inner_state is None:
             raise ValueError("missing inner optimizer state in MasterWeightAdamW checkpoint")
-        self._opt.load_state_dict(state["inner_optimizer"])
+        expect_pop = int(state.get("step_count", 0)) > 0
+        adam_params = [p for grp in self._opt.param_groups for p in grp["params"]]
+        validate_adamw_inner_state(inner_state, adam_params, expect_pop, "MasterWeightAdamW")
+        self._opt.load_state_dict(inner_state)
+        has_state = isinstance(inner_state, dict) and bool(inner_state.get("state"))
+        self._step_count = int(state.get("step_count", 1 if has_state else 0))
         with torch.no_grad():
             for (p, mp), saved_w in zip(self._pairs, saved_weights):
                 mp.data.copy_(saved_w.to(device=mp.device, dtype=torch.float32))
@@ -882,15 +911,15 @@ def build_dfly2_config_from_args(args: argparse.Namespace) -> DFly2Config:
 
 def build_checkpoint_metadata(cfg: DFly2Config) -> dict[str, str]:
     """Build string metadata written into safetensors headers for C++ engine / exporter parity."""
-    return {
-        "paired_layers": ",".join(str(x) for x in cfg.paired_layers),
-        "gamma": str(cfg.gamma),
-        "context_corr_layer_idx": str(cfg.context_corr_layer_idx),
-        "mtp_fusion_mode": cfg.mtp_fusion_mode,
-        "causal_attn": "true" if cfg.causal_attn else "false",
-        "enable_confidence_head": "true" if cfg.enable_confidence_head else "false",
-        "confidence_semantics": cfg.confidence_semantics,
-    }
+    return cfg.checkpoint_metadata()
+
+
+def compute_step_lr(base_lr: float, step: int, warmup_steps: int, total_steps: int) -> float:
+    """Compute linear-warmup + cosine-decay learning rate for 1-indexed optimizer step."""
+    if warmup_steps > 0 and step <= warmup_steps:
+        return float(base_lr) * (step / max(1, warmup_steps))
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    return float(base_lr) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
 
 
 def load_drafter_warmstart(raw_drafter: DFly2Drafter, init_weights: Path, device: torch.device) -> list[str]:
@@ -949,15 +978,20 @@ def build_resume_fingerprint(args: argparse.Namespace) -> dict:
         "ja_think_revision": str(getattr(args, "ja_think_revision", "")),
         "en_think_hf_id": str(getattr(args, "en_think_hf_id", "")),
         "en_own_weight": float(getattr(args, "en_own_weight", 0.0)),
+        "en_think_revision": str(getattr(args, "en_think_revision", "")),
         "code_think_hf_id": str(getattr(args, "code_think_hf_id", "")),
         "code_own_weight": float(getattr(args, "code_own_weight", 0.0)),
+        "code_think_revision": str(getattr(args, "code_think_revision", "")),
         "math_think_hf_id": str(getattr(args, "math_think_hf_id", "")),
         "math_own_weight": float(getattr(args, "math_own_weight", 0.0)),
+        "math_think_revision": str(getattr(args, "math_think_revision", "")),
         "optimizer_precision": str(getattr(args, "optimizer_precision", "bf16")),
         "seed": int(getattr(args, "seed", 2026)),
         "select_metric": str(args.select_metric),
         "reinit_mtp_fusion": bool(args.reinit_mtp_fusion),
         "seq_len": int(args.seq_len),
+        "val_pct": float(getattr(args, "val_pct", 1.0)),
+        "steps": int(getattr(args, "steps", 650)),
         "weight_decay": float(args.weight_decay),
         "lr": float(getattr(args, "lr", 1.2e-4)),
         "warmup_steps": int(getattr(args, "warmup_steps", 50)),
@@ -966,6 +1000,7 @@ def build_resume_fingerprint(args: argparse.Namespace) -> dict:
         "mtp_fusion_mode": str(getattr(args, "mtp_fusion_mode", "slot0")),
         "causal_attn": bool(getattr(args, "causal_attn", False)),
         "enable_confidence_head": bool(getattr(args, "enable_confidence_head", False)),
+        "no_confidence_detach": bool(getattr(args, "no_confidence_detach", False)),
         "confidence_semantics": str(getattr(args, "confidence_semantics", "conditional")),
         "confidence_head_weight": float(getattr(args, "confidence_head_weight", 0.0)),
         "confidence_target": str(getattr(args, "confidence_target", "overlap")),
@@ -991,16 +1026,20 @@ def normalize_resume_fingerprint(saved_fp: dict, current_fp: dict) -> dict:
     out.setdefault("ja_think_revision", "")
     out.setdefault("en_think_hf_id", "")
     out.setdefault("en_own_weight", 0.0)
+    out.setdefault("en_think_revision", "")
     out.setdefault("code_think_hf_id", "")
     out.setdefault("code_own_weight", 0.0)
+    out.setdefault("code_think_revision", "")
     out.setdefault("math_think_hf_id", "")
     out.setdefault("math_own_weight", 0.0)
+    out.setdefault("math_think_revision", "")
     out.setdefault("optimizer_precision", "bf16")
     out.setdefault("paired_layers", "51,55,59")
     out.setdefault("gamma", 5)
     out.setdefault("mtp_fusion_mode", "slot0")
     out.setdefault("causal_attn", False)
     out.setdefault("enable_confidence_head", False)
+    out.setdefault("no_confidence_detach", False)
     out.setdefault("confidence_semantics", "conditional")
     out.setdefault("confidence_head_weight", 0.0)
     out.setdefault("confidence_target", "overlap")
@@ -1015,7 +1054,7 @@ def normalize_resume_fingerprint(saved_fp: dict, current_fp: dict) -> dict:
     out.setdefault("e2e_tv_weight", 0.0)
     out.setdefault("early_anchor_boost", 0.0)
     out.setdefault("early_anchor_window", 256)
-    for k in ("seed", "lr", "warmup_steps", "adam_beta2"):
+    for k in ("seed", "lr", "warmup_steps", "adam_beta2", "steps", "val_pct"):
         if k not in out and k in current_fp:
             out[k] = current_fp[k]
     return out
@@ -1096,6 +1135,149 @@ def build_anchor_pools(
     return cand[same_doc & all_asst], cand[same_doc]
 
 
+def build_online_optimizer(raw_drafter: DFly2Drafter, args: argparse.Namespace, fused: bool = False):
+    """Instantiate the configured optimizer (FP32-master Muon+AdamW, FP32-master AdamW, or plain AdamW)."""
+    if args.optimizer == "muon":
+        lr_scales = (
+            build_new_module_lr_scales(raw_drafter, args.new_module_lr_scale)
+            if args.new_module_lr_scale != 1.0
+            else None
+        )
+        return MasterWeightMuonAdamW(
+            raw_drafter,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            muon_weight_decay=args.muon_weight_decay,
+            betas=(0.9, args.adam_beta2),
+            muon_momentum=args.muon_momentum,
+            muon_ns_steps=args.muon_ns_steps,
+            lr_scales=lr_scales,
+            fused=fused,
+        )
+    opt_groups = build_optimizer_param_groups(
+        raw_drafter,
+        weight_decay=args.weight_decay,
+        new_module_lr_scale=args.new_module_lr_scale,
+    )
+    if args.optimizer_precision == "fp32_master":
+        return MasterWeightAdamW(
+            opt_groups,
+            lr=args.lr,
+            betas=(0.9, args.adam_beta2),
+            fused=fused,
+        )
+    return torch.optim.AdamW(
+        opt_groups,
+        lr=args.lr,
+        betas=(0.9, args.adam_beta2),
+        fused=fused,
+    )
+
+
+def _infer_drafter_config_from_state(base_cfg: DFly2Config, model_sd: dict[str, torch.Tensor]) -> DFly2Config:
+    mask_emb = model_sd.get("mask_emb")
+    hidden_size = int(mask_emb.shape[1]) if mask_emb is not None and mask_emb.ndim == 2 else base_cfg.hidden_size
+    inter = base_cfg.intermediate_size
+    gate_proj = model_sd.get("layers.0.mlp.gate_proj.weight")
+    if gate_proj is not None and gate_proj.ndim == 2:
+        inter = int(gate_proj.shape[0])
+    q_norm = model_sd.get("layers.0.self_attn.q_norm.weight")
+    head_dim = int(q_norm.shape[0]) if q_norm is not None and q_norm.ndim == 1 else base_cfg.head_dim
+    k_proj = model_sd.get("layers.0.self_attn.k_proj.weight")
+    n_kv = int(k_proj.shape[0]) // head_dim if k_proj is not None and k_proj.ndim == 2 else base_cfg.num_key_value_heads
+    o_proj = model_sd.get("layers.0.self_attn.o_proj.weight")
+    n_q = int(o_proj.shape[1]) // head_dim if o_proj is not None and o_proj.ndim == 2 else base_cfg.num_attention_heads
+    rope_dim = min(base_cfg.rope_dim, head_dim)
+    attn_gate = True
+    q_proj = model_sd.get("layers.0.self_attn.q_proj.weight")
+    if q_proj is not None and q_proj.ndim == 2:
+        attn_gate = int(q_proj.shape[0]) == 2 * n_q * head_dim
+    return DFly2Config(
+        hidden_size=hidden_size,
+        intermediate_size=inter,
+        num_attention_heads=n_q,
+        num_key_value_heads=n_kv,
+        head_dim=head_dim,
+        rope_dim=rope_dim,
+        attn_output_gate=attn_gate,
+        rms_norm_eps=base_cfg.rms_norm_eps,
+        paired_layers=base_cfg.paired_layers,
+        gamma=base_cfg.gamma,
+        use_last_hidden_injection=base_cfg.use_last_hidden_injection,
+        use_intra_block_correction=base_cfg.use_intra_block_correction,
+        use_intra_block_context_attn=base_cfg.use_intra_block_context_attn,
+        context_corr_layer_idx=base_cfg.context_corr_layer_idx,
+        mtp_fusion_mode=base_cfg.mtp_fusion_mode,
+        causal_attn=base_cfg.causal_attn,
+        inj_gate_init=base_cfg.inj_gate_init,
+        block_gate_bias_init=base_cfg.block_gate_bias_init,
+        enable_confidence_head=base_cfg.enable_confidence_head,
+        confidence_detach=base_cfg.confidence_detach,
+        confidence_semantics=base_cfg.confidence_semantics,
+    )
+
+
+def verify_resume_checkpoint_parity(
+    resume_path: Path,
+    args: argparse.Namespace,
+    cfg: DFly2Config | None = None,
+) -> dict:
+    """Restore ``resume_state.pt`` in a clean model+optimizer and verify next-step LR & optimizer step integrity."""
+    if not resume_path.is_file():
+        raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
+    state = torch.load(resume_path, map_location="cpu", weights_only=False)
+    expected_fp = build_resume_fingerprint(args)
+    saved_fp = state.get("config_fingerprint")
+    if saved_fp is None:
+        if not getattr(args, "allow_legacy_resume", False):
+            raise ValueError(
+                f"Resume checkpoint {resume_path} is missing config_fingerprint; pass --allow-legacy-resume to override"
+            )
+    elif normalize_resume_fingerprint(saved_fp, expected_fp) != expected_fp:
+        raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={saved_fp} vs current={expected_fp}")
+
+    base_cfg = cfg or build_dfly2_config_from_args(args)
+    model_sd = state["model"]
+    inferred_cfg = _infer_drafter_config_from_state(base_cfg, model_sd)
+    ckpt_dtype = next((t.dtype for t in model_sd.values() if torch.is_floating_point(t)), torch.float32)
+    m = DFly2Drafter(inferred_cfg).to(dtype=ckpt_dtype)
+    m.load_state_dict(model_sd)
+    opt = build_online_optimizer(m, args, fused=False)
+    opt_sd = state["optimizer"]
+    opt.load_state_dict(opt_sd)
+    saved_step = int(state.get("step", 0))
+    if saved_step > 0 and isinstance(opt, (MasterWeightAdamW, MasterWeightMuonAdamW)) and getattr(opt, "_step_count", 0) <= 0:
+        raise ValueError("Trained resume checkpoint is missing populated optimizer step state")
+
+    next_step = saved_step + 1
+    next_lr = compute_step_lr(float(args.lr), next_step, int(args.warmup_steps), int(args.steps))
+    if hasattr(opt, "set_lr"):
+        opt.set_lr(next_lr)
+    else:
+        for pg in opt.param_groups:
+            pg["lr"] = next_lr * float(pg.get("lr_scale", 1.0))
+
+    opt.zero_grad(set_to_none=True)
+    for p in m.parameters():
+        if p.requires_grad:
+            p.grad = torch.full_like(p.data, 1e-3)
+    gn, stepped = clip_and_step_optimizer(opt, m, torch.tensor(1.0), max_norm=1.0)
+    if not stepped or not math.isfinite(gn):
+        raise RuntimeError(f"Resume verification step failed (stepped={stepped}, grad_norm={gn})")
+    for name, p in m.named_parameters():
+        if not bool(torch.isfinite(p).all()):
+            raise RuntimeError(f"Non-finite parameter after resume verification step: {name}")
+    return {
+        "status": "ok",
+        "resume_path": str(resume_path),
+        "saved_step": saved_step,
+        "next_step": next_step,
+        "next_lr": next_lr,
+        "grad_norm": float(gn),
+        "stepped": bool(stepped),
+    }
+
+
 def train_online(args: argparse.Namespace) -> None:
     # 0. HARD HF PRE-FLIGHT CHECK BEFORE LOADING MODEL!
     if args.hf_repo:
@@ -1136,6 +1318,16 @@ def train_online(args: argparse.Namespace) -> None:
         stop_flag.unlink()
 
     cfg = build_dfly2_config_from_args(args)
+    if (
+        cfg.enable_confidence_head
+        and float(getattr(args, "confidence_head_weight", 0.0)) > 0.0
+        and not bool(getattr(args, "ar_conf_rollout", False))
+        and not bool(getattr(args, "allow_non_ar_confidence_head", False))
+    ):
+        raise ValueError(
+            "enable_confidence_head requires --ar-conf-rollout so checkpoint metadata 'confidence_semantics' matches training; "
+            "pass --allow-non-ar-confidence-head to override"
+        )
     if args.wakeup_dead_gates and args.optimizer == "adamw" and args.optimizer_precision == "bf16":
         raise ValueError(
             "--wakeup-dead-gates requires --optimizer-precision fp32_master (or --optimizer muon) "
@@ -1175,12 +1367,16 @@ def train_online(args: argparse.Namespace) -> None:
         "model_id": args.model_id,
         "paired_layers": list(cfg.paired_layers),
         "gamma": cfg.gamma,
+        "context_corr_layer_idx": cfg.context_corr_layer_idx,
         "mtp_fusion_mode": cfg.mtp_fusion_mode,
         "causal_attn": cfg.causal_attn,
         "enable_confidence_head": cfg.enable_confidence_head,
+        "no_confidence_detach": bool(args.no_confidence_detach),
+        "confidence_semantics": cfg.confidence_semantics,
         "confidence_head_weight": args.confidence_head_weight,
         "confidence_target": args.confidence_target,
         "ar_conf_rollout": args.ar_conf_rollout,
+        "ar_conf_max_chunks": int(getattr(args, "ar_conf_max_chunks", 1)),
         "inj_gate_init": args.inj_gate_init,
         "block_gate_bias_init": args.block_gate_bias_init,
         "wakeup_dead_gates": args.wakeup_dead_gates,
@@ -1204,10 +1400,14 @@ def train_online(args: argparse.Namespace) -> None:
         "ja_think_revision": args.ja_think_revision,
         "en_think_hf_id": args.en_think_hf_id,
         "en_own_weight": args.en_own_weight,
+        "en_think_revision": getattr(args, "en_think_revision", ""),
         "code_think_hf_id": args.code_think_hf_id,
         "code_own_weight": args.code_own_weight,
+        "code_think_revision": getattr(args, "code_think_revision", ""),
         "math_think_hf_id": args.math_think_hf_id,
         "math_own_weight": args.math_own_weight,
+        "math_think_revision": getattr(args, "math_think_revision", ""),
+        "allow_fresh_optimizer_on_resume": bool(getattr(args, "allow_fresh_optimizer_on_resume", False)),
         "seed": args.seed,
         "optimizer": args.optimizer,
         "optimizer_precision": args.optimizer_precision,
@@ -1344,12 +1544,6 @@ def train_online(args: argparse.Namespace) -> None:
                 f"(inj_gate={args.inj_gate_init})",
                 flush=True,
             )
-        if args.wakeup_dead_gates:
-            woken = raw_drafter.wakeup_dead_gates(
-                inj_gate_init=(args.inj_gate_init if args.inj_gate_init != 0.0 else 0.25),
-                block_gate_bias_init=(args.block_gate_bias_init if args.block_gate_bias_init != 0.0 else 0.25),
-            )
-            print(f"[online-v2] Wakeup dead gates applied: {woken}", flush=True)
 
     if args.fp8_drafter and device.type == "cuda":
         ok = maybe_enable_fp8_drafter(raw_drafter)
@@ -1368,45 +1562,11 @@ def train_online(args: argparse.Namespace) -> None:
     else:
         drafter = raw_drafter
 
+    opt = build_online_optimizer(raw_drafter, args, fused=(device.type == "cuda"))
     if args.optimizer == "muon":
-        lr_scales = (
-            build_new_module_lr_scales(raw_drafter, args.new_module_lr_scale)
-            if args.new_module_lr_scale != 1.0
-            else None
-        )
-        opt = MasterWeightMuonAdamW(
-            raw_drafter,
-            lr=args.lr,
-            weight_decay=args.weight_decay,
-            muon_weight_decay=args.muon_weight_decay,
-            betas=(0.9, args.adam_beta2),
-            muon_momentum=args.muon_momentum,
-            muon_ns_steps=args.muon_ns_steps,
-            lr_scales=lr_scales,
-            fused=(device.type == "cuda"),
-        )
         print(f"[online-v2] Optimizer: {opt.summary()}", flush=True)
-    else:
-        opt_groups = build_optimizer_param_groups(
-            raw_drafter,
-            weight_decay=args.weight_decay,
-            new_module_lr_scale=args.new_module_lr_scale,
-        )
-        if args.optimizer_precision == "fp32_master":
-            opt = MasterWeightAdamW(
-                opt_groups,
-                lr=args.lr,
-                betas=(0.9, args.adam_beta2),
-                fused=(device.type == "cuda"),
-            )
-            print("[online-v2] Optimizer: FP32 MasterWeightAdamW (eliminates BF16 small-LR underflow)", flush=True)
-        else:
-            opt = torch.optim.AdamW(
-                opt_groups,
-                lr=args.lr,
-                betas=(0.9, args.adam_beta2),
-                fused=(device.type == "cuda"),
-            )
+    elif args.optimizer_precision == "fp32_master":
+        print("[online-v2] Optimizer: FP32 MasterWeightAdamW (eliminates BF16 small-LR underflow)", flush=True)
 
     resume_fp = build_resume_fingerprint(args)
     start_step = max(0, int(args.start_step))
@@ -1420,11 +1580,23 @@ def train_online(args: argparse.Namespace) -> None:
     if args.resume is not None and args.resume.exists():
         state = torch.load(args.resume, map_location="cpu", weights_only=False)
         saved_fp = state.get("config_fingerprint")
-        if saved_fp is not None and normalize_resume_fingerprint(saved_fp, resume_fp) != resume_fp:
+        if saved_fp is None:
+            if not getattr(args, "allow_legacy_resume", False):
+                raise ValueError(
+                    f"Resume checkpoint {args.resume} is missing config_fingerprint; pass --allow-legacy-resume to override"
+                )
+        elif normalize_resume_fingerprint(saved_fp, resume_fp) != resume_fp:
             raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={saved_fp} vs current={resume_fp}")
         raw_drafter.load_state_dict(state.pop("model"))
+        saved_step_ckpt = int(state.get("step", 0))
         try:
             opt.load_state_dict(state.pop("optimizer"))
+            if (
+                saved_step_ckpt > 0
+                and isinstance(opt, (MasterWeightAdamW, MasterWeightMuonAdamW))
+                and getattr(opt, "_step_count", 0) <= 0
+            ):
+                raise ValueError("Trained resume checkpoint is missing populated optimizer step state")
         except Exception as e:
             if not getattr(args, "allow_fresh_optimizer_on_resume", False):
                 raise RuntimeError(
@@ -1437,7 +1609,7 @@ def train_online(args: argparse.Namespace) -> None:
             )
             if isinstance(opt, (MasterWeightAdamW, MasterWeightMuonAdamW)):
                 opt.sync_from_model()
-        start_step = int(state.get("step", 0))
+        start_step = saved_step_ckpt
         successful_steps = int(state.get("successful_steps", start_step))
         skipped_steps = int(state.get("skipped_steps", 0))
         best_tau = float(state.get("best_tau", -1.0))
@@ -1570,8 +1742,11 @@ def train_online(args: argparse.Namespace) -> None:
                      ja_nothink_weight=args.ja_nothink_weight, ja_think_hf_id=args.ja_think_hf_id,
                      ja_think_revision=(args.ja_think_revision or None),
                      en_think_hf_id=args.en_think_hf_id, en_own_weight=args.en_own_weight,
+                     en_think_revision=(getattr(args, "en_think_revision", "") or None),
                      code_think_hf_id=args.code_think_hf_id, code_own_weight=args.code_own_weight,
-                     math_think_hf_id=args.math_think_hf_id, math_own_weight=args.math_own_weight)
+                     code_think_revision=(getattr(args, "code_think_revision", "") or None),
+                     math_think_hf_id=args.math_think_hf_id, math_own_weight=args.math_own_weight,
+                     math_think_revision=(getattr(args, "math_think_revision", "") or None))
     train_seed = args.seed + (start_step * 997 if start_step > 0 else 0)
     val_seed = args.seed + 7
     stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=train_seed, queue_size=6,
@@ -1679,7 +1854,11 @@ def train_online(args: argparse.Namespace) -> None:
         target_ids = sample["input_ids"][prev_pos + 1]
         return draft_h, teacher_h, target_ids
 
-    def run_validation(eval_step: int, best_so_far: float | None = None) -> tuple[float, dict[str, float], list[float]]:
+    def run_validation(
+        eval_step: int,
+        best_so_far: float | None = None,
+        eval_tag: str | None = None,
+    ) -> tuple[float, dict[str, float], list[float]]:
         drafter.eval()
         dom_val_tau: dict[str, float] = {}
         all_val_taus: list[float] = []
@@ -1779,9 +1958,12 @@ def train_online(args: argparse.Namespace) -> None:
                     all_vslots.append(vslots)
                     del vs_gpu
                 dom_val_tau[dom] = round(sum(d_taus) / max(1, len(d_taus)), 4)
-        val_tau = sum(all_val_taus) / max(1, len(all_val_taus))
-        mean_vslots = [round(sum(s[i] for s in all_vslots) / max(1, len(all_vslots)), 4) for i in range(cfg.gamma)]
-        g_total = max(1, sum(g_n.values()))
+        val_anchors_total = int(sum(g_n.values()))
+        if val_anchors_total == 0 or not all_val_taus:
+            raise RuntimeError(f"Validation at step {eval_step} evaluated 0 anchors; refusing to record empty eval")
+        val_tau = sum(all_val_taus) / len(all_val_taus)
+        mean_vslots = [round(sum(s[i] for s in all_vslots) / len(all_vslots), 4) for i in range(cfg.gamma)]
+        g_total = val_anchors_total
         sampling_tau = sum(s_sum.values()) / g_total
         dom_sampling = {d: round(s_sum[d] / max(1, g_n[d]), 4) for d in s_sum}
         sampling_slots = [round(float(x) / g_total, 4) for x in s_slots]
@@ -1800,7 +1982,7 @@ def train_online(args: argparse.Namespace) -> None:
         dom_oracle = {d: round(o_sum[d] / max(1, g_n[d]), 4) for d in o_sum}
         teacher_data_agree = sum(c_sum.values()) / g_total
         wh_stats = raw_drafter.weight_health_stats()
-        raw_dstats = getattr(stream, "stats", None)
+        raw_dstats = stream.snapshot_stats()
         data_stats_snap = {
             sk: {
                 "docs": int(sv.get("docs", 0)),
@@ -1808,7 +1990,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "truncated": int(sv.get("truncated", 0)),
                 "trunc_rate": round(int(sv.get("truncated", 0)) / max(1, int(sv.get("docs", 0))), 4),
             }
-            for sk, sv in (raw_dstats or {}).items()
+            for sk, sv in raw_dstats.items()
             if isinstance(sv, dict) and sv.get("docs", 0) > 0
         }
         eval_rec = {
@@ -1816,6 +1998,8 @@ def train_online(args: argparse.Namespace) -> None:
             "run_id": run_id,
             "step": eval_step,
             "total_steps": args.steps,
+            "val_anchors": val_anchors_total,
+            "val_domain_anchors": {str(dk): int(dv_n) for dk, dv_n in g_n.items()},
             "mean_tau": round(val_tau, 4),
             "domain_tau": dom_val_tau,
             "slot_acc": mean_vslots,
@@ -1835,12 +2019,14 @@ def train_online(args: argparse.Namespace) -> None:
             "domain_oracle_greedy_tau": dom_oracle,
             "teacher_data_agree": round(teacher_data_agree, 4),
             "confidence_semantics": cfg.confidence_semantics,
-            "post_wakeup": bool(eval_step == 0 and args.wakeup_dead_gates),
+            "post_wakeup": (eval_tag == "post_wakeup") if eval_tag is not None else bool(eval_step == 0 and args.wakeup_dead_gates),
             "weight_health": wh_stats,
             "select_metric": args.select_metric,
             "total_teacher_m_tok": round(total_teacher_tokens / 1e6, 3),
             "elapsed_sec": round(elapsed_offset + (time.time() - t0), 2),
         }
+        if eval_tag is not None:
+            eval_rec["eval_tag"] = eval_tag
         if data_stats_snap:
             eval_rec["data_stats"] = data_stats_snap
         if ar_conf_valid_cnt > 0:
@@ -1900,9 +2086,21 @@ def train_online(args: argparse.Namespace) -> None:
         torch.cuda.reset_peak_memory_stats()
 
     try:
-        # Step 0 baseline validation (warm-start reference + save baseline weights as best)
+        need_wakeup = bool(start_step == 0 and args.init_weights is not None and args.wakeup_dead_gates)
+        # Step 0 baseline validation (record untouched warm-start before wakeup when enabled)
         if start_step == 0 and args.eval_every > 0:
-            v0, dom_v0, _ = run_validation(0, best_so_far=None)
+            if need_wakeup:
+                run_validation(0, best_so_far=None, eval_tag="pre_wakeup")
+                woken = raw_drafter.wakeup_dead_gates(
+                    inj_gate_init=(args.inj_gate_init if args.inj_gate_init != 0.0 else 0.25),
+                    block_gate_bias_init=(args.block_gate_bias_init if args.block_gate_bias_init != 0.0 else 0.25),
+                )
+                if hasattr(opt, "sync_from_model"):
+                    opt.sync_from_model()
+                print(f"[online-v2] Wakeup dead gates applied (step 0): {woken}", flush=True)
+                v0, dom_v0, _ = run_validation(0, best_so_far=None, eval_tag="post_wakeup")
+            else:
+                v0, dom_v0, _ = run_validation(0, best_so_far=None)
             best_path = save_weights(raw_drafter.state_dict(), best_path, metadata=ckpt_meta)
             best_tau = v0
             best_step = 0
@@ -1930,6 +2128,14 @@ def train_online(args: argparse.Namespace) -> None:
                     [(best_path, "best.safetensors"), (out_dir / "manifest.json", "manifest.json")],
                     best_step_tag=0,
                 )
+        elif need_wakeup:
+            woken = raw_drafter.wakeup_dead_gates(
+                inj_gate_init=(args.inj_gate_init if args.inj_gate_init != 0.0 else 0.25),
+                block_gate_bias_init=(args.block_gate_bias_init if args.block_gate_bias_init != 0.0 else 0.25),
+            )
+            if hasattr(opt, "sync_from_model"):
+                opt.sync_from_model()
+            print(f"[online-v2] Wakeup dead gates applied (step 0): {woken}", flush=True)
 
         for step in range(start_step + 1, args.steps + 1):
             if stop_flag.exists():
@@ -1942,11 +2148,7 @@ def train_online(args: argparse.Namespace) -> None:
                 break
             st = time.time()
 
-            if args.warmup_steps > 0 and step <= args.warmup_steps:
-                cur_lr = args.lr * (step / max(1, args.warmup_steps))
-            else:
-                progress = (step - args.warmup_steps) / max(1, args.steps - args.warmup_steps)
-                cur_lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+            cur_lr = compute_step_lr(float(args.lr), step, int(args.warmup_steps), int(args.steps))
             if hasattr(opt, "set_lr"):
                 opt.set_lr(cur_lr)
             else:
@@ -1956,6 +2158,7 @@ def train_online(args: argparse.Namespace) -> None:
             drafter.train()
             opt.zero_grad(set_to_none=True)
             accum_loss_t = torch.zeros((), device=device, dtype=torch.float32)
+            step_loss_terms = {"lk_tv": 0.0, "argmax_ce": 0.0, "e2e_tv": 0.0, "conf_bce": 0.0}
             step_teacher_toks = 0
             t_teacher_sum = 0.0
             t_draft_sum = 0.0
@@ -2078,6 +2281,7 @@ def train_online(args: argparse.Namespace) -> None:
                             else:
                                 conf_logits = raw_drafter.predict_confidence(draft_h)
 
+                        chunk_terms: dict[str, float] = {}
                         loss = fast_chunked_lk_dpace_loss(
                             draft_h,
                             teacher_h,
@@ -2097,10 +2301,17 @@ def train_online(args: argparse.Namespace) -> None:
                             confidence_logits=conf_logits,
                             confidence_head_weight=(0.0 if args.ar_conf_rollout else args.confidence_head_weight),
                             confidence_target=args.confidence_target,
+                            loss_stats=chunk_terms,
                         )
                         loss = loss / loss_denom
+                        step_loss_terms["lk_tv"] += chunk_terms.get("lk_tv", 0.0) / loss_denom
+                        step_loss_terms["argmax_ce"] += chunk_terms.get("argmax_ce", 0.0) / loss_denom
+                        step_loss_terms["e2e_tv"] += chunk_terms.get("e2e_tv", 0.0) / loss_denom
+                        step_loss_terms["conf_bce"] += chunk_terms.get("conf_bce", 0.0) / loss_denom
                         if ar_conf_loss is not None:
-                            loss = loss + (ar_conf_loss / ar_denom)
+                            ar_term = ar_conf_loss / ar_denom
+                            loss = loss + ar_term
+                            step_loss_terms["conf_bce"] += float(ar_term.detach().item())
                         loss.backward()
                         accum_loss_t += loss.detach()
                         if is_tau_step and c_idx == n_chunks_dom - 1:
@@ -2158,6 +2369,10 @@ def train_online(args: argparse.Namespace) -> None:
                 "step": step,
                 "total_steps": args.steps,
                 "loss": round(last_loss, 5) if math.isfinite(last_loss) else None,
+                "loss_lk_tv": round(step_loss_terms["lk_tv"], 5) if math.isfinite(step_loss_terms["lk_tv"]) else None,
+                "loss_argmax_ce": round(step_loss_terms["argmax_ce"], 5) if math.isfinite(step_loss_terms["argmax_ce"]) else None,
+                "loss_e2e_tv": round(step_loss_terms["e2e_tv"], 5) if math.isfinite(step_loss_terms["e2e_tv"]) else None,
+                "loss_conf_bce": round(step_loss_terms["conf_bce"], 5) if math.isfinite(step_loss_terms["conf_bce"]) else None,
                 "grad_norm": round(grad_norm, 4) if math.isfinite(grad_norm) else None,
                 "skipped_step": (not stepped),
                 "mean_tau": round(last_tau, 4),
@@ -2363,6 +2578,12 @@ def main() -> None:
     p.add_argument("--resume", type=Path, default=None)
     p.add_argument("--allow-fresh-optimizer-on-resume", action="store_true",
                    help="Explicitly allow continuing with fresh optimizer state if resume optimizer state is incompatible")
+    p.add_argument("--allow-legacy-resume", action="store_true",
+                   help="Explicitly allow resuming an old checkpoint missing config_fingerprint")
+    p.add_argument("--allow-non-ar-confidence-head", action="store_true",
+                   help="Explicitly allow training confidence_head without --ar-conf-rollout")
+    p.add_argument("--verify-resume-parity", type=Path, default=None,
+                   help="Fresh-process CPU verification: load resume_state.pt strictly and verify one next optimizer step")
     p.add_argument("--start-step", type=int, default=0, help="Resume step counter seamlessly when warm-resuming from weights")
     p.add_argument("--hf-repo", type=str, default=None)
     p.add_argument("--hf-prefix", type=str, default="")
@@ -2453,10 +2674,13 @@ def main() -> None:
                    help="v2: token offset window from first valid anchor treated as early-response")
     p.add_argument("--en-think-hf-id", type=str, default="", help="v2: optional self-generated EN corpus HF ID")
     p.add_argument("--en-own-weight", type=float, default=0.0, help="v2: blend weight for --en-think-hf-id")
+    p.add_argument("--en-think-revision", type=str, default="", help="v2: optional HF revision/SHA for --en-think-hf-id")
     p.add_argument("--code-think-hf-id", type=str, default="", help="v2: optional self-generated CODE corpus HF ID")
     p.add_argument("--code-own-weight", type=float, default=0.0, help="v2: blend weight for --code-think-hf-id")
+    p.add_argument("--code-think-revision", type=str, default="", help="v2: optional HF revision/SHA for --code-think-hf-id")
     p.add_argument("--math-think-hf-id", type=str, default="", help="v2: optional self-generated MATH corpus HF ID")
     p.add_argument("--math-own-weight", type=float, default=0.0, help="v2: blend weight for --math-think-hf-id")
+    p.add_argument("--math-think-revision", type=str, default="", help="v2: optional HF revision/SHA for --math-think-hf-id")
     p.add_argument("--fp8-teacher", action="store_true")
     p.add_argument("--fp8-teacher-granularity", choices=["per_row", "per_tensor"], default="per_row",
                    help="FP8 activation scale granularity for Teacher (per_row isolates padded buckets)")
@@ -2467,6 +2691,10 @@ def main() -> None:
                    help="optional wall-clock budget in minutes; stops cleanly and saves resume_state.pt when exceeded (0=off)")
     p.add_argument("--compile", action="store_true")
     args = p.parse_args()
+    if args.verify_resume_parity is not None:
+        res = verify_resume_checkpoint_parity(args.verify_resume_parity, args)
+        print(f"[verify-resume-parity] {json.dumps(res)}", flush=True)
+        return
     train_online(args)
 
 

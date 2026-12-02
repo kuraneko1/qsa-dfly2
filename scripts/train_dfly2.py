@@ -836,11 +836,15 @@ def train_from_cache(
                 print(f"[eval {step:04d}] val_tau={val_tau:.4f} (best={best_tau:.4f})", flush=True)
                 if val_tau > best_tau:
                     best_tau = val_tau
-                    best_path = save_weights(raw_drafter.state_dict(), out_dir / "best.safetensors")
+                    best_path = save_weights(
+                        raw_drafter.state_dict(), out_dir / "best.safetensors", metadata=cfg.checkpoint_metadata()
+                    )
                     mirror_file(best_path, mirror_dir)
 
             if save_every > 0 and step % save_every == 0:
-                sp = save_weights(raw_drafter.state_dict(), ckpt_dir / f"step_{step:06d}.safetensors")
+                sp = save_weights(
+                    raw_drafter.state_dict(), ckpt_dir / f"step_{step:06d}.safetensors", metadata=cfg.checkpoint_metadata()
+                )
                 mirror_file(sp, mirror_dir, f"checkpoints/{sp.name}")
                 resume_path = ckpt_dir / "resume_state.pt"
                 torch.save(
@@ -852,7 +856,9 @@ def train_from_cache(
     finally:
         stop_prefetch.set()
         # Always save final weights, resume state, and manifest even if interrupted or gracefully stopped
-        final_path = save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors")
+        final_path = save_weights(
+            raw_drafter.state_dict(), out_dir / "final.safetensors", metadata=cfg.checkpoint_metadata()
+        )
         mirror_file(final_path, mirror_dir)
         resume_path = ckpt_dir / "resume_state.pt"
         torch.save(

@@ -116,12 +116,67 @@ image = (
 )
 
 
+def _valid_eval_record(rec: object, *, require_conf: bool) -> bool:
+    import math
+
+    if not isinstance(rec, dict) or rec.get("phase") != "eval":
+        return False
+    for key in ("mean_tau", "ar_greedy_tau"):
+        val = rec.get(key)
+        if not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            return False
+    va = rec.get("val_anchors")
+    dom = rec.get("domain_tau")
+    if va is not None:
+        if int(va) <= 0:
+            return False
+    elif not isinstance(dom, dict) or not dom:
+        return False
+    if require_conf:
+        mae = rec.get("ar_conf_mae")
+        brier = rec.get("ar_conf_brier")
+        cnt = rec.get("ar_conf_valid_cnt")
+        if (
+            not isinstance(mae, (int, float))
+            or not math.isfinite(float(mae))
+            or not isinstance(brier, (int, float))
+            or not math.isfinite(float(brier))
+            or cnt is None
+            or int(cnt) <= 0
+        ):
+            return False
+    return True
+
+
+def _verify_smoke_restore_subprocess(cmd_base: list[str], resume_ckpt: Path, cwd: str = "/app") -> None:
+    """Verify resume_state.pt restores cleanly in a fresh Python process and takes one parity step."""
+    verify_cmd: list[str] = []
+    skip_next = False
+    for tok in cmd_base:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("--resume", "--verify-resume-parity"):
+            skip_next = True
+            continue
+        verify_cmd.append(tok)
+    verify_cmd.extend(["--verify-resume-parity", str(resume_ckpt)])
+    proc = subprocess.run(verify_cmd, cwd=cwd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-1000:]
+        raise RuntimeError(f"Smoke restore verification subprocess failed (rc={proc.returncode}): {detail}")
+    if proc.stdout:
+        print(proc.stdout.strip(), flush=True)
+
+
 def _summarize_run_result(
     out_dir: Path,
     run_id: str,
     requested_steps: int,
     train_steps_observed: int,
     is_smoke: bool,
+    *,
+    require_conf_metrics: bool = False,
 ) -> dict:
     manifest_path = out_dir / "manifest.json"
     summary: dict = {}
@@ -153,15 +208,34 @@ def _summarize_run_result(
                 f"Smoke run observed {train_steps_observed}/{requested_steps} train steps under {out_dir} "
                 f"(use a fresh --run-id if resuming completed run): {result}"
             )
-        if skipped_steps is not None and int(skipped_steps) > 0:
-            raise RuntimeError(f"Smoke run recorded skipped non-finite steps: {result}")
-        if successful_steps is not None:
-            if int(successful_steps) < requested_steps:
-                raise RuntimeError(f"Smoke run completed fewer successful updates than requested: {result}")
-            if not (out_dir / "best.safetensors").is_file():
-                raise RuntimeError(f"Smoke run missing best.safetensors: {result}")
-            if not (out_dir / "checkpoints" / "resume_state.pt").is_file():
-                raise RuntimeError(f"Smoke run missing checkpoints/resume_state.pt: {result}")
+        if skipped_steps is None or int(skipped_steps) > 0:
+            raise RuntimeError(f"Smoke run missing or non-zero skipped_steps: {result}")
+        if successful_steps is None or int(successful_steps) < requested_steps:
+            raise RuntimeError(f"Smoke run missing or insufficient successful_steps: {result}")
+        if not (out_dir / "best.safetensors").is_file():
+            raise RuntimeError(f"Smoke run missing best.safetensors: {result}")
+        if not (out_dir / "checkpoints" / "resume_state.pt").is_file():
+            raise RuntimeError(f"Smoke run missing checkpoints/resume_state.pt: {result}")
+        metrics_path = out_dir / "metrics.jsonl"
+        if not metrics_path.is_file():
+            raise RuntimeError(f"Smoke run missing metrics.jsonl: {result}")
+        eval_recs: list[dict] = []
+        for line in metrics_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if _valid_eval_record(rec, require_conf=require_conf_metrics):
+                eval_recs.append(rec)
+        has_step0 = any(int(r.get("step", -1)) == 0 for r in eval_recs)
+        has_final = any(int(r.get("step", -1)) >= requested_steps for r in eval_recs)
+        if not (has_step0 and has_final):
+            raise RuntimeError(
+                f"Smoke run missing valid step-0 or step>={requested_steps} eval record in {metrics_path}: {result}"
+            )
     return result
 
 
@@ -202,10 +276,13 @@ _BASE_DEFAULTS: dict[str, object] = {
     "ja_think_revision": "",
     "en_think_hf_id": "",
     "en_own_weight": 0.0,
+    "en_think_revision": "",
     "code_think_hf_id": "",
     "code_own_weight": 0.0,
+    "code_think_revision": "",
     "math_think_hf_id": "",
     "math_own_weight": 0.0,
+    "math_think_revision": "",
     "seed": 5001,
     "optimizer": "adamw",
     "optimizer_precision": "fp32_master",
@@ -330,7 +407,7 @@ def resolve_modal_config(
         if preset not in PHASE6_PRESETS:
             raise ValueError(f"Unknown preset {preset!r}; expected 'none' or one of {tuple(PHASE6_PRESETS)}")
         out.update(PHASE6_PRESETS[preset])
-    keys_to_apply = cfg.keys() if explicit_keys is None else explicit_keys
+    keys_to_apply = {k for k in cfg.keys() if k != "preset" and cfg[k] is not None} if explicit_keys is None else explicit_keys
     for k in keys_to_apply:
         if k != "preset" and k in cfg and cfg[k] is not None:
             out[k] = cfg[k]
@@ -343,6 +420,7 @@ def resolve_modal_config(
         int(out["val_samples"]),
         int(out["warmup_steps"]),
         float(out["max_wall_min"]),
+        explicit_keys=keys_to_apply,
     )
     if smoke and preset != "none" and not run_id.endswith("-smoke"):
         run_id = f"{run_id}-smoke"
@@ -379,10 +457,13 @@ def _execute_train(
     ja_think_revision: str = "",
     en_think_hf_id: str = "",
     en_own_weight: float = 0.0,
+    en_think_revision: str = "",
     code_think_hf_id: str = "",
     code_own_weight: float = 0.0,
+    code_think_revision: str = "",
     math_think_hf_id: str = "",
     math_own_weight: float = 0.0,
+    math_think_revision: str = "",
     seed: int = 5001,
     optimizer: str = "adamw",
     optimizer_precision: str = "fp32_master",
@@ -583,6 +664,12 @@ def _execute_train(
             "--data-mix", "v2",
             "--compile",
         ]
+        if en_think_revision:
+            cmd.extend(["--en-think-revision", en_think_revision])
+        if code_think_revision:
+            cmd.extend(["--code-think-revision", code_think_revision])
+        if math_think_revision:
+            cmd.extend(["--math-think-revision", math_think_revision])
         if causal_attn:
             cmd.append("--causal-attn")
         if enable_confidence_head:
@@ -665,13 +752,17 @@ def _execute_train(
             signal.signal(signal.SIGTERM, prev_sigterm)
         if rc != 0:
             raise RuntimeError(f"train_dfly2_online.py exited with code {rc}")
-        return _summarize_run_result(
+        summary = _summarize_run_result(
             out_dir=out_dir,
             run_id=run_id,
             requested_steps=steps,
             train_steps_observed=train_steps_observed,
             is_smoke=is_smoke,
+            require_conf_metrics=bool(enable_confidence_head and confidence_head_weight > 0.0),
         )
+        if is_smoke:
+            _verify_smoke_restore_subprocess(cmd, resume_ckpt)
+        return summary
     except BaseException:
         body_failed = True
         raise
@@ -714,21 +805,23 @@ def _resolve_params(
     val_samples: int,
     warmup_steps: int,
     max_wall_min: float,
+    explicit_keys: set[str] | None = None,
 ) -> tuple[str, int, int, int, int, int, float]:
+    exp = explicit_keys or set()
     if smoke:
-        if run_id == "dfly2-p5":
+        if "run_id" not in exp and run_id == "dfly2-p5":
             run_id = "dfly2-p5-smoke"
-        if steps == 1500:
+        if "steps" not in exp and steps == 1500:
             steps = 20
-        if eval_every == 100:
+        if "eval_every" not in exp and eval_every == 100:
             eval_every = 10
-        if save_every == 250:
+        if "save_every" not in exp and save_every == 250:
             save_every = 20
-        if val_samples == 32:
+        if "val_samples" not in exp and val_samples == 32:
             val_samples = 16
-        if warmup_steps == 80:
+        if "warmup_steps" not in exp and warmup_steps == 80:
             warmup_steps = 10
-        if max_wall_min < 0.0:
+        if "max_wall_min" not in exp and max_wall_min < 0.0:
             max_wall_min = 35.0
     elif max_wall_min < 0.0:
         max_wall_min = 330.0
@@ -785,10 +878,13 @@ def main(
     ja_think_revision: str | None = None,
     en_think_hf_id: str | None = None,
     en_own_weight: float | None = None,
+    en_think_revision: str | None = None,
     code_think_hf_id: str | None = None,
     code_own_weight: float | None = None,
+    code_think_revision: str | None = None,
     math_think_hf_id: str | None = None,
     math_own_weight: float | None = None,
+    math_think_revision: str | None = None,
     seed: int | None = None,
     optimizer: str | None = None,
     optimizer_precision: str | None = None,
@@ -845,10 +941,13 @@ def main(
         ja_think_revision=ja_think_revision,
         en_think_hf_id=en_think_hf_id,
         en_own_weight=en_own_weight,
+        en_think_revision=en_think_revision,
         code_think_hf_id=code_think_hf_id,
         code_own_weight=code_own_weight,
+        code_think_revision=code_think_revision,
         math_think_hf_id=math_think_hf_id,
         math_own_weight=math_own_weight,
+        math_think_revision=math_think_revision,
         seed=seed,
         optimizer=optimizer,
         optimizer_precision=optimizer_precision,
@@ -929,10 +1028,13 @@ if __name__ == "__main__":
     ap.add_argument("--ja-think-revision")
     ap.add_argument("--en-think-hf-id")
     ap.add_argument("--en-own-weight", type=float)
+    ap.add_argument("--en-think-revision")
     ap.add_argument("--code-think-hf-id")
     ap.add_argument("--code-own-weight", type=float)
+    ap.add_argument("--code-think-revision")
     ap.add_argument("--math-think-hf-id")
     ap.add_argument("--math-own-weight", type=float)
+    ap.add_argument("--math-think-revision")
     ap.add_argument("--seed", type=int)
     ap.add_argument("--optimizer", choices=["adamw", "muon"])
     ap.add_argument("--optimizer-precision", choices=["fp32_master", "bf16"])

@@ -1020,13 +1020,37 @@ def test_master_weight_state_dict_cpu_isolated_and_modal_final_commit_retries(tm
 
             return _FakeProc
 
-        # Case A: rc=0, _summarize_run_result succeeds -> final commit failure retries 3x and raises
+        # Case A: rc=0, _summarize_run_result + restore parity succeed -> final commit failure retries 3x and raises
         run_ok_dir = tmp_path / "vol" / "runs" / "smoke-commit-ok"
-        run_ok_dir.mkdir(parents=True, exist_ok=True)
+        (run_ok_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
+        (run_ok_dir / "best.safetensors").write_bytes(b"ok")
+        (run_ok_dir / "checkpoints" / "resume_state.pt").write_bytes(b"ok")
         (run_ok_dir / "manifest.json").write_text(
-            json.dumps({"summary": {"status": "done", "completed_step": 1, "best_step": 1, "best_tau": 2.5}}),
+            json.dumps(
+                {
+                    "summary": {
+                        "status": "done",
+                        "completed_step": 1,
+                        "successful_steps": 1,
+                        "skipped_steps": 0,
+                        "best_step": 1,
+                        "best_tau": 2.5,
+                    }
+                }
+            ),
             encoding="utf-8",
         )
+        (run_ok_dir / "metrics.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps({"phase": "eval", "step": 0, "mean_tau": 2.1, "ar_greedy_tau": 2.0, "val_anchors": 8}),
+                    json.dumps({"phase": "eval", "step": 1, "mean_tau": 2.5, "ar_greedy_tau": 2.4, "val_anchors": 8}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(mtp, "_verify_smoke_restore_subprocess", lambda *a, **kw: None)
         monkeypatch.setattr(mtp.subprocess, "Popen", _make_popen(0))
         with pytest.raises(RuntimeError, match="Final Modal Volume commit failed"):
             mtp._execute_train(run_id="smoke-commit-ok", steps=1, no_warm_start=True, is_smoke=True)

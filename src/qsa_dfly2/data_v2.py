@@ -331,10 +331,13 @@ def make_sources(ja_nothink_weight: float = 0.4,
                  ja_think_revision: str | None = None,
                  en_think_hf_id: str = "",
                  en_own_weight: float = 0.0,
+                 en_think_revision: str | None = None,
                  code_think_hf_id: str = "",
                  code_own_weight: float = 0.0,
+                 code_think_revision: str | None = None,
                  math_think_hf_id: str = "",
-                 math_own_weight: float = 0.0) -> dict[str, list[tuple[Source, float]]]:
+                 math_own_weight: float = 0.0,
+                 math_think_revision: str | None = None) -> dict[str, list[tuple[Source, float]]]:
     """Domain -> [(source, weight)] for the four trainer domains (math / code / en / ja)."""
     w_nt = max(0.0, min(1.0, float(ja_nothink_weight)))
     ja_hf_id = (ja_think_hf_id or DEFAULT_JA_THINK_HF_ID).strip() or DEFAULT_JA_THINK_HF_ID
@@ -388,13 +391,23 @@ def make_sources(ja_nothink_weight: float = 0.4,
     else:
         ja_sources = [(own_ja, round(1.0 - w_nt, 6)), (takenoko, round(w_nt, 6))]
 
-    def _blend_own(dom: str, hf_id: str, own_w: float, base: list[tuple[Source, float]]) -> list[tuple[Source, float]]:
+    def _blend_own(
+        dom: str,
+        hf_id: str,
+        own_w: float,
+        base: list[tuple[Source, float]],
+        revision: str | None = None,
+    ) -> list[tuple[Source, float]]:
         clean_id = (hf_id or "").strip()
         w_val = float(own_w)
         if not clean_id or w_val <= 0.0:
             return base
         src_name = f"{dom}_think"
-        own_src = Source(src_name, clean_id, src_name, "shard_*.jsonl", conv_own_think(src_name), (), key_fn=_id_key)
+        clean_rev = (revision or "").strip() or None
+        own_src = Source(
+            src_name, clean_id, src_name, "shard_*.jsonl", conv_own_think(src_name), (),
+            key_fn=_id_key, revision=clean_rev,
+        )
         w = min(1.0, w_val)
         if w >= 1.0:
             return [(own_src, 1.0)]
@@ -407,20 +420,23 @@ def make_sources(ja_nothink_weight: float = 0.4,
     en_base = [(dao("en"), 1.0), (mero("en"), 1.0), (jonas("en"), 0.5), (whittle("en"), 1.0), (ukisai, 0.7)]
     return {
         "ja": ja_sources,
-        "code": _blend_own("code", code_think_hf_id, code_own_weight, code_base),
-        "math": _blend_own("math", math_think_hf_id, math_own_weight, math_base),
-        "en": _blend_own("en", en_think_hf_id, en_own_weight, en_base),
+        "code": _blend_own("code", code_think_hf_id, code_own_weight, code_base, code_think_revision),
+        "math": _blend_own("math", math_think_hf_id, math_own_weight, math_base, math_think_revision),
+        "en": _blend_own("en", en_think_hf_id, en_own_weight, en_base, en_think_revision),
     }
 
 
 def domain_row_stream(dom_sources: list[tuple[Source, float]], tok, seq_len: int, buckets: tuple[int, ...],
                       gamma: int, seed: int, split: str, val_pct: float, local_dir: str | None = None,
-                      stats: dict | None = None) -> Iterator[tuple[list[int], list[bool], list[int]]]:
+                      stats: dict | None = None, stats_lock=None) -> Iterator[tuple[list[int], list[bool], list[int]]]:
     """Weighted interleave of a domain's sources, yielding doc-aligned rows."""
+    from contextlib import nullcontext
+
     rng = random.Random(seed)
     its = [iter_docs(s, tok, seed + 31 * i, split, val_pct, local_dir) for i, (s, _) in enumerate(dom_sources)]
     w = [float(x) for _, x in dom_sources]
     alive = list(range(len(its)))
+    lock_ctx = stats_lock if stats_lock is not None else nullcontext()
     while alive:
         i = rng.choices(alive, weights=[w[k] for k in alive])[0]
         try:
@@ -430,36 +446,49 @@ def domain_row_stream(dom_sources: list[tuple[Source, float]], tok, seq_len: int
             continue
         row = doc_to_row(doc, seq_len, buckets, gamma)
         if stats is not None:
-            st = stats.setdefault(doc.source, {"docs": 0, "rows": 0, "gen_tok": 0, "truncated": 0})
-            st["docs"] += 1
-            if len(doc.ids) > seq_len:
-                st["truncated"] += 1
-            if row is not None:
-                st["rows"] += 1
-                st["gen_tok"] += sum(row[1])
+            row_gen_tok = sum(row[1]) if row is not None else 0
+            is_trunc = len(doc.ids) > seq_len
+            with lock_ctx:
+                st = stats.setdefault(doc.source, {"docs": 0, "rows": 0, "gen_tok": 0, "truncated": 0})
+                st["docs"] += 1
+                if is_trunc:
+                    st["truncated"] += 1
+                if row is not None:
+                    st["rows"] += 1
+                    st["gen_tok"] += row_gen_tok
         if row is not None:
             yield row
 
 
 def build_domain_streams(tok, seq_len: int, gamma: int = 5, seed: int = 2026, split: str = "train",
                          val_pct: float = 1.0, buckets: tuple[int, ...] = DEFAULT_BUCKETS,
-                         local_dir: str | None = None, stats: dict | None = None,
+                         local_dir: str | None = None, stats: dict | None = None, stats_lock=None,
                          ja_nothink_weight: float = 0.4,
                          ja_think_hf_id: str = DEFAULT_JA_THINK_HF_ID,
                          ja_think_revision: str | None = None,
                          en_think_hf_id: str = "",
                          en_own_weight: float = 0.0,
+                         en_think_revision: str | None = None,
                          code_think_hf_id: str = "",
                          code_own_weight: float = 0.0,
+                         code_think_revision: str | None = None,
                          math_think_hf_id: str = "",
-                         math_own_weight: float = 0.0) -> dict[str, Iterator]:
+                         math_own_weight: float = 0.0,
+                         math_think_revision: str | None = None) -> dict[str, Iterator]:
     srcs = make_sources(ja_nothink_weight=ja_nothink_weight, ja_think_hf_id=ja_think_hf_id,
                         ja_think_revision=ja_think_revision,
                         en_think_hf_id=en_think_hf_id, en_own_weight=en_own_weight,
+                        en_think_revision=en_think_revision,
                         code_think_hf_id=code_think_hf_id, code_own_weight=code_own_weight,
-                        math_think_hf_id=math_think_hf_id, math_own_weight=math_own_weight)
-    return {dom: domain_row_stream(lst, tok, seq_len, buckets, gamma, seed + 101 * k, split, val_pct, local_dir, stats)
-            for k, (dom, lst) in enumerate(srcs.items())}
+                        code_think_revision=code_think_revision,
+                        math_think_hf_id=math_think_hf_id, math_own_weight=math_own_weight,
+                        math_think_revision=math_think_revision)
+    return {
+        dom: domain_row_stream(
+            lst, tok, seq_len, buckets, gamma, seed + 101 * k, split, val_pct, local_dir, stats, stats_lock=stats_lock
+        )
+        for k, (dom, lst) in enumerate(srcs.items())
+    }
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -512,6 +541,9 @@ def sample_anchors(pool, anchors_per_seq: int, anchor_batch: int, generator=None
     early_mask = turn_offsets < int(early_window)
     early_pool = pool[early_mask]
     late_pool = pool[~early_mask]
+    # Treat early_boost as a minimum floor so short/low-effort/NoThink traces are never downsampled below uniform.
+    if early_pool.numel() == 0 or (int(early_pool.numel()) / n) >= boost:
+        return pool[torch.randperm(n, generator=generator)[:k]]
     n_early = min(int(early_pool.numel()), int(round(k * boost)))
     n_late = min(int(late_pool.numel()), k - n_early)
     if n_early + n_late < k:

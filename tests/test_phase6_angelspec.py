@@ -738,6 +738,22 @@ def test_gen_domain_think_helpers_and_gates(monkeypatch) -> None:
     warns = gv.validate_manifest_gates(bad_manifest, weights)
     assert len(warns) >= 4
 
+    skewed_filtered_manifest = {
+        "mode": "think",
+        "total_stop_this_run": 80,
+        "total_trunc_this_run": 20,
+        "total_exact_loop_this_run": 0,
+        "total_soft_loop_this_run": 0,
+        "n_over_8192_this_run": 10,
+        "effort_counts": {"low": 20, "medium": 30, "high": 30, "xhigh": 20},
+        "effort_stop_counts": {"low": 25, "medium": 25, "high": 25, "xhigh": 5},
+    }
+    stop_warns = gv.validate_manifest_gates(skewed_filtered_manifest, weights)
+    assert any("xhigh" in w for w in stop_warns)
+
+    with pytest.raises(FileNotFoundError, match="Decontamination"):
+        gv.load_decontam_texts(Path("/tmp/definitely_missing_decontam_file_phase6.jsonl"))
+
 
 def test_modal_explicit_zero_override_and_strict_smoke_summary(tmp_path: Path, monkeypatch) -> None:
     import json
@@ -773,13 +789,14 @@ def test_modal_explicit_zero_override_and_strict_smoke_summary(tmp_path: Path, m
     try:
         mtp = importlib.import_module("modal_train_phase5")
         ov = mtp.resolve_modal_config(
-            {"preset": "phase6-compat", "lr": 8e-5, "early_anchor_boost": 0.0, "causal_attn": False},
+            {"preset": "phase6-compat", "lr": 8e-5, "early_anchor_boost": 0.0, "causal_attn": False, "warmup_steps": 80},
             smoke=True,
-            explicit_keys={"lr", "early_anchor_boost", "causal_attn"},
+            explicit_keys={"lr", "early_anchor_boost", "causal_attn", "warmup_steps"},
         )
         assert ov["lr"] == pytest.approx(8e-5)
         assert ov["early_anchor_boost"] == pytest.approx(0.0)
         assert ov["causal_attn"] is False
+        assert ov["warmup_steps"] == 80
 
         ov_angel = mtp.resolve_modal_config(
             {"preset": "phase6-angelspec", "causal_attn": False},
@@ -792,6 +809,29 @@ def test_modal_explicit_zero_override_and_strict_smoke_summary(tmp_path: Path, m
         (run_dir / "checkpoints").mkdir(parents=True)
         (run_dir / "best.safetensors").write_bytes(b"ok")
         (run_dir / "checkpoints" / "resume_state.pt").write_bytes(b"ok")
+        eval_rows = [
+            {
+                "phase": "eval",
+                "step": 0,
+                "mean_tau": 2.0,
+                "ar_greedy_tau": 1.9,
+                "val_anchors": 64,
+                "ar_conf_mae": 0.15,
+                "ar_conf_brier": 0.04,
+                "ar_conf_valid_cnt": 100,
+            },
+            {
+                "phase": "eval",
+                "step": 20,
+                "mean_tau": 2.5,
+                "ar_greedy_tau": 2.4,
+                "val_anchors": 64,
+                "ar_conf_mae": 0.10,
+                "ar_conf_brier": 0.02,
+                "ar_conf_valid_cnt": 100,
+            },
+        ]
+        (run_dir / "metrics.jsonl").write_text("\n".join(json.dumps(r) for r in eval_rows) + "\n", encoding="utf-8")
         manifest = {
             "summary": {
                 "status": "done",
@@ -803,7 +843,7 @@ def test_modal_explicit_zero_override_and_strict_smoke_summary(tmp_path: Path, m
             }
         }
         (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-        res = mtp._summarize_run_result(run_dir, "r-ok", 20, 20, is_smoke=True)
+        res = mtp._summarize_run_result(run_dir, "r-ok", 20, 20, is_smoke=True, require_conf_metrics=True)
         assert res["skipped_steps"] == 0 and res["successful_steps"] == 20
 
         (run_dir / "manifest.json").write_text(
@@ -825,14 +865,261 @@ def test_modal_explicit_zero_override_and_strict_smoke_summary(tmp_path: Path, m
         with pytest.raises(RuntimeError, match="resume_state.pt"):
             mtp._summarize_run_result(run_dir, "r-noresume", 20, 20, is_smoke=True)
 
-        legacy_dir = tmp_path / "smoke_legacy_stub"
-        legacy_dir.mkdir(parents=True)
-        (legacy_dir / "manifest.json").write_text(
+        incomplete_dir = tmp_path / "smoke_missing_counters"
+        incomplete_dir.mkdir(parents=True)
+        (incomplete_dir / "manifest.json").write_text(
             json.dumps({"summary": {"status": "done", "completed_step": 2, "best_step": 2, "best_tau": 2.0}}),
             encoding="utf-8",
         )
-        res_legacy = mtp._summarize_run_result(legacy_dir, "r-legacy", 2, 2, is_smoke=True)
-        assert res_legacy["completed_step"] == 2
+        with pytest.raises(RuntimeError, match="skipped_steps"):
+            mtp._summarize_run_result(incomplete_dir, "r-missing", 2, 2, is_smoke=True)
     finally:
         sys.modules.pop("modal_train_phase5", None)
+
+
+def test_data_v2_n1_floor_n2_snapshot_lock_and_b3_revisions(monkeypatch) -> None:
+    import threading
+    import torch
+    import qsa_dfly2.data_v2 as dv
+
+    # N1: short trace (1,400 tokens) should NOT downsample early window below uniform ~0.183
+    short_pool = torch.arange(0, 1400, dtype=torch.long)
+    early_fracs = []
+    for seed in range(20):
+        gen = torch.Generator().manual_seed(1000 + seed)
+        picked = dv.sample_anchors(short_pool, anchors_per_seq=1024, anchor_batch=128, generator=gen, early_boost=0.10, early_window=256)
+        assert picked.numel() == 1024
+        early_fracs.append(float((picked < 256).float().mean().item()))
+    assert sum(early_fracs) / len(early_fracs) > 0.15
+
+    # Long trace (6,000 tokens): boosts from ~0.043 uniform up to ~0.10 floor
+    long_pool = torch.arange(0, 6000, dtype=torch.long)
+    gen_l = torch.Generator().manual_seed(42)
+    picked_l = dv.sample_anchors(long_pool, anchors_per_seq=1024, anchor_batch=128, generator=gen_l, early_boost=0.10, early_window=256)
+    assert float((picked_l < 256).float().mean().item()) == pytest.approx(0.10, abs=0.01)
+
+    # B3: revision propagation for own en/code/math corpora
+    srcs = dv.make_sources(
+        en_think_hf_id="user/en", en_own_weight=0.5, en_think_revision="rev_en",
+        code_think_hf_id="user/code", code_own_weight=0.5, code_think_revision="rev_code",
+        math_think_hf_id="user/math", math_own_weight=0.5, math_think_revision="rev_math",
+    )
+    assert srcs["en"][0][0].revision == "rev_en"
+    assert srcs["code"][0][0].revision == "rev_code"
+    assert srcs["math"][0][0].revision == "rev_math"
+
+    # N2: thread-safe stats snapshot under concurrent mutation
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    monkeypatch.syspath_prepend(scripts_dir)
+    import train_dfly2_online as tdo
+
+    dummy = tdo.StratifiedTokenStream.__new__(tdo.StratifiedTokenStream)
+    dummy.stats = {}
+    dummy.stats_lock = threading.Lock()
+    stop_ev = threading.Event()
+    errors: list[Exception] = []
+
+    def _mutator():
+        try:
+            for i in range(400):
+                with dummy.stats_lock:
+                    st = dummy.stats.setdefault(f"src_{i % 50}", {"docs": 0, "rows": 0, "truncated": 0})
+                    st["docs"] += 1
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            stop_ev.set()
+
+    th = threading.Thread(target=_mutator)
+    th.start()
+    while not stop_ev.is_set():
+        snap = dummy.snapshot_stats()
+        assert isinstance(snap, dict)
+    th.join()
+    assert not errors
+
+
+def test_optim_populated_adam_rejection_and_fresh_subprocess_restore_parity(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+    import sys
+    import torch
+    from qsa_dfly2.model import DFly2Config, DFly2Drafter
+    from qsa_dfly2.optim import MasterWeightMuonAdamW
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    monkeypatch.syspath_prepend(scripts_dir)
+    import train_dfly2_online as tdo
+
+    cfg = DFly2Config(
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        rope_dim=4,
+        paired_layers=(3,),
+        gamma=4,
+        enable_confidence_head=True,
+    )
+    torch.manual_seed(77)
+    m_ref = DFly2Drafter(cfg).to(dtype=torch.bfloat16)
+    opt_ref = MasterWeightMuonAdamW(m_ref, lr=1e-3, betas=(0.9, 0.95), muon_weight_decay=0.1, weight_decay=0.01)
+
+    def _assign_det_grads(model: torch.nn.Module) -> None:
+        for p in model.parameters():
+            if p.requires_grad:
+                p.grad = torch.full_like(p.data, 1e-3)
+
+    # Step 1 (populate Muon buffers + AdamW exp_avg / exp_avg_sq)
+    lr1 = tdo.compute_step_lr(1e-3, 1, warmup_steps=2, total_steps=4)
+    opt_ref.set_lr(lr1)
+    _assign_det_grads(m_ref)
+    _, stepped1 = tdo.clip_and_step_optimizer(opt_ref, m_ref, torch.tensor(1.0), max_norm=1.0)
+    assert stepped1 is True
+
+    fp_dict = {
+        "data_mix": "v2", "loss_mode": "exact", "dpace_target": "overlap", "teacher_top_k": 0, "teacher_top_p": 1.0,
+        "ja_nothink_weight": 0.25, "ja_think_hf_id": "higa2515/ja-think-qwen38-27b", "ja_think_revision": "",
+        "en_think_hf_id": "", "en_own_weight": 0.0, "en_think_revision": "",
+        "code_think_hf_id": "", "code_own_weight": 0.0, "code_think_revision": "",
+        "math_think_hf_id": "", "math_own_weight": 0.0, "math_think_revision": "",
+        "optimizer_precision": "fp32_master", "seed": 2026, "select_metric": "ar_greedy_tau",
+        "reinit_mtp_fusion": False, "seq_len": 8192, "val_pct": 1.0, "steps": 4, "weight_decay": 0.01,
+        "lr": 1e-3, "warmup_steps": 2, "paired_layers": "3", "gamma": 4, "mtp_fusion_mode": "slot0",
+        "causal_attn": False, "enable_confidence_head": True, "no_confidence_detach": False,
+        "confidence_semantics": "conditional", "confidence_head_weight": 1.0, "confidence_target": "overlap",
+        "ar_conf_rollout": True, "ar_conf_max_chunks": 1, "optimizer": "muon",
+        "muon_weight_decay": 0.1, "muon_momentum": 0.95, "muon_ns_steps": 5, "adam_beta2": 0.95,
+        "new_module_lr_scale": 1.0, "argmax_ce_weight": 0.0, "e2e_tv_weight": 0.0,
+        "early_anchor_boost": 0.0, "early_anchor_window": 256,
+    }
+    ckpt_path = tmp_path / "resume_step1.pt"
+    opt_sd = opt_ref.state_dict()
+    torch.save(
+        {
+            "model": {k: v.detach().cpu() for k, v in m_ref.state_dict().items()},
+            "optimizer": opt_sd,
+            "step": 1,
+            "config_fingerprint": fp_dict,
+        },
+        ckpt_path,
+    )
+
+    # Clearing only inner_optimizer["state"] on a trained checkpoint MUST fail by default
+    bad_opt = MasterWeightMuonAdamW(DFly2Drafter(cfg).to(dtype=torch.bfloat16), lr=1e-3, betas=(0.9, 0.95))
+    corrupted_sd = {**opt_sd, "inner_optimizer": {**opt_sd["inner_optimizer"], "state": {}}}
+    with pytest.raises(ValueError, match="missing populated AdamW moment state"):
+        bad_opt.load_state_dict(corrupted_sd)
+
+    # Uninterrupted step 2 reference
+    lr2 = tdo.compute_step_lr(1e-3, 2, warmup_steps=2, total_steps=4)
+    opt_ref.set_lr(lr2)
+    _assign_det_grads(m_ref)
+    _, stepped2 = tdo.clip_and_step_optimizer(opt_ref, m_ref, torch.tensor(1.0), max_norm=1.0)
+    assert stepped2 is True
+    ref_step2_path = tmp_path / "ref_step2.pt"
+    torch.save({"model": m_ref.state_dict(), "optimizer": opt_ref.state_dict(), "lr": lr2}, ref_step2_path)
+
+    # Fresh subprocess CLI --verify-resume-parity + step-2 tensor parity check
+    repo_root = Path(__file__).resolve().parents[1]
+    res_cli = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts" / "train_dfly2_online.py"),
+            "--verify-resume-parity", str(ckpt_path),
+            "--loss-mode", "exact",
+            "--paired-layers", "3",
+            "--gamma", "4",
+            "--enable-confidence-head",
+            "--confidence-head-weight", "1.0",
+            "--ar-conf-rollout",
+            "--optimizer", "muon",
+            "--lr", "0.001",
+            "--warmup-steps", "2",
+            "--steps", "4",
+            "--weight-decay", "0.01",
+            "--muon-weight-decay", "0.1",
+            "--adam-beta2", "0.95",
+            "--select-metric", "ar_greedy_tau",
+            "--ja-nothink-weight", "0.25",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert '"status": "ok"' in res_cli.stdout
+    assert '"next_step": 2' in res_cli.stdout
+
+    # Also verify restored model, FP32 masters, Muon bufs, and Adam moments match uninterrupted step 2 identically
+    out_step2_path = tmp_path / "restored_step2.pt"
+    code = f"""
+import sys, torch
+sys.path.insert(0, {str(repo_root / "src")!r})
+sys.path.insert(0, {str(repo_root / "scripts")!r})
+from qsa_dfly2.model import DFly2Config, DFly2Drafter
+from qsa_dfly2.optim import MasterWeightMuonAdamW
+import train_dfly2_online as tdo
+state = torch.load({str(ckpt_path)!r}, map_location="cpu", weights_only=False)
+cfg = DFly2Config(hidden_size=16, intermediate_size=32, num_attention_heads=2, num_key_value_heads=1,
+                  head_dim=8, rope_dim=4, paired_layers=(3,), gamma=4, enable_confidence_head=True)
+m = DFly2Drafter(cfg).to(dtype=torch.bfloat16)
+m.load_state_dict(state["model"])
+opt = MasterWeightMuonAdamW(m, lr=1e-3, betas=(0.9, 0.95), muon_weight_decay=0.1, weight_decay=0.01)
+opt.load_state_dict(state["optimizer"])
+lr2 = tdo.compute_step_lr(1e-3, int(state["step"]) + 1, warmup_steps=2, total_steps=4)
+opt.set_lr(lr2)
+for p in m.parameters():
+    if p.requires_grad:
+        p.grad = torch.full_like(p.data, 1e-3)
+tdo.clip_and_step_optimizer(opt, m, torch.tensor(1.0), max_norm=1.0)
+torch.save({{"model": m.state_dict(), "optimizer": opt.state_dict(), "lr": lr2}}, {str(out_step2_path)!r})
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+    ref = torch.load(ref_step2_path, map_location="cpu", weights_only=False)
+    got = torch.load(out_step2_path, map_location="cpu", weights_only=False)
+    assert got["lr"] == pytest.approx(ref["lr"])
+    for k in ref["model"]:
+        assert torch.equal(got["model"][k], ref["model"][k]), f"model mismatch on {k}"
+    for a, b in zip(got["optimizer"]["master_weights"], ref["optimizer"]["master_weights"]):
+        assert torch.equal(a, b)
+    for k in ref["optimizer"]["muon_bufs"]:
+        assert torch.equal(got["optimizer"]["muon_bufs"][k], ref["optimizer"]["muon_bufs"][k])
+    for pid, r_ent in ref["optimizer"]["inner_optimizer"]["state"].items():
+        g_ent = got["optimizer"]["inner_optimizer"]["state"][pid]
+        assert torch.equal(g_ent["exp_avg"], r_ent["exp_avg"])
+        assert torch.equal(g_ent["exp_avg_sq"], r_ent["exp_avg_sq"])
+
+
+def test_loss_stats_breakdown_and_corr_layer_upper_clamp() -> None:
+    import torch
+    from qsa_dfly2.fast_ops import fast_chunked_lk_dpace_loss
+    from qsa_dfly2.model import DFly2Config
+
+    cfg = DFly2Config(paired_layers=(51, 55, 59), context_corr_layer_idx=99)
+    assert cfg.context_corr_layer_idx == 2
+    assert cfg.checkpoint_metadata()["context_corr_layer_idx"] == "2"
+
+    dh = torch.randn(8, 4, 16, requires_grad=True)
+    th = torch.randn(8, 4, 16)
+    hw = torch.randn(32, 16)
+    tids = torch.randint(0, 32, (8, 4))
+    conf_logits = torch.randn(8, 4, requires_grad=True)
+    stats: dict[str, float] = {}
+    loss = fast_chunked_lk_dpace_loss(
+        dh,
+        th,
+        hw,
+        target_ids=tids,
+        chunk_blocks=4,
+        loss_mode="exact",
+        argmax_ce_weight=0.1,
+        e2e_tv_weight=0.5,
+        confidence_logits=conf_logits,
+        confidence_head_weight=0.2,
+        loss_stats=stats,
+    )
+    total_parts = stats["lk_tv"] + stats["argmax_ce"] + stats["e2e_tv"] + stats["conf_bce"]
+    assert stats["lk_tv"] > 0.0 and stats["argmax_ce"] > 0.0 and stats["e2e_tv"] > 0.0 and stats["conf_bce"] > 0.0
+    assert total_parts == pytest.approx(float(loss.detach().item()), abs=1e-5)
+
 

@@ -140,6 +140,7 @@ def _lk_dpace_from_logits_lean(
     teacher_top_p: float = 1.0,
     e2e_tv_weight: float = 0.0,
     return_accept_targets: bool = False,
+    loss_stats: dict[str, float] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact full-vocab DFly2 Eq. (12) LK + D-PACE + optional E2E-TV loss."""
     if teacher_temp <= 0.0:
@@ -176,8 +177,7 @@ def _lk_dpace_from_logits_lean(
 
     with torch.no_grad():
         t_argmax = t_logits.argmax(dim=-1)
-    if argmax_ce_weight > 0.0:
-        slot_loss = slot_loss - argmax_ce_weight * log_q.gather(-1, t_argmax.unsqueeze(-1)).squeeze(-1)
+    ce_slot = -float(argmax_ce_weight) * log_q.gather(-1, t_argmax.unsqueeze(-1)).squeeze(-1) if argmax_ce_weight > 0.0 else None
 
     ref = _dpace_reference(dpace_target, target_ids, t_argmax)
     if ref is not None:
@@ -187,11 +187,24 @@ def _lk_dpace_from_logits_lean(
         dpace_p = accept
 
     w = dpace_position_weights(dpace_p, alpha=dpace_alpha)
-    loss = (w * slot_loss).sum(dim=-1).mean()
+    lk_tv_term = (w * slot_loss).sum(dim=-1).mean()
+    loss = lk_tv_term
+    ce_val = 0.0
+    if ce_slot is not None:
+        ce_term = (w * ce_slot).sum(dim=-1).mean()
+        loss = loss + ce_term
+        ce_val = float(ce_term.detach().item())
+    e2e_val = 0.0
     if e2e_tv_weight > 0.0:
         prefix_prod = torch.cumprod(overlap.clamp(1e-7, 1.0), dim=-1)
         e2e_tv = 1.0 - prefix_prod.sum(dim=-1).mean() / max(1, overlap.shape[-1])
-        loss = loss + float(e2e_tv_weight) * e2e_tv
+        e2e_term = float(e2e_tv_weight) * e2e_tv
+        loss = loss + e2e_term
+        e2e_val = float(e2e_term.detach().item())
+    if loss_stats is not None:
+        loss_stats["lk_tv"] = float(lk_tv_term.detach().item())
+        loss_stats["argmax_ce"] = ce_val
+        loss_stats["e2e_tv"] = e2e_val
     if return_accept_targets:
         greedy_hit = (d_logits.detach().argmax(dim=-1) == t_argmax).float()
         return loss, accept, greedy_hit
@@ -211,6 +224,7 @@ def _topk_dpace_from_logits(
     teacher_top_p: float = 1.0,
     e2e_tv_weight: float = 0.0,
     return_accept_targets: bool = False,
+    loss_stats: dict[str, float] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Tail-aware Top-K Teacher LK + D-PACE + optional E2E-TV loss.
 
@@ -272,8 +286,7 @@ def _topk_dpace_from_logits(
     slot_loss = kl_w * kl + (1.0 - kl_w) * tv
 
     t_argmax = t_idx[..., 0]  # topk is sorted: column 0 is the teacher argmax
-    if argmax_ce_weight > 0.0:
-        slot_loss = slot_loss - argmax_ce_weight * log_q_k[..., 0]
+    ce_slot = -float(argmax_ce_weight) * log_q_k[..., 0] if argmax_ce_weight > 0.0 else None
 
     ref = _dpace_reference(dpace_target, target_ids, t_argmax)
     if ref is not None:
@@ -283,11 +296,24 @@ def _topk_dpace_from_logits(
         dpace_p = accept
 
     w = dpace_position_weights(dpace_p, alpha=dpace_alpha)
-    loss = (w * slot_loss).sum(dim=-1).mean()
+    lk_tv_term = (w * slot_loss).sum(dim=-1).mean()
+    loss = lk_tv_term
+    ce_val = 0.0
+    if ce_slot is not None:
+        ce_term = (w * ce_slot).sum(dim=-1).mean()
+        loss = loss + ce_term
+        ce_val = float(ce_term.detach().item())
+    e2e_val = 0.0
     if e2e_tv_weight > 0.0:
         prefix_prod = torch.cumprod(overlap.clamp(1e-7, 1.0), dim=-1)
         e2e_tv = 1.0 - prefix_prod.sum(dim=-1).mean() / max(1, overlap.shape[-1])
-        loss = loss + float(e2e_tv_weight) * e2e_tv
+        e2e_term = float(e2e_tv_weight) * e2e_tv
+        loss = loss + e2e_term
+        e2e_val = float(e2e_term.detach().item())
+    if loss_stats is not None:
+        loss_stats["lk_tv"] = float(lk_tv_term.detach().item())
+        loss_stats["argmax_ce"] = ce_val
+        loss_stats["e2e_tv"] = e2e_val
     if return_accept_targets:
         greedy_hit = (d_f32.detach().argmax(dim=-1) == t_argmax).float()
         return loss, accept, greedy_hit
@@ -313,6 +339,7 @@ def fast_chunked_lk_dpace_loss(
     confidence_logits: torch.Tensor | None = None,
     confidence_head_weight: float = 0.0,
     confidence_target: str = "overlap",
+    loss_stats: dict[str, float] | None = None,
 ) -> torch.Tensor:
     """High-throughput chunked LK + D-PACE + optional E2E-TV + Confidence BCE loss."""
     if confidence_target not in ("overlap", "greedy"):
@@ -320,6 +347,9 @@ def fast_chunked_lk_dpace_loss(
     want_conf = confidence_logits is not None and confidence_head_weight > 0.0
     n_blocks = draft_hidden.shape[0]
     total_loss = draft_hidden.new_zeros((), dtype=torch.float32)
+    if loss_stats is not None:
+        for k in ("lk_tv", "argmax_ce", "e2e_tv", "conf_bce"):
+            loss_stats.setdefault(k, 0.0)
     for start in range(0, n_blocks, chunk_blocks):
         end = min(n_blocks, start + chunk_blocks)
         dh = draft_hidden[start:end]
@@ -337,6 +367,7 @@ def fast_chunked_lk_dpace_loss(
         t_ids = None if target_ids is None else target_ids[start:end]
 
         fn = _topk_dpace_from_logits if loss_mode == "topk" else _lk_dpace_from_logits_lean
+        sub_stats: dict[str, float] | None = {} if loss_stats is not None else None
         kwargs = dict(
             target_ids=t_ids,
             dpace_alpha=dpace_alpha,
@@ -347,10 +378,12 @@ def fast_chunked_lk_dpace_loss(
             teacher_top_p=teacher_top_p,
             e2e_tv_weight=e2e_tv_weight,
             return_accept_targets=want_conf,
+            loss_stats=sub_stats,
         )
         if loss_mode == "topk":
             kwargs["topk"] = topk
         res = fn(d_logits, t_logits, **kwargs)
+        chunk_w = (end - start) / n_blocks
         if want_conf:
             chunk_loss, overlap_det, greedy_det = res
             conf_tgt = overlap_det if confidence_target == "overlap" else greedy_det
@@ -359,10 +392,17 @@ def fast_chunked_lk_dpace_loss(
                 conf_tgt,
                 reduction="mean",
             )
-            chunk_loss = chunk_loss + float(confidence_head_weight) * conf_loss
+            conf_term = float(confidence_head_weight) * conf_loss
+            chunk_loss = chunk_loss + conf_term
+            if loss_stats is not None:
+                loss_stats["conf_bce"] += float(conf_term.detach().item()) * chunk_w
         else:
             chunk_loss = res
-        total_loss = total_loss + chunk_loss * ((end - start) / n_blocks)
+        if loss_stats is not None and sub_stats is not None:
+            loss_stats["lk_tv"] += sub_stats.get("lk_tv", 0.0) * chunk_w
+            loss_stats["argmax_ce"] += sub_stats.get("argmax_ce", 0.0) * chunk_w
+            loss_stats["e2e_tv"] += sub_stats.get("e2e_tv", 0.0) * chunk_w
+        total_loss = total_loss + chunk_loss * chunk_w
     return total_loss
 
 

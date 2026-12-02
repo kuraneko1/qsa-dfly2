@@ -47,7 +47,7 @@ class DFly2Config:
     def __post_init__(self) -> None:
         if not self.paired_layers:
             raise ValueError("paired_layers must contain at least one layer index")
-        if self.context_corr_layer_idx < 0:
+        if self.context_corr_layer_idx < 0 or self.context_corr_layer_idx >= len(self.paired_layers):
             self.context_corr_layer_idx = len(self.paired_layers) - 1
         if self.mtp_fusion_mode not in ("slot0", "slot1", "broadcast"):
             raise ValueError(
@@ -63,6 +63,18 @@ class DFly2Config:
     @property
     def num_layers(self) -> int:
         return len(self.paired_layers)
+
+    def checkpoint_metadata(self) -> dict[str, str]:
+        """Build safetensors string metadata describing topology and training semantics."""
+        return {
+            "paired_layers": ",".join(str(x) for x in self.paired_layers),
+            "gamma": str(self.gamma),
+            "context_corr_layer_idx": str(self.context_corr_layer_idx),
+            "mtp_fusion_mode": self.mtp_fusion_mode,
+            "causal_attn": "true" if self.causal_attn else "false",
+            "enable_confidence_head": "true" if self.enable_confidence_head else "false",
+            "confidence_semantics": self.confidence_semantics,
+        }
 
 
 class ZeroCenteredRMSNorm(nn.Module):

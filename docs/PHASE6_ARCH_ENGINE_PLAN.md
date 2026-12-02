@@ -9,7 +9,7 @@
 
 ## 1. Executive Summary & AngelSpec Gap Diagnosis
 
-Evaluating Phase 5 (`runs/dfly2-p5/best.safetensors` & Z170 `eval_gpu1.log`) against `Tencent/AngelSpec` exposes why DFly2's current Z170 acceptance (`tau=2.796`, `47.73 tok/s`) trails AngelSpec-class drafters (`Hy4 flash` 5 layers: Long `3.63 / 3.46`, Agentic `4.11 / 3.88`, ALB `5.41 / 5.22`, CodeSpan 64K `4.12 / 4.03`; `GLM-5.3`: Long `3.85 / 3.36`, Agentic `4.03 / 3.68`, ALB `5.49 / 4.77`; `DS-V4.1`: Long `3.74 / 3.32`, Agentic `4.06 / 3.75`):
+Evaluating Phase 5 (`runs/dfly2-p5/best.safetensors` & Z170 `eval_gpu1.log`) against `Tencent/AngelSpec` (`https://github.com/Tencent/AngelSpec` README reference tables: `Hy4 flash` 5 layers: Long `3.63 / 3.46`, Agentic `4.11 / 3.88`, ALB `5.41 / 5.22`, CodeSpan 64K `4.12 / 4.03`; `GLM-5.3`: Long `3.85 / 3.36`, Agentic `4.03 / 3.68`, ALB `5.49 / 4.77`; `DS-V4.1`: Long `3.74 / 3.32`, Agentic `4.06 / 3.75`) exposes why DFly2's current Z170 acceptance (`tau=2.796`, `47.73 tok/s`) trails AngelSpec-class drafters:
 
 1. **Starved / Near-Dead Gates in Phase 5 (`runs/dfly2-p5/best.safetensors`, 51 tensors, 1405.4M params)**:
    - `inj_gate`: `rms=0.01394`, `mean=+0.00010` (learned signed per-channel pattern compressed by Adam step-size limits)
@@ -49,8 +49,8 @@ Extends `DFly2Config` and `DFly2Drafter` (starting from clean target-copied init
 > [!IMPORTANT]
 > **Parity Contract & Isolation**: Python checkpoints export explicit `.safetensors` `__metadata__` (`paired_layers`, `gamma`, `context_corr_layer_idx`, `mtp_fusion_mode`, `causal_attn`, `enable_confidence_head`, `confidence_semantics`). Keep gates (`inj_gate`, `inj_mask_gate`, `block_gate_bias`) and `confidence_head.proj` **unquantized (FP32/FP16)**. Execute `confidence_head` on pre-`out_norm` slot hidden states *before* `lm_head` GEMV so early stops save the vocabulary projection. Require Python↔C++ golden-tensor parity (including short `<2048` masked contexts and `causal_attn`) and EOS-guarded P5 re-baselining on `CUDA_VISIBLE_DEVICES=1` before promoting 5-layer Track B weights.
 
-### 3.1 Breakeven Note (`docs/PHASE6_ARCH_ENGINE_PLAN.md` §3.2)
-Moving from 3L/`gamma=5` (`1.41B`) to 5L/`gamma=6` (`2.15B`) raises both draft cost (~`+53%` weights plus step-6 projection) and verification logits/commit cost; break-even requires measured Stage 6B/6C `ar_greedy_tau` gain to clear real GPU 1 `T_draft` + `T_verify` measurements (not assuming constant `T_verify`).
+### 3.1 Verification & Latency Breakeven Contract
+Moving from 3L/`gamma=5` (`1.41B`) to 5L/`gamma=6` (`2.15B`) raises both draft cost (~`+53%` weights plus step-6 projection) and verification logits/commit cost. Measured Z170 GPU 1 target-verify latency (`--bench-tg 999`) confirms `T=6: 60.8ms QSA / 61.9ms MLA`, `T=7 (gamma=6): 69.9ms QSA / 71.1ms MLA`, and `T=8 (gamma=7): 82.5ms QSA / 83.7ms MLA`, making `gamma=6` (`T=7`) the measured latency sweet spot before promoting Stage 6B/6C `ar_greedy_tau` gains. Also align `dfly2_drafter.cuh` with exported `confidence_semantics` (`"conditional"` vs `"cumulative"`) and run PyTorch↔C++ numerical parity for `causal_attn` before shipping Track B checkpoints.
 
 ---
 
