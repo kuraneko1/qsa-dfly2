@@ -1156,3 +1156,38 @@ def test_user_prompt_hash_effort_inference_and_stream_exclusion(monkeypatch):
         assert stream.stats.get("_val_leak_skipped", 0) == 1
     finally:
         stream.close()
+
+
+def test_iter_docs_retries_transient_errors_without_disabling(monkeypatch):
+    tok = CharTok()
+    sleeps: list[float] = []
+    monkeypatch.setattr(dv.time, "sleep", lambda s: sleeps.append(float(s)))
+
+    good_row = {
+        "id": next(f"row-{i}" for i in range(1000) if not dv.is_heldout(f"row-{i}", 1.0)),
+        "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+    }
+
+    def _flaky_rows(src, seed, epoch, local_dir):
+        if epoch < 3:
+            raise ConnectionError(f"hf hiccup {epoch}")
+        return iter([good_row])
+
+    monkeypatch.setattr(dv, "_rows_once", _flaky_rows)
+    src = dv.Source("takenoko", "unused", "takenoko", "*.jsonl", dv.conv_takenoko, (),
+                    key_fn=lambda r: str(r["id"]))
+    docs = list(dv.iter_docs(src, tok, seed=0, split="train", val_pct=1.0, max_epochs=4))
+    assert len(docs) == 1
+    assert sleeps == [2.0, 4.0, 8.0]
+
+    # Empty split without exceptions still disables after epoch 1
+    epochs_seen: list[int] = []
+
+    def _empty_rows(src, seed, epoch, local_dir):
+        epochs_seen.append(epoch)
+        return iter([])
+
+    monkeypatch.setattr(dv, "_rows_once", _empty_rows)
+    empty_docs = list(dv.iter_docs(src, tok, seed=0, split="train", val_pct=1.0, max_epochs=5))
+    assert empty_docs == []
+    assert epochs_seen == [0, 1]

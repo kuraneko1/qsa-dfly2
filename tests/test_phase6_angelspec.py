@@ -986,7 +986,7 @@ def test_optim_populated_adam_rejection_and_fresh_subprocess_restore_parity(tmp_
         "optimizer_precision": "fp32_master", "seed": 2026, "select_metric": "ar_greedy_tau",
         "reinit_mtp_fusion": False, "seq_len": 8192, "val_pct": 1.0, "steps": 4, "weight_decay": 0.01,
         "lr": 1e-3, "warmup_steps": 2, "paired_layers": "3", "gamma": 4, "mtp_fusion_mode": "slot0",
-        "causal_attn": False, "enable_confidence_head": True, "no_confidence_detach": False,
+        "causal_attn": False, "enable_confidence_head": True, "confidence_input_norm": "l2", "no_confidence_detach": False,
         "confidence_semantics": "conditional", "confidence_head_weight": 1.0, "confidence_target": "overlap",
         "ar_conf_rollout": True, "ar_conf_max_chunks": 1, "optimizer": "muon",
         "muon_weight_decay": 0.1, "muon_momentum": 0.95, "muon_ns_steps": 5, "adam_beta2": 0.95,
@@ -1364,5 +1364,163 @@ def test_collect_stratified_val_domain_rows_and_phase6c_modal_presets(monkeypatc
         assert c_ext["resume_from_pre_decay"] is True
     finally:
         sys.modules.pop("modal_train_phase5", None)
+
+
+def test_confidence_head_l2_norm_and_decoupled_grad_clip() -> None:
+    import train_dfly2_online as tdo
+    from qsa_dfly2.model import AcceptRatePredictor
+
+    # 1. AcceptRatePredictor zero-init, scale invariance, bounded gradient, and metadata contract
+    head = AcceptRatePredictor(16)
+    h_big = torch.randn(4, 6, 16) * 1000.0
+    logits_0 = head(h_big)
+    assert torch.equal(logits_0, torch.zeros(4, 6))
+    assert torch.allclose(torch.sigmoid(logits_0), torch.full((4, 6), 0.5))
+
+    with torch.no_grad():
+        head.proj.weight.normal_(std=0.2)
+        head.proj.bias.fill_(0.15)
+    h_unit = torch.randn(4, 6, 16)
+    assert torch.allclose(head(h_unit * 100.0), head(h_unit), atol=1e-5)
+
+    head.zero_grad(set_to_none=True)
+    loss_h = F.binary_cross_entropy_with_logits(head(h_big), torch.ones(4, 6))
+    loss_h.backward()
+    assert head.proj.weight.grad is not None
+    # Normalized single-example gradient has norm <= 1.0 (mean over 24 samples <= 1.0)
+    assert float(head.proj.weight.grad.float().norm().item()) <= 1.0 + 1e-5
+
+    cfg = _tiny_cfg(enable_confidence_head=True, mtp_fusion_mode="broadcast")
+    assert cfg.checkpoint_metadata()["confidence_input_norm"] == "l2"
+    assert _tiny_cfg(enable_confidence_head=False, mtp_fusion_mode="broadcast").checkpoint_metadata()["confidence_input_norm"] == "none"
+
+    fp_base = argparse.Namespace(
+        data_mix="v2", loss_mode="exact", dpace_target="overlap", teacher_top_k=0, teacher_top_p=1.0,
+        ja_nothink_weight=0.0, select_metric="ar_greedy_tau", reinit_mtp_fusion=False, seq_len=8192,
+        weight_decay=0.01, steps=1500, enable_confidence_head=True,
+    )
+    fp_l2 = tdo.build_resume_fingerprint(fp_base)
+    assert fp_l2["confidence_input_norm"] == "l2"
+    fp_off = tdo.build_resume_fingerprint(argparse.Namespace(**(vars(fp_base) | {"enable_confidence_head": False})))
+    assert fp_off["confidence_input_norm"] == "none"
+    pre_l2_saved = {k: v for k, v in fp_l2.items() if k != "confidence_input_norm"}
+    with pytest.raises(ValueError, match="confidence_input_norm"):
+        tdo.verify_resume_fingerprint(pre_l2_saved, fp_l2, allow_step_extension=False)
+    fp_l2_ext = tdo.build_resume_fingerprint(argparse.Namespace(**(vars(fp_base) | {"steps": 3000})))
+    with pytest.raises(ValueError, match="confidence_input_norm"):
+        tdo.verify_resume_fingerprint(pre_l2_saved, fp_l2_ext, allow_step_extension=True)
+
+    # 2. MasterWeightMuonAdamW decouples confidence_head.* clipping & preserves NaN safety
+    def _clone_model(m: DFly2Drafter) -> DFly2Drafter:
+        m2 = DFly2Drafter(cfg).to(dtype=torch.bfloat16)
+        m2.load_state_dict(m.state_dict())
+        return m2
+
+    torch.manual_seed(11)
+    m_ref = DFly2Drafter(cfg).to(dtype=torch.bfloat16)
+    m_huge = _clone_model(m_ref)
+    opt_ref = MasterWeightMuonAdamW(m_ref, lr=1e-3, betas=(0.9, 0.95))
+    opt_huge = MasterWeightMuonAdamW(m_huge, lr=1e-3, betas=(0.9, 0.95))
+
+    def _set_small_backbone_grads(m: DFly2Drafter, conf_norm_target: float) -> float:
+        for n, p in m.named_parameters():
+            if not p.requires_grad:
+                continue
+            if n.startswith("confidence_head."):
+                if n == "confidence_head.proj.weight":
+                    g = torch.zeros_like(p)
+                    g[0, 0] = conf_norm_target
+                    p.grad = g
+                else:
+                    p.grad = torch.zeros_like(p)
+            else:
+                p.grad = torch.full_like(p, 1e-4)
+        bb = [p.grad.float() for n, p in m.named_parameters() if p.grad is not None and not n.startswith("confidence_head.")]
+        return float(torch.linalg.vector_norm(torch.stack([g.norm(2) for g in bb])).item())
+
+    expected_bb_gn = _set_small_backbone_grads(m_ref, 0.0)
+    assert expected_bb_gn < 1.0
+    _set_small_backbone_grads(m_huge, 500.0)
+
+    gn_ref, ok_ref = tdo.clip_and_step_optimizer(opt_ref, m_ref, torch.tensor(1.0), max_norm=1.0)
+    assert opt_ref.last_conf_grad_norm == pytest.approx(0.0)
+    gn_huge, ok_huge = tdo.clip_and_step_optimizer(opt_huge, m_huge, torch.tensor(1.0), max_norm=1.0)
+    assert opt_huge.last_conf_grad_norm == pytest.approx(500.0)
+    assert ok_ref and ok_huge
+    assert gn_ref == pytest.approx(expected_bb_gn, rel=1e-4)
+    assert gn_huge == pytest.approx(gn_ref, rel=1e-4)
+    for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_huge.named_parameters()):
+        if not n1.startswith("confidence_head."):
+            assert torch.equal(p1, p2), f"backbone weight {n1} was altered by huge confidence_head grad"
+
+    # Inject NaN in confidence_head.proj.weight -> must reject step without mutating weights
+    snap_bb = m_huge.layers[0].self_attn.q_proj.weight.detach().clone()
+    snap_conf = m_huge.confidence_head.proj.weight.detach().clone()
+    _set_small_backbone_grads(m_huge, 0.0)
+    m_huge.confidence_head.proj.weight.grad.fill_(float("nan"))
+    gn_nan, ok_nan = tdo.clip_and_step_optimizer(opt_huge, m_huge, torch.tensor(1.0), max_norm=1.0)
+    assert ok_nan is False and math.isnan(gn_nan)
+    assert opt_huge.last_conf_grad_norm is not None and math.isnan(opt_huge.last_conf_grad_norm)
+    assert torch.equal(m_huge.layers[0].self_attn.q_proj.weight, snap_bb)
+    assert torch.equal(m_huge.confidence_head.proj.weight, snap_conf)
+
+    # Inject NaN in backbone weight -> must reject step without mutating confidence_head or backbone
+    _set_small_backbone_grads(m_huge, 0.25)
+    m_huge.layers[0].self_attn.q_proj.weight.grad.fill_(float("nan"))
+    gn_bb_nan, ok_bb_nan = tdo.clip_and_step_optimizer(opt_huge, m_huge, torch.tensor(1.0), max_norm=1.0)
+    assert ok_bb_nan is False and math.isnan(gn_bb_nan)
+    assert torch.equal(m_huge.layers[0].self_attn.q_proj.weight, snap_bb)
+    assert torch.equal(m_huge.confidence_head.proj.weight, snap_conf)
+
+    # 3. MasterWeightAdamW decouples confidence_head.* via clip_and_step_optimizer
+    m_aw_ref = _clone_model(m_ref)
+    m_aw_huge = _clone_model(m_ref)
+    opt_aw_ref = tdo.MasterWeightAdamW(tdo.build_optimizer_param_groups(m_aw_ref, 0.01), lr=1e-3)
+    opt_aw_huge = tdo.MasterWeightAdamW(tdo.build_optimizer_param_groups(m_aw_huge, 0.01), lr=1e-3)
+    _set_small_backbone_grads(m_aw_ref, 0.0)
+    _set_small_backbone_grads(m_aw_huge, 500.0)
+    gn_aw_ref, ok_aw_ref = tdo.clip_and_step_optimizer(opt_aw_ref, m_aw_ref, torch.tensor(1.0), max_norm=1.0)
+    assert opt_aw_ref.last_conf_grad_norm == pytest.approx(0.0)
+    gn_aw_huge, ok_aw_huge = tdo.clip_and_step_optimizer(opt_aw_huge, m_aw_huge, torch.tensor(1.0), max_norm=1.0)
+    assert opt_aw_huge.last_conf_grad_norm == pytest.approx(500.0)
+    assert ok_aw_ref and ok_aw_huge and gn_aw_huge == pytest.approx(gn_aw_ref, rel=1e-4)
+    for (n1, p1), (_, p2) in zip(m_aw_ref.named_parameters(), m_aw_huge.named_parameters()):
+        if not n1.startswith("confidence_head."):
+            assert torch.equal(p1, p2)
+
+    # 4. Plain torch.optim.AdamW fallback decouples confidence_head.* and records last_conf_grad_norm
+    m_plain_ref = DFly2Drafter(cfg).to(dtype=torch.float32)
+    m_plain_ref.load_state_dict(m_ref.state_dict())
+    m_plain_huge = DFly2Drafter(cfg).to(dtype=torch.float32)
+    m_plain_huge.load_state_dict(m_ref.state_dict())
+    opt_plain_ref = torch.optim.AdamW(tdo.build_optimizer_param_groups(m_plain_ref, 0.01), lr=1e-3)
+    opt_plain_huge = torch.optim.AdamW(tdo.build_optimizer_param_groups(m_plain_huge, 0.01), lr=1e-3)
+    _set_small_backbone_grads(m_plain_ref, 0.0)
+    _set_small_backbone_grads(m_plain_huge, 500.0)
+    gn_pl_ref, ok_pl_ref = tdo.clip_and_step_optimizer(opt_plain_ref, m_plain_ref, torch.tensor(1.0), max_norm=1.0)
+    gn_pl_huge, ok_pl_huge = tdo.clip_and_step_optimizer(opt_plain_huge, m_plain_huge, torch.tensor(1.0), max_norm=1.0)
+    assert ok_pl_ref and ok_pl_huge and gn_pl_huge == pytest.approx(gn_pl_ref, rel=1e-4)
+    assert getattr(opt_plain_ref, "last_conf_grad_norm", None) == pytest.approx(0.0)
+    assert getattr(opt_plain_huge, "last_conf_grad_norm", None) == pytest.approx(500.0)
+    for (n1, p1), (_, p2) in zip(m_plain_ref.named_parameters(), m_plain_huge.named_parameters()):
+        if not n1.startswith("confidence_head."):
+            assert torch.equal(p1, p2)
+
+
+def test_warmstart_rejects_pre_l2_confidence_head(tmp_path: Path) -> None:
+    cfg = _tiny_cfg(enable_confidence_head=True, mtp_fusion_mode="broadcast")
+    m = DFly2Drafter(cfg).to(dtype=torch.bfloat16)
+
+    pre_l2_meta = cfg.checkpoint_metadata()
+    pre_l2_meta.pop("confidence_input_norm", None)
+    pre_l2_ckpt = tmp_path / "pre_l2.safetensors"
+    save_weights(m.state_dict(), pre_l2_ckpt, metadata=pre_l2_meta)
+    with pytest.raises(RuntimeError, match="confidence_input_norm"):
+        load_drafter_warmstart(DFly2Drafter(cfg), pre_l2_ckpt, torch.device("cpu"))
+
+    l2_ckpt = tmp_path / "l2_ok.safetensors"
+    save_weights(m.state_dict(), l2_ckpt, metadata=cfg.checkpoint_metadata())
+    missing = load_drafter_warmstart(DFly2Drafter(cfg), l2_ckpt, torch.device("cpu"))
+    assert missing == []
 
 

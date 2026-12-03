@@ -373,8 +373,10 @@ def iter_docs(src: Source, tok, seed: int, split: str, val_pct: float, local_dir
               max_epochs: int | None = None) -> Iterator[Doc]:
     """Infinite (or max_epochs) stream of Docs for one source, restricted to the train or val split."""
     epoch = 0
+    consecutive_errors = 0
     while max_epochs is None or epoch < max_epochs:
         got = 0
+        had_error = False
         try:
             for row in _rows_once(src, seed, epoch, local_dir):
                 if src.keep is not None and not src.keep(row):
@@ -389,13 +391,22 @@ def iter_docs(src: Source, tok, seed: int, split: str, val_pct: float, local_dir
                 if is_heldout(doc.key, val_pct) != (split == "val"):
                     continue
                 got += 1
+                consecutive_errors = 0
                 yield doc
-        except Exception as e:  # network hiccups on the Hub: retry the epoch
-            print(f"[data_v2] warning on {src.name} (epoch={epoch}): {e}", flush=True)
-            time.sleep(2.0)
-        if got == 0 and epoch >= 1:
-            print(f"[data_v2] {src.name}: no rows for split={split}; source disabled", flush=True)
-            return
+        except Exception as e:  # network hiccups on the Hub: retry with exponential backoff
+            had_error = True
+            consecutive_errors += 1
+            backoff = min(60.0, 2.0 * (2 ** min(consecutive_errors - 1, 5)))
+            print(
+                f"[data_v2] warning on {src.name} (epoch={epoch}, err#{consecutive_errors}): {e} (sleep {backoff:.1f}s)",
+                flush=True,
+            )
+            time.sleep(backoff)
+        if not had_error:
+            consecutive_errors = 0
+            if got == 0 and epoch >= 1:
+                print(f"[data_v2] {src.name}: no rows for split={split}; source disabled", flush=True)
+                return
         epoch += 1
 
 

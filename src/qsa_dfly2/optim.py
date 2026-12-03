@@ -166,6 +166,7 @@ class MasterWeightMuonAdamW:
         self._master_params: list[nn.Parameter] = []
         self._lr_scales: list[float] = []
         self._step_count: int = 0
+        self.last_conf_grad_norm: float | None = None
         seen_ids: set[int] = set()
 
         scale_map = lr_scales or {}
@@ -181,6 +182,15 @@ class MasterWeightMuonAdamW:
             self._model_params.append(param)
             self._master_params.append(master)
             self._lr_scales.append(float(scale_map.get(name, 1.0)))
+
+        self._backbone_master_params: list[nn.Parameter] = [
+            mp for name, mp in zip(self._param_names, self._master_params)
+            if not name.startswith("confidence_head.")
+        ]
+        self._conf_master_params: list[nn.Parameter] = [
+            mp for name, mp in zip(self._param_names, self._master_params)
+            if name.startswith("confidence_head.")
+        ]
 
         self._muon_indices: list[int] = []
         adamw_indices: list[int] = []
@@ -253,11 +263,27 @@ class MasterWeightMuonAdamW:
             self._opt.zero_grad(set_to_none=set_to_none)
 
     def clip_grad_norm_(self, max_norm: float = 1.0) -> torch.Tensor:
+        self.last_conf_grad_norm = None
         for p, mp in zip(self._model_params, self._master_params):
             if p is mp:
                 continue
             mp.grad = None if p.grad is None else p.grad.detach().to(torch.float32)
-        return torch.nn.utils.clip_grad_norm_(self._master_params, max_norm)
+        backbone_params = [mp for mp in self._backbone_master_params if mp.grad is not None]
+        conf_params = [mp for mp in self._conf_master_params if mp.grad is not None]
+        zero = torch.zeros(
+            (),
+            device=self._master_params[0].device if self._master_params else "cpu",
+            dtype=torch.float32,
+        )
+        backbone_norm = torch.nn.utils.clip_grad_norm_(backbone_params, max_norm) if backbone_params else zero
+        if conf_params:
+            conf_norm = torch.nn.utils.clip_grad_norm_(conf_params, max_norm)
+            self.last_conf_grad_norm = float(conf_norm.item())
+            if not torch.isfinite(conf_norm):
+                return conf_norm
+            if not backbone_params:
+                return conf_norm
+        return backbone_norm
 
     def discard_grads(self) -> None:
         for mp in self._master_params:

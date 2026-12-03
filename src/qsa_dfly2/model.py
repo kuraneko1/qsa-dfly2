@@ -74,6 +74,7 @@ class DFly2Config:
             "causal_attn": "true" if self.causal_attn else "false",
             "enable_confidence_head": "true" if self.enable_confidence_head else "false",
             "confidence_semantics": self.confidence_semantics,
+            "confidence_input_norm": "l2" if self.enable_confidence_head else "none",
         }
 
 
@@ -412,14 +413,18 @@ class IntraBlockCorrection(nn.Module):
 
 
 class AcceptRatePredictor(nn.Module):
-    """Per-position acceptance-probability head matching AngelSpec's AcceptRatePredictor."""
+    """Per-position acceptance-probability head (L2-normalized hidden input, zero-initialized projection)."""
 
-    def __init__(self, hidden_size: int) -> None:
+    def __init__(self, hidden_size: int, rms_norm_eps: float = 1e-6) -> None:
         super().__init__()
+        self.rms_norm_eps = float(rms_norm_eps)
         self.proj = nn.Linear(int(hidden_size), 1)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.proj.bias)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        return self.proj(features).squeeze(-1)
+        x = F.normalize(features.float(), p=2, dim=-1, eps=self.rms_norm_eps)
+        return self.proj(x.to(self.proj.weight.dtype)).squeeze(-1)
 
 
 class DFly2Drafter(nn.Module):
@@ -451,7 +456,9 @@ class DFly2Drafter(nn.Module):
             IntraBlockCorrection(cfg) if cfg.use_intra_block_correction else None
         )
         self.confidence_head = (
-            AcceptRatePredictor(cfg.hidden_size) if cfg.enable_confidence_head else None
+            AcceptRatePredictor(cfg.hidden_size, rms_norm_eps=cfg.rms_norm_eps)
+            if cfg.enable_confidence_head
+            else None
         )
 
     @torch.no_grad()

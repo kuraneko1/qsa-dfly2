@@ -704,6 +704,7 @@ class MasterWeightAdamW:
     ) -> None:
         self._base_lr = float(lr)
         self._step_count = 0
+        self.last_conf_grad_norm: float | None = None
         self._pairs: list[tuple[torch.nn.Parameter, torch.nn.Parameter]] = []
         self._model_params: list[torch.nn.Parameter] = []
         self._master_params: list[torch.nn.Parameter] = []
@@ -743,10 +744,43 @@ class MasterWeightAdamW:
                 p.grad.zero_()
         self._opt.zero_grad(set_to_none=set_to_none)
 
-    def clip_grad_norm_(self, max_norm: float = 1.0) -> torch.Tensor:
+    def clip_grad_norm_(
+        self,
+        max_norm: float = 1.0,
+        *,
+        isolated_param_ids: set[int] | None = None,
+    ) -> torch.Tensor:
+        self.last_conf_grad_norm = None
         for p, mp in self._pairs:
             mp.grad = None if p.grad is None else p.grad.detach().to(torch.float32)
-        return torch.nn.utils.clip_grad_norm_(self._master_params, max_norm)
+        if not isolated_param_ids:
+            grads = [mp for mp in self._master_params if mp.grad is not None]
+            if not grads:
+                return torch.zeros((), dtype=torch.float32)
+            return torch.nn.utils.clip_grad_norm_(grads, max_norm)
+        main_params: list[torch.nn.Parameter] = []
+        iso_params: list[torch.nn.Parameter] = []
+        for p, mp in zip(self._model_params, self._master_params):
+            if mp.grad is None:
+                continue
+            if id(p) in isolated_param_ids:
+                iso_params.append(mp)
+            else:
+                main_params.append(mp)
+        zero = torch.zeros(
+            (),
+            device=self._master_params[0].device if self._master_params else "cpu",
+            dtype=torch.float32,
+        )
+        main_norm = torch.nn.utils.clip_grad_norm_(main_params, max_norm) if main_params else zero
+        if iso_params:
+            iso_norm = torch.nn.utils.clip_grad_norm_(iso_params, max_norm)
+            self.last_conf_grad_norm = float(iso_norm.item())
+            if not torch.isfinite(iso_norm):
+                return iso_norm
+            if not main_params:
+                return iso_norm
+        return main_norm
 
     def discard_grads(self) -> None:
         for _, mp in self._pairs:
@@ -804,10 +838,15 @@ def clip_and_step_optimizer(
     loss_tensor: torch.Tensor,
     max_norm: float = 1.0,
 ) -> tuple[float, bool]:
-    """Compute exact FP32 grad norm, skip optimizer step on non-finite loss/grad, clip, and step."""
+    """Compute exact FP32 grad norm (decoupling confidence_head.*), skip on non-finite loss/grad, clip, and step."""
     loss_finite = bool(torch.isfinite(loss_tensor).all().item())
+    conf_ids = {id(p) for n, p in model.named_parameters() if n.startswith("confidence_head.")}
     if isinstance(opt, (MasterWeightAdamW, MasterWeightMuonAdamW)):
-        grad_norm_t = opt.clip_grad_norm_(max_norm)
+        grad_norm_t = (
+            opt.clip_grad_norm_(max_norm, isolated_param_ids=conf_ids)
+            if isinstance(opt, MasterWeightAdamW)
+            else opt.clip_grad_norm_(max_norm)
+        )
         grad_norm = float(grad_norm_t.item())
         if not (math.isfinite(grad_norm) and loss_finite):
             opt.discard_grads()
@@ -815,19 +854,26 @@ def clip_and_step_optimizer(
         opt.step()
         return grad_norm, True
 
-    grads = [p.grad for p in model.parameters() if p.grad is not None]
-    if not grads:
-        grad_norm = 0.0
-    else:
-        grad_norm = float(torch.linalg.vector_norm(torch.stack([g.detach().float().norm(2) for g in grads])).item())
-    if not (math.isfinite(grad_norm) and loss_finite):
+    def _l2_norm(grads: list[torch.Tensor]) -> float:
+        if not grads:
+            return 0.0
+        return float(torch.linalg.vector_norm(torch.stack([g.detach().float().norm(2) for g in grads])).item())
+
+    main_grads = [p.grad for n, p in model.named_parameters() if p.grad is not None and not n.startswith("confidence_head.")]
+    conf_grads = [p.grad for n, p in model.named_parameters() if p.grad is not None and n.startswith("confidence_head.")]
+    main_gn = _l2_norm(main_grads)
+    conf_gn = _l2_norm(conf_grads)
+    setattr(opt, "last_conf_grad_norm", conf_gn if conf_grads else None)
+    grad_norm = conf_gn if (conf_grads and (not math.isfinite(conf_gn) or not main_grads)) else main_gn
+    if not (math.isfinite(main_gn) and math.isfinite(conf_gn) and loss_finite):
         opt.zero_grad(set_to_none=True)
         return grad_norm, False
-    if grad_norm > max_norm:
-        scale = max_norm / (grad_norm + 1e-6)
-        with torch.no_grad():
-            for g in grads:
-                g.mul_(scale)
+    for g_list, gn in ((main_grads, main_gn), (conf_grads, conf_gn)):
+        if g_list and gn > max_norm:
+            scale = max_norm / (gn + 1e-6)
+            with torch.no_grad():
+                for g in g_list:
+                    g.mul_(scale)
     opt.step()
     return grad_norm, True
 
@@ -1051,7 +1097,18 @@ def _lr_kwargs_from_args(
 
 def load_drafter_warmstart(raw_drafter: DFly2Drafter, init_weights: Path, device: torch.device) -> list[str]:
     """Load warm-start safetensors strictly, allowing missing only newly enabled optional heads."""
+    from safetensors import safe_open
+
+    with safe_open(str(init_weights), framework="pt", device="cpu") as f:
+        ckpt_meta = f.metadata() or {}
     sd = st_load(str(init_weights), device=str(device))
+    if raw_drafter.confidence_head is not None and "confidence_head.proj.weight" in sd:
+        saved_norm = str(ckpt_meta.get("confidence_input_norm", "none"))
+        if saved_norm != "l2":
+            raise RuntimeError(
+                f"Warm-start confidence_input_norm mismatch for {init_weights}: "
+                f"saved={saved_norm!r}, expected='l2'"
+            )
     incompat = raw_drafter.load_state_dict(sd, strict=False)
     allowed_prefixes = ("confidence_head.", "inj_mask_gate")
     bad_missing = [k for k in incompat.missing_keys if not any(k.startswith(p) for p in allowed_prefixes)]
@@ -1130,6 +1187,7 @@ def build_resume_fingerprint(args: argparse.Namespace) -> dict:
         "mtp_fusion_mode": str(getattr(args, "mtp_fusion_mode", "slot0")),
         "causal_attn": bool(getattr(args, "causal_attn", False)),
         "enable_confidence_head": bool(getattr(args, "enable_confidence_head", False)),
+        "confidence_input_norm": "l2" if bool(getattr(args, "enable_confidence_head", False)) else "none",
         "no_confidence_detach": bool(getattr(args, "no_confidence_detach", False)),
         "confidence_semantics": str(getattr(args, "confidence_semantics", "conditional")),
         "confidence_head_weight": float(getattr(args, "confidence_head_weight", 0.0)),
@@ -1169,6 +1227,7 @@ def normalize_resume_fingerprint(saved_fp: dict, current_fp: dict) -> dict:
     out.setdefault("mtp_fusion_mode", "slot0")
     out.setdefault("causal_attn", False)
     out.setdefault("enable_confidence_head", False)
+    out.setdefault("confidence_input_norm", "none")
     out.setdefault("no_confidence_detach", False)
     out.setdefault("confidence_semantics", "conditional")
     out.setdefault("confidence_head_weight", 0.0)
@@ -1613,6 +1672,7 @@ def train_online(args: argparse.Namespace) -> None:
         "mtp_fusion_mode": cfg.mtp_fusion_mode,
         "causal_attn": cfg.causal_attn,
         "enable_confidence_head": cfg.enable_confidence_head,
+        "confidence_input_norm": "l2" if cfg.enable_confidence_head else "none",
         "no_confidence_detach": bool(args.no_confidence_detach),
         "confidence_semantics": cfg.confidence_semantics,
         "confidence_head_weight": args.confidence_head_weight,
@@ -2658,6 +2718,7 @@ def train_online(args: argparse.Namespace) -> None:
                 del samples_grp
 
             grad_norm, stepped = clip_and_step_optimizer(opt, raw_drafter, accum_loss_t, max_norm=1.0)
+            conf_grad_norm = getattr(opt, "last_conf_grad_norm", None)
             if not stepped:
                 nonfinite_streak += 1
                 skipped_steps += 1
@@ -2703,6 +2764,7 @@ def train_online(args: argparse.Namespace) -> None:
                 "loss_e2e_tv": round(step_loss_terms["e2e_tv"], 5) if math.isfinite(step_loss_terms["e2e_tv"]) else None,
                 "loss_conf_bce": round(step_loss_terms["conf_bce"], 5) if math.isfinite(step_loss_terms["conf_bce"]) else None,
                 "grad_norm": round(grad_norm, 4) if math.isfinite(grad_norm) else None,
+                "conf_grad_norm": round(conf_grad_norm, 4) if (conf_grad_norm is not None and math.isfinite(conf_grad_norm)) else None,
                 "skipped_step": (not stepped),
                 "mean_tau": round(last_tau, 4),
                 "domain_tau": last_dom_train_tau,
@@ -2720,9 +2782,14 @@ def train_online(args: argparse.Namespace) -> None:
             dstr = " ".join(f"{k}={v:.2f}" for k, v in last_dom_train_tau.items())
             loss_str = f"{rec['loss']:.4f}" if rec["loss"] is not None else "nan"
             gn_str = f"{grad_norm:.2f}" if math.isfinite(grad_norm) else "nan"
+            conf_gn_str = (
+                f" conf_gn={conf_grad_norm:.2f}"
+                if (conf_grad_norm is not None and math.isfinite(conf_grad_norm))
+                else (" conf_gn=nan" if conf_grad_norm is not None else "")
+            )
             skip_tag = " SKIPPED" if not stepped else ""
             print(
-                f"[step {step:05d}/{args.steps}] loss={loss_str} lr={cur_lr:.2e} gnorm={gn_str} tau={rec['mean_tau']:.3f} ({dstr}) "
+                f"[step {step:05d}/{args.steps}] loss={loss_str} lr={cur_lr:.2e} gnorm={gn_str}{conf_gn_str} tau={rec['mean_tau']:.3f} ({dstr}) "
                 f"draft_tok/s={rec['tok_per_sec']:.0f} (t_T={t_teacher_sum:.1f}s t_D={t_draft_sum:.1f}s) "
                 f"seen={rec['total_teacher_m_tok']:.2f}M vram={vram_gb:.1f}/{peak_vram_gb:.1f}GB{skip_tag}",
                 flush=True,
