@@ -1193,7 +1193,47 @@ def test_lr_schedules_wsd_extension_and_resume_fingerprint() -> None:
     )
     assert kw_preempt["extend_from_step"] == 1500 and kw_preempt["extend_from_lr"] == pytest.approx(8e-6)
 
+    # Resuming a 150-step no-decay WSD pilot at full plateau LR continues seamlessly to 1,500 steps
+    pilot_args = argparse.Namespace(
+        lr=5e-4, steps=1500, lr_schedule="wsd", lr_min_ratio=0.1, lr_decay_steps=250,
+        allow_step_extension=True, extend_lr_scale=0.5, extend_warmup_steps=50,
+    )
+    kw_pilot = tdo._lr_kwargs_from_args(
+        pilot_args,
+        saved_step=150,
+        saved_fp={"steps": 150, "warmup_steps": 80, "lr_schedule": "wsd", "lr_decay_steps": 0},
+        saved_last_lr=5e-4,
+    )
+    assert kw_pilot["extend_from_step"] == 0
+    assert tdo.compute_step_lr(5e-4, 151, 80, 1500, **kw_pilot) == pytest.approx(5e-4)
+    assert tdo.compute_step_lr(5e-4, 1250, 80, 1500, **kw_pilot) == pytest.approx(5e-4)
+    assert tdo.compute_step_lr(5e-4, 1500, 80, 1500, **kw_pilot) == pytest.approx(5e-5)
+
     # 4. verify_resume_fingerprint rules
+    fp150 = tdo.build_resume_fingerprint(
+        argparse.Namespace(
+            data_mix="v2",
+            loss_mode="e2e_kl_ce",
+            dpace_target="both",
+            teacher_top_k=0,
+            teacher_top_p=1.0,
+            ja_nothink_weight=0.0,
+            select_metric="ar_greedy_tau",
+            reinit_mtp_fusion=False,
+            seq_len=16384,
+            weight_decay=0.01,
+            seed=5001,
+            steps=150,
+            lr=5e-4,
+            lr_schedule="wsd",
+            lr_min_ratio=0.1,
+            lr_decay_steps=0,
+            warmup_steps=80,
+            val_pct=1.0,
+        )
+    )
+    fp1500_from_pilot = {**fp150, "steps": 1500, "lr_decay_steps": 250}
+    tdo.verify_resume_fingerprint(fp150, fp1500_from_pilot, allow_step_extension=True)
     fp1500 = tdo.build_resume_fingerprint(
         argparse.Namespace(
             data_mix="v2",

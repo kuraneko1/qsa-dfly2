@@ -1031,12 +1031,16 @@ def _lr_kwargs_from_args(
         getattr(args, "allow_step_extension", False)
         and sched in ("cosine", "wsd")
         and saved_fp is not None
-        and saved_step > 0
+        and saved_step > int(saved_fp.get("warmup_steps", 0))
         and (
-            saved_step >= int(saved_fp.get("steps", 0))
+            (0.0 < float(saved_last_lr) < float(args.lr) * 0.99)
             or (
-                saved_step > int(saved_fp.get("warmup_steps", 0))
-                and 0.0 < float(saved_last_lr) < float(args.lr) * 0.99
+                float(saved_last_lr) <= 0.0
+                and saved_step >= int(saved_fp.get("steps", 0))
+                and not (
+                    str(saved_fp.get("lr_schedule", "cosine")) == "wsd"
+                    and int(saved_fp.get("lr_decay_steps", 0)) == 0
+                )
             )
         )
     ):
