@@ -1524,3 +1524,41 @@ def test_warmstart_rejects_pre_l2_confidence_head(tmp_path: Path) -> None:
     assert missing == []
 
 
+def test_fast_kernel_guard_and_modal_image_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    import train_dfly2_online as tdo
+
+    fake_fla = types.ModuleType("fla")
+    fake_cc = types.ModuleType("causal_conv1d")
+    fake_cc.causal_conv1d_fn = lambda x, w, activation=None: x
+    fake_cc.causal_conv1d_update = lambda *a, **kw: None
+
+    # 1. Missing causal_conv1d fails fast on CUDA unless explicitly opted out
+    monkeypatch.setitem(sys.modules, "fla", fake_fla)
+    monkeypatch.setitem(sys.modules, "causal_conv1d", None)
+    with pytest.raises(RuntimeError, match="causal_conv1d"):
+        tdo.verify_fast_kernels(torch.device("cuda"), allow_slow_pytorch_fallback=False)
+    res_cc_allow = tdo.verify_fast_kernels(torch.device("cuda"), allow_slow_pytorch_fallback=True)
+    assert res_cc_allow == {"fla": True, "causal_conv1d": False}
+
+    # 2. Missing fla fails fast on CUDA unless explicitly opted out
+    monkeypatch.setitem(sys.modules, "fla", None)
+    monkeypatch.setitem(sys.modules, "causal_conv1d", fake_cc)
+    with pytest.raises(RuntimeError, match="fla"):
+        tdo.verify_fast_kernels(torch.device("cuda"), allow_slow_pytorch_fallback=False)
+    res_fla_allow = tdo.verify_fast_kernels(torch.device("cuda"), allow_slow_pytorch_fallback=True)
+    assert res_fla_allow == {"fla": False, "causal_conv1d": True}
+
+    # 3. CPU device never fails even when both fast kernels are absent
+    monkeypatch.setitem(sys.modules, "fla", None)
+    monkeypatch.setitem(sys.modules, "causal_conv1d", None)
+    assert tdo.verify_fast_kernels(torch.device("cpu")) == {"fla": False, "causal_conv1d": False}
+
+    # 4. Modal image must enforce causal-conv1d + sm_120 without silent '|| true' bypass
+    modal_src = (REPO_ROOT / "scripts" / "modal_train_phase5.py").read_text(encoding="utf-8")
+    assert "causal-conv1d || true" not in modal_src
+    assert "wheels.astral.sh/simple/cu128/causal-conv1d/" in modal_src
+    assert "causal_conv1d_fn" in modal_src
+    assert "sm_120" in modal_src
+
+
+

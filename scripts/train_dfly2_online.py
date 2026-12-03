@@ -1579,6 +1579,52 @@ def verify_resume_checkpoint_parity(
     }
 
 
+def verify_fast_kernels(
+    device: torch.device,
+    *,
+    allow_slow_pytorch_fallback: bool = False,
+) -> dict[str, bool]:
+    """Ensure FLA and causal-conv1d CUDA kernels are available (and executable on CUDA) unless fallback is allowed."""
+    missing: list[str] = []
+    fla_ok = False
+    try:
+        import fla  # noqa: F401
+        fla_ok = True
+    except Exception as e:
+        missing.append(f"fla ({e})")
+
+    causal_conv1d_ok = False
+    cc_fn = None
+    try:
+        from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
+        causal_conv1d_ok = callable(causal_conv1d_fn) and callable(causal_conv1d_update)
+        if not causal_conv1d_ok:
+            missing.append("causal_conv1d (causal_conv1d_fn/update not callable)")
+        else:
+            cc_fn = causal_conv1d_fn
+    except Exception as e:
+        missing.append(f"causal_conv1d ({e})")
+
+    if device.type == "cuda" and causal_conv1d_ok and cc_fn is not None and torch.cuda.is_available():
+        try:
+            x = torch.randn(1, 16, 32, device=device, dtype=torch.bfloat16)
+            w = torch.randn(16, 4, device=device, dtype=torch.bfloat16)
+            y = cc_fn(x, w, activation="silu")
+            if y.shape != x.shape or not bool(torch.isfinite(y).all().item()):
+                raise RuntimeError("non-finite or mismatched output shape")
+        except Exception as e:
+            causal_conv1d_ok = False
+            missing.append(f"causal_conv1d CUDA smoke test failed ({e})")
+
+    if device.type == "cuda" and (not fla_ok or not causal_conv1d_ok) and not allow_slow_pytorch_fallback:
+        raise RuntimeError(
+            "Refusing to run on CUDA with slow PyTorch reference fallback; missing/broken fast kernels: "
+            + "; ".join(missing)
+            + ". Pass --allow-slow-pytorch-fallback to override."
+        )
+    return {"fla": fla_ok, "causal_conv1d": causal_conv1d_ok}
+
+
 def train_online(args: argparse.Namespace) -> None:
     # 0. HARD HF PRE-FLIGHT CHECK BEFORE LOADING MODEL!
     if args.hf_repo:
@@ -1642,15 +1688,15 @@ def train_online(args: argparse.Namespace) -> None:
         )
     t0 = time.time()
 
-    fla_ok = False
-    try:
-        import fla  # noqa: F401
-        fla_ok = True
-    except Exception:
-        pass
+    fk = verify_fast_kernels(
+        device,
+        allow_slow_pytorch_fallback=bool(getattr(args, "allow_slow_pytorch_fallback", False)),
+    )
+    fla_ok = fk["fla"]
+    causal_conv1d_ok = fk["causal_conv1d"]
     print(
-        f"[online-v2] device={device} dtype={dtype} fla={fla_ok} stratified=4-domains "
-        f"layers={cfg.paired_layers} gamma={cfg.gamma} fusion={cfg.mtp_fusion_mode} "
+        f"[online-v2] device={device} dtype={dtype} fla={fla_ok} causal_conv1d={causal_conv1d_ok} "
+        f"stratified=4-domains layers={cfg.paired_layers} gamma={cfg.gamma} fusion={cfg.mtp_fusion_mode} "
         f"causal={cfg.causal_attn} opt={args.optimizer} loss_mode={args.loss_mode} "
         f"e2e_tv={args.e2e_tv_weight}",
         flush=True,
@@ -1738,6 +1784,7 @@ def train_online(args: argparse.Namespace) -> None:
         "reinit_mtp_fusion": args.reinit_mtp_fusion,
         "compile": args.compile,
         "fla_enabled": fla_ok,
+        "causal_conv1d_enabled": causal_conv1d_ok,
         "lr": args.lr,
         "lr_schedule": getattr(args, "lr_schedule", "cosine"),
         "lr_min_ratio": getattr(args, "lr_min_ratio", 0.1),
@@ -3069,6 +3116,11 @@ def main() -> None:
     p.add_argument("--max-wall-min", type=float, default=0.0,
                    help="optional wall-clock budget in minutes; stops cleanly and saves resume_state.pt when exceeded (0=off)")
     p.add_argument("--compile", action="store_true")
+    p.add_argument(
+        "--allow-slow-pytorch-fallback",
+        action="store_true",
+        help="Allow reference PyTorch fallback when fla or causal_conv1d CUDA kernels are unavailable (default: fail fast on CUDA)",
+    )
     args = p.parse_args()
     if args.verify_resume_parity is not None:
         res = verify_resume_checkpoint_parity(args.verify_resume_parity, args)

@@ -84,20 +84,40 @@ image = (
         "flash-linear-attention pyyaml einops pyarrow hf_transfer"
     )
     .run_commands(
-        "pip install --no-cache-dir -c /tmp/torch-constraints.txt "
-        "--extra-index-url https://download.pytorch.org/whl/cu128 "
-        "--only-binary=:all: causal-conv1d || true"
+        "set -e; "
+        "WHL_URL=$(python3 -c '"
+        "import json, re, subprocess, sys, torch; "
+        "tv = \".\".join(torch.__version__.split(\"+\")[0].split(\".\")[:2]); "
+        "abi = f\"cp{sys.version_info.major}{sys.version_info.minor}\"; "
+        "pat = re.compile(rf\"causal_conv1d-([0-9.]+(?:\\.post[0-9]+)?)\\+cu\\.12\\.8\\.torch\\.{re.escape(tv)}-{abi}-{abi}-.*x86_64\\.whl$\"); "
+        "raw = subprocess.check_output([\"curl\", \"-fsSL\", \"--retry\", \"3\", \"-H\", \"Accept: application/vnd.pypi.simple.v1+json\", \"https://wheels.astral.sh/simple/cu128/causal-conv1d/\"], text=True); "
+        "files = json.loads(raw).get(\"files\", []); "
+        "cands = sorted(([int(x) for x in re.findall(r\"[0-9]+\", m.group(1))], f[\"url\"], f[\"filename\"]) for f in files if not f.get(\"yanked\", False) for m in [pat.search(f.get(\"filename\", \"\"))] if m); "
+        "sys.stderr.write((\"INSTALL_CAUSAL_CONV1D: \" + cands[-1][2] + \"\\n\") if cands else \"INSTALL_CAUSAL_CONV1D: no prebuilt wheel matched\\n\"); "
+        "print(cands[-1][1] if cands else \"\")"
+        "'); "
+        "if [ -n \"$WHL_URL\" ]; then "
+        "pip install --no-cache-dir -c /tmp/torch-constraints.txt --extra-index-url https://download.pytorch.org/whl/cu128 \"$WHL_URL\"; "
+        "else "
+        "echo \"INSTALL_CAUSAL_CONV1D: source build with TORCH_CUDA_ARCH_LIST=12.0\" >&2; "
+        "pip install --no-cache-dir -c /tmp/torch-constraints.txt ninja packaging; "
+        "TORCH_CUDA_ARCH_LIST=\"12.0\" MAX_JOBS=4 pip install --no-cache-dir --no-build-isolation -c /tmp/torch-constraints.txt causal-conv1d; "
+        "fi"
     )
     .run_commands(
         "python3 -c '"
-        "import torch, torchao, accelerate, transformers, datasets, safetensors, fla; "
+        "import pathlib, torch, torchao, accelerate, transformers, datasets, safetensors, fla, causal_conv1d, causal_conv1d_cuda; "
+        "from causal_conv1d import causal_conv1d_fn, causal_conv1d_update; "
         "from torchao.float8 import Float8LinearConfig, convert_to_float8_training; "
         "from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, quantize_; "
         "assert (torch.version.cuda or \"\").startswith(\"12.8\"), f\"unexpected cuda {torch.version.cuda}\"; "
         "arches = torch.cuda.get_arch_list() or (getattr(torch._C, \"_cuda_getArchFlags\", lambda: \"\")() or \"\").split(); "
         "assert any(\"120\" in a or \"12.0\" in a for a in arches), f\"missing sm_120 in {arches}\"; "
+        "cc_so = pathlib.Path(causal_conv1d_cuda.__file__).read_bytes(); "
+        "assert (b\"sm_120\" in cc_so or b\"compute_120\" in cc_so), \"causal_conv1d_cuda missing sm_120/compute_120\"; "
         "print(\"MODAL_IMAGE_DEPS_OK\", torch.__version__, \"torchao\", torchao.__version__, "
-        "\"cuda\", torch.version.cuda, arches, \"accel\", accelerate.__version__, \"tf\", transformers.__version__)'"
+        "\"cuda\", torch.version.cuda, arches, \"accel\", accelerate.__version__, \"tf\", transformers.__version__, "
+        "\"fla\", getattr(fla, \"__version__\", \"ok\"), \"causal_conv1d\", getattr(causal_conv1d, \"__version__\", \"ok\"))'"
     )
     .add_local_dir(
         str(REPO_ROOT / "src" / "qsa_dfly2"),
@@ -491,6 +511,27 @@ def resolve_modal_config(
     return out
 
 
+def _verify_modal_fast_kernels(cc: tuple[int, int]) -> None:
+    """Verify native FLA and Blackwell-compatible causal-conv1d CUDA kernels before launch."""
+    import torch
+    import causal_conv1d
+    import fla
+    from causal_conv1d import causal_conv1d_fn, causal_conv1d_update  # noqa: F401
+
+    _x = torch.randn(1, 16, 32, device="cuda", dtype=torch.bfloat16)
+    _w = torch.randn(16, 4, device="cuda", dtype=torch.bfloat16)
+    _y = causal_conv1d_fn(_x, _w, activation="silu")
+    if _y.shape != _x.shape or not bool(torch.isfinite(_y).all().item()):
+        raise RuntimeError("causal_conv1d_fn sm_120 CUDA smoke test failed")
+    del _x, _w, _y
+    print(
+        f"[modal] fast kernels verified on sm_{cc[0]}{cc[1]}: "
+        f"fla={getattr(fla, '__version__', 'ok')} "
+        f"causal_conv1d={getattr(causal_conv1d, '__version__', 'ok')}",
+        flush=True,
+    )
+
+
 def _execute_train(
     run_id: str = "dfly2-p5",
     seq_len: int = 8192,
@@ -607,6 +648,8 @@ def _execute_train(
             raise RuntimeError(
                 f"Blackwell sm_120 verification failed: cc={cc}, torch={torch.__version__}, arches={arches}"
             )
+
+        _verify_modal_fast_kernels(cc)
 
         cache_hf = _VOL_ROOT / "cache" / "huggingface"
         cache_ind = _VOL_ROOT / "cache" / "torchinductor"

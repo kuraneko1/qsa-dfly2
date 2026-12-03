@@ -992,6 +992,7 @@ def test_master_weight_state_dict_cpu_isolated_and_modal_final_commit_retries(tm
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (12, 0))
         monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_120"])
         monkeypatch.setattr(torch.cuda, "get_device_name", lambda *_: "Fake RTX PRO 6000")
+        monkeypatch.setattr(mtp, "_verify_modal_fast_kernels", lambda *_: None)
 
         calls = 0
 
