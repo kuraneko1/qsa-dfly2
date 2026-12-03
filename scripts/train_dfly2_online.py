@@ -475,7 +475,8 @@ class StratifiedTokenStream:
                  code_think_revision: str | None = None,
                  math_think_hf_id: str = "",
                  math_own_weight: float = 0.0,
-                 math_think_revision: str | None = None) -> None:
+                 math_think_revision: str | None = None,
+                 exclude_user_prompt_hashes: set[str] | None = None) -> None:
         self.tokenizer = tokenizer
         self.stats: dict = {}
         self.stats_lock = threading.Lock()
@@ -483,9 +484,11 @@ class StratifiedTokenStream:
         self.seed = seed
         self.data_mix = data_mix
         self.stop_event = threading.Event()
+        self._exclude_hashes = set(exclude_user_prompt_hashes) if exclude_user_prompt_hashes else set()
         self.queues: dict[str, "queue.Queue[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]"] = {
             d: queue.Queue(maxsize=queue_size) for d in DOMAINS
         }
+        self._user_prefix = tokenizer.encode("<|im_start|>user\n", add_special_tokens=False)
         self._asst_prefix = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
         _end_ids = tokenizer.encode("<|im_end|>", add_special_tokens=False)
         self._im_end_id = _end_ids[0] if _end_ids else -1
@@ -575,6 +578,12 @@ class StratifiedTokenStream:
             if isinstance(item, tuple) and len(item) == 3:
                 ids, msk, doc = item
                 if 0 < len(ids) <= self.seq_len:  # v2 rows are bucketed (<= seq_len); legacy rows == seq_len
+                    if self.data_mix == "v2" and self._exclude_hashes:
+                        u_hash = data_v2.user_prompt_hash_from_ids(ids, self._user_prefix, self._im_end_id, self.tokenizer)
+                        if u_hash and u_hash in self._exclude_hashes:
+                            with self.stats_lock:
+                                self.stats["_val_leak_skipped"] = self.stats.get("_val_leak_skipped", 0) + 1
+                            continue
                     _emit(ids, msk, doc)
                 continue
             elif isinstance(item, tuple) and len(item) == 2:
@@ -914,12 +923,126 @@ def build_checkpoint_metadata(cfg: DFly2Config) -> dict[str, str]:
     return cfg.checkpoint_metadata()
 
 
-def compute_step_lr(base_lr: float, step: int, warmup_steps: int, total_steps: int) -> float:
-    """Compute linear-warmup + cosine-decay learning rate for 1-indexed optimizer step."""
+def _wsd_pre_decay_step(
+    total_steps: int,
+    warmup_steps: int,
+    decay_steps: int,
+    *,
+    extend_from_step: int = 0,
+    extend_warmup_steps: int = 50,
+) -> int:
+    """Return the optimizer step immediately before WSD decay begins, or 0 when decay is disabled."""
+    if extend_from_step > 0:
+        rem = max(1, int(total_steps) - int(extend_from_step))
+        ew = min(max(0, int(extend_warmup_steps)), max(1, rem // 10))
+        eff_decay = max(0, min(int(decay_steps), max(0, rem - ew)))
+        return int(total_steps) - eff_decay if eff_decay > 0 else 0
+    eff_decay = max(0, min(int(decay_steps), max(0, int(total_steps) - int(warmup_steps))))
+    if eff_decay <= 0:
+        return 0
+    return max(int(warmup_steps), int(total_steps) - eff_decay)
+
+
+def compute_step_lr(
+    base_lr: float,
+    step: int,
+    warmup_steps: int,
+    total_steps: int,
+    *,
+    schedule: str = "cosine",
+    min_lr_ratio: float = 0.1,
+    decay_steps: int = 0,
+    extend_from_step: int = 0,
+    extend_from_lr: float = 0.0,
+    extend_lr_scale: float = 0.5,
+    extend_warmup_steps: int = 50,
+) -> float:
+    """Compute LR for 1-indexed optimizer step (cosine, WSD plateau+decay, constant, or extended resume)."""
+    sched = str(schedule or "cosine").strip().lower()
+    if sched not in ("cosine", "wsd", "constant"):
+        raise ValueError(f"Unsupported lr_schedule {schedule!r}; expected 'cosine', 'wsd', or 'constant'")
+    min_lr = float(base_lr) * float(min_lr_ratio)
+
+    if sched in ("cosine", "wsd") and extend_from_step > 0 and step > extend_from_step:
+        rem = max(1, int(total_steps) - int(extend_from_step))
+        ew = min(max(0, int(extend_warmup_steps)), max(1, rem // 10))
+        peak = float(base_lr) * float(extend_lr_scale)
+        start_lr = float(extend_from_lr) if float(extend_from_lr) > 0.0 else min_lr
+        elapsed = step - int(extend_from_step)
+        if ew > 0 and elapsed <= ew:
+            return start_lr + (peak - start_lr) * (elapsed / ew)
+        if sched == "wsd":
+            eff_decay = max(0, min(int(decay_steps), max(0, rem - ew)))
+            decay_start = int(total_steps) - eff_decay
+            if eff_decay == 0 or step <= decay_start:
+                return peak
+            prog = min(1.0, max(0.0, (step - decay_start) / max(1, eff_decay)))
+            return min_lr + (peak - min_lr) * 0.5 * (1.0 + math.cos(math.pi * prog))
+        rem_decay = max(1, rem - ew)
+        prog = min(1.0, max(0.0, (elapsed - ew) / rem_decay))
+        return min_lr + (peak - min_lr) * 0.5 * (1.0 + math.cos(math.pi * prog))
+
     if warmup_steps > 0 and step <= warmup_steps:
         return float(base_lr) * (step / max(1, warmup_steps))
+    if sched == "constant":
+        return float(base_lr)
+    if sched == "wsd":
+        eff_decay = max(0, min(int(decay_steps), max(0, int(total_steps) - int(warmup_steps))))
+        decay_start = max(int(warmup_steps), int(total_steps) - eff_decay)
+        if eff_decay == 0 or step <= decay_start:
+            return float(base_lr)
+        prog = min(1.0, max(0.0, (step - decay_start) / max(1, eff_decay)))
+        return min_lr + (float(base_lr) - min_lr) * 0.5 * (1.0 + math.cos(math.pi * prog))
+
     progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-    return float(base_lr) * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+    return float(base_lr) * (float(min_lr_ratio) + (1.0 - float(min_lr_ratio)) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+
+
+def _lr_kwargs_from_args(
+    args: argparse.Namespace,
+    *,
+    saved_step: int = 0,
+    saved_fp: dict | None = None,
+    saved_last_lr: float = 0.0,
+    saved_extend_from_step: int = 0,
+    saved_extend_from_lr: float = 0.0,
+) -> dict:
+    """Resolve ``compute_step_lr`` keyword args from CLI flags and optional resumed checkpoint metadata."""
+    sched = str(getattr(args, "lr_schedule", "cosine"))
+    min_ratio = float(getattr(args, "lr_min_ratio", 0.1))
+    decay_steps = int(getattr(args, "lr_decay_steps", 0))
+    kw: dict = {
+        "schedule": sched,
+        "min_lr_ratio": min_ratio,
+        "decay_steps": decay_steps,
+        "extend_from_step": 0,
+        "extend_from_lr": 0.0,
+        "extend_lr_scale": float(getattr(args, "extend_lr_scale", 0.5)),
+        "extend_warmup_steps": int(getattr(args, "extend_warmup_steps", 50)),
+    }
+    if (
+        saved_fp is not None
+        and int(saved_extend_from_step) > 0
+        and int(args.steps) == int(saved_fp.get("steps", 0))
+    ):
+        kw["extend_from_step"] = int(saved_extend_from_step)
+        kw["extend_from_lr"] = float(saved_extend_from_lr)
+    elif (
+        getattr(args, "allow_step_extension", False)
+        and sched in ("cosine", "wsd")
+        and saved_fp is not None
+        and saved_step > 0
+        and (
+            saved_step >= int(saved_fp.get("steps", 0))
+            or (
+                saved_step > int(saved_fp.get("warmup_steps", 0))
+                and 0.0 < float(saved_last_lr) < float(args.lr) * 0.99
+            )
+        )
+    ):
+        kw["extend_from_step"] = int(saved_step)
+        kw["extend_from_lr"] = float(saved_last_lr) if float(saved_last_lr) > 0.0 else (float(args.lr) * min_ratio)
+    return kw
 
 
 def load_drafter_warmstart(raw_drafter: DFly2Drafter, init_weights: Path, device: torch.device) -> list[str]:
@@ -994,6 +1117,9 @@ def build_resume_fingerprint(args: argparse.Namespace) -> dict:
         "steps": int(getattr(args, "steps", 650)),
         "weight_decay": float(args.weight_decay),
         "lr": float(getattr(args, "lr", 1.2e-4)),
+        "lr_schedule": str(getattr(args, "lr_schedule", "cosine")),
+        "lr_min_ratio": float(getattr(args, "lr_min_ratio", 0.1)),
+        "lr_decay_steps": int(getattr(args, "lr_decay_steps", 0)),
         "warmup_steps": int(getattr(args, "warmup_steps", 50)),
         "paired_layers": str(getattr(args, "paired_layers", "51,55,59")),
         "gamma": int(getattr(args, "gamma", 5)),
@@ -1054,10 +1180,94 @@ def normalize_resume_fingerprint(saved_fp: dict, current_fp: dict) -> dict:
     out.setdefault("e2e_tv_weight", 0.0)
     out.setdefault("early_anchor_boost", 0.0)
     out.setdefault("early_anchor_window", 256)
+    out.setdefault("lr_schedule", "cosine")
+    out.setdefault("lr_min_ratio", 0.1)
+    out.setdefault("lr_decay_steps", 0)
     for k in ("seed", "lr", "warmup_steps", "adam_beta2", "steps", "val_pct"):
         if k not in out and k in current_fp:
             out[k] = current_fp[k]
     return out
+
+
+_STEP_EXT_MUTABLE_KEYS = frozenset({"steps", "lr_schedule", "lr_decay_steps", "lr_min_ratio", "lr"})
+
+
+def verify_resume_fingerprint(saved_fp: dict, current_fp: dict, *, allow_step_extension: bool = False) -> None:
+    """Validate resume checkpoint fingerprint strictly, or allow safe step/LR extension when enabled."""
+    norm_saved = normalize_resume_fingerprint(saved_fp, current_fp)
+    if norm_saved == current_fp:
+        return
+    if not allow_step_extension:
+        raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={norm_saved} vs current={current_fp}")
+    saved_steps = int(norm_saved.get("steps", 0))
+    cur_steps = int(current_fp.get("steps", 0))
+    if cur_steps <= saved_steps:
+        raise ValueError(
+            f"--allow-step-extension requires current steps ({cur_steps}) > saved steps ({saved_steps})"
+        )
+    s_fixed = {k: v for k, v in norm_saved.items() if k not in _STEP_EXT_MUTABLE_KEYS}
+    c_fixed = {k: v for k, v in current_fp.items() if k not in _STEP_EXT_MUTABLE_KEYS}
+    if s_fixed != c_fixed:
+        raise ValueError(
+            f"Resume checkpoint immutable config mismatch under --allow-step-extension: "
+            f"saved={s_fixed} vs current={c_fixed}"
+        )
+
+
+VAL_EFFORT_BUCKETS = ("none", "low", "medium", "xhigh")
+
+
+def collect_stratified_val_domain_rows(
+    next_seq_fn,
+    val_per_dom: int,
+    tokenizer,
+    *,
+    stratify_efforts: bool = True,
+    domain: str = "",
+) -> tuple[list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]], dict[str, int], list[str]]:
+    """Collect ``val_per_dom`` unique validation sequences stratified across effort/mode buckets."""
+    quota = max(1, val_per_dom // 8) if (stratify_efforts and val_per_dom >= 4) else 0
+    max_draws = val_per_dom * 8 if quota > 0 else val_per_dom * 4
+    seen_hashes: set[str] = set()
+    eff_counts = {b: 0 for b in VAL_EFFORT_BUCKETS}
+    selected: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    doc_hashes: list[str] = []
+    overflow: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, str, str]] = []
+    draws = 0
+    warned_dup = False
+
+    while len(selected) < val_per_dom:
+        if quota > 0 and draws >= max_draws and overflow:
+            seq_cpu, msk_cpu, doc_cpu, eff_b, seq_h = overflow.pop(0)
+            selected.append((seq_cpu, msk_cpu, doc_cpu))
+            eff_counts[eff_b] = eff_counts.get(eff_b, 0) + 1
+            doc_hashes.append(seq_h[:16])
+            continue
+        seq_cpu, msk_cpu, doc_cpu = next_seq_fn()
+        draws += 1
+        seq_h = hashlib.sha1(seq_cpu.numpy().tobytes()).hexdigest()
+        rem_need = val_per_dom - len(selected)
+        if seq_h in seen_hashes:
+            if draws <= max_draws - rem_need:
+                continue
+            if not warned_dup:
+                print(f"[online-v2] warning: held-out '{domain}' yielded duplicate row after {draws} draws", flush=True)
+                warned_dup = True
+        seen_hashes.add(seq_h)
+        eff_b = data_v2.infer_effort_bucket_from_ids(seq_cpu.tolist(), msk_cpu.tolist(), tokenizer) if stratify_efforts else "medium"
+        if quota == 0 or draws >= max_draws or eff_counts.get(eff_b, 0) < quota:
+            accept = True
+        else:
+            unmet = sum(max(0, quota - eff_counts[b]) for b in VAL_EFFORT_BUCKETS)
+            accept = (len(selected) + 1) + unmet <= val_per_dom
+        if accept:
+            selected.append((seq_cpu, msk_cpu, doc_cpu))
+            eff_counts[eff_b] = eff_counts.get(eff_b, 0) + 1
+            doc_hashes.append(seq_h[:16])
+        else:
+            overflow.append((seq_cpu, msk_cpu, doc_cpu, eff_b, seq_h))
+
+    return selected, {k: v for k, v in eff_counts.items() if v > 0}, doc_hashes
 
 
 def _load_mtp_fusion_from_hf(model, lm, model_id: str) -> dict[str, torch.Tensor] | None:
@@ -1240,8 +1450,10 @@ def verify_resume_checkpoint_parity(
             raise ValueError(
                 f"Resume checkpoint {resume_path} is missing config_fingerprint; pass --allow-legacy-resume to override"
             )
-    elif normalize_resume_fingerprint(saved_fp, expected_fp) != expected_fp:
-        raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={saved_fp} vs current={expected_fp}")
+    else:
+        verify_resume_fingerprint(
+            saved_fp, expected_fp, allow_step_extension=bool(getattr(args, "allow_step_extension", False))
+        )
 
     base_cfg = cfg or build_dfly2_config_from_args(args)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1256,6 +1468,9 @@ def verify_resume_checkpoint_parity(
 
     opt = build_online_optimizer(m, args, fused=False)
     opt_sd = state.pop("optimizer")
+    saved_last_lr = float(state.get("last_lr", 0.0))
+    saved_ext_step = int(state.get("extend_from_step", 0))
+    saved_ext_lr = float(state.get("extend_from_lr", 0.0))
     del state
     opt.load_state_dict(opt_sd)
     del opt_sd
@@ -1264,7 +1479,15 @@ def verify_resume_checkpoint_parity(
         raise ValueError("Trained resume checkpoint is missing populated optimizer step state")
 
     next_step = saved_step + 1
-    next_lr = compute_step_lr(float(args.lr), next_step, int(args.warmup_steps), int(args.steps))
+    lr_kw = _lr_kwargs_from_args(
+        args,
+        saved_step=saved_step,
+        saved_fp=saved_fp,
+        saved_last_lr=saved_last_lr,
+        saved_extend_from_step=saved_ext_step,
+        saved_extend_from_lr=saved_ext_lr,
+    )
+    next_lr = compute_step_lr(float(args.lr), next_step, int(args.warmup_steps), int(args.steps), **lr_kw)
     if hasattr(opt, "set_lr"):
         opt.set_lr(next_lr)
     else:
@@ -1452,6 +1675,11 @@ def train_online(args: argparse.Namespace) -> None:
         "compile": args.compile,
         "fla_enabled": fla_ok,
         "lr": args.lr,
+        "lr_schedule": getattr(args, "lr_schedule", "cosine"),
+        "lr_min_ratio": getattr(args, "lr_min_ratio", 0.1),
+        "lr_decay_steps": getattr(args, "lr_decay_steps", 0),
+        "allow_step_extension": bool(getattr(args, "allow_step_extension", False)),
+        "seq_len": args.seq_len,
         "weight_decay": args.weight_decay,
         "warmup_steps": args.warmup_steps,
         "max_wall_min": args.max_wall_min,
@@ -1584,6 +1812,7 @@ def train_online(args: argparse.Namespace) -> None:
         print("[online-v2] Optimizer: FP32 MasterWeightAdamW (eliminates BF16 small-LR underflow)", flush=True)
 
     resume_fp = build_resume_fingerprint(args)
+    lr_kw = _lr_kwargs_from_args(args)
     start_step = max(0, int(args.start_step))
     successful_steps = start_step
     skipped_steps = 0
@@ -1600,8 +1829,10 @@ def train_online(args: argparse.Namespace) -> None:
                 raise ValueError(
                     f"Resume checkpoint {args.resume} is missing config_fingerprint; pass --allow-legacy-resume to override"
                 )
-        elif normalize_resume_fingerprint(saved_fp, resume_fp) != resume_fp:
-            raise ValueError(f"Resume checkpoint config_fingerprint mismatch: saved={saved_fp} vs current={resume_fp}")
+        else:
+            verify_resume_fingerprint(
+                saved_fp, resume_fp, allow_step_extension=bool(getattr(args, "allow_step_extension", False))
+            )
         raw_drafter.load_state_dict(state.pop("model"))
         saved_step_ckpt = int(state.get("step", 0))
         try:
@@ -1632,6 +1863,17 @@ def train_online(args: argparse.Namespace) -> None:
         total_teacher_tokens = int(state.get("total_teacher_tokens", 0))
         total_draft_tokens = int(state.get("total_draft_tokens", 0))
         elapsed_offset = float(state.get("elapsed_sec", 0.0))
+        saved_last_lr = float(state.get("last_lr", 0.0))
+        saved_ext_step = int(state.get("extend_from_step", 0))
+        saved_ext_lr = float(state.get("extend_from_lr", 0.0))
+        lr_kw = _lr_kwargs_from_args(
+            args,
+            saved_step=saved_step_ckpt,
+            saved_fp=saved_fp,
+            saved_last_lr=saved_last_lr,
+            saved_extend_from_step=saved_ext_step,
+            saved_extend_from_lr=saved_ext_lr,
+        )
         del state
         import gc
         gc.collect()
@@ -1750,7 +1992,7 @@ def train_online(args: argparse.Namespace) -> None:
     def run_teacher_on_gpu(seq_ids_cpu: torch.Tensor) -> dict:
         return run_teacher_batch_on_gpu([seq_ids_cpu])[0]
 
-    # 4. Stratified 4-Domain Token Stream + Balanced Fixed Val Set (val_per_domain each)
+    # 4. Balanced Stratified Fixed Val Set -> Cross-Source Exclusion Hashes -> 4-Domain Train Stream
     v2 = args.data_mix == "v2"
     buckets = tuple(int(x) for x in str(args.seq_buckets).split(",") if x.strip())
     stream_kw = dict(buckets=buckets, gamma=cfg.gamma, local_dir=args.data_local_dir, val_pct=args.val_pct,
@@ -1764,12 +2006,6 @@ def train_online(args: argparse.Namespace) -> None:
                      math_think_revision=(getattr(args, "math_think_revision", "") or None))
     train_seed = args.seed + (start_step * 997 if start_step > 0 else 0)
     val_seed = args.seed + 7
-    stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=train_seed, queue_size=6,
-                                   data_mix=args.data_mix, split="train", **stream_kw)
-    print(f'[online-v2] Data mix: {args.data_mix} (train_seed={train_seed}, val_seed={val_seed})', flush=True)
-    # v2: validation rows come from the held-out split only (never trained on); legacy: first rows of the stream
-    val_stream = (StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=val_seed, queue_size=2,
-                                        data_mix="v2", split="val", **stream_kw) if v2 else stream)
     draft_vocab_mask = None
     if args.eval_draft_vocab is not None:
         ids_dv = [int(x) for x in args.eval_draft_vocab.read_text().split()]
@@ -1778,27 +2014,38 @@ def train_online(args: argparse.Namespace) -> None:
         print(f"[online-v2] greedy eval restricted to draft vocab {args.eval_draft_vocab} ({int(draft_vocab_mask.sum())} ids)", flush=True)
     val_per_dom = max(1, args.val_samples // len(DOMAINS))
     val_cache: dict[str, list[dict]] = {d: [] for d in DOMAINS}
+    val_effort_counts: dict[str, dict[str, int]] = {}
+    val_doc_hashes: dict[str, list[str]] = {}
+    val_user_prompt_hashes: set[str] = set()
     val_tb = max(1, min(2, args.teacher_batch))
+    print(f'[online-v2] Data mix: {args.data_mix} (train_seed={train_seed}, val_seed={val_seed})', flush=True)
     print(f"[online-v2] Caching balanced val set ({val_per_dom} per domain x 4 = {val_per_dom*4} seqs, teacher_batch={val_tb})...", flush=True)
+
+    if v2:
+        val_stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=val_seed, queue_size=2,
+                                           data_mix="v2", split="val", **stream_kw)
+    else:
+        stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=train_seed, queue_size=6,
+                                       data_mix=args.data_mix, split="train", **stream_kw)
+        val_stream = stream
+
     for dom in DOMAINS:
-        seen_hashes: set[str] = set()
-        max_draws = val_per_dom * 4
-        draws = 0
-        warned_dup = False
-        dom_rows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        while len(dom_rows) < val_per_dom:
-            seq_cpu, msk_cpu, doc_cpu = val_stream.next_seq(dom)
-            draws += 1
-            seq_h = hashlib.sha1(seq_cpu.numpy().tobytes()).hexdigest()
-            rem_need = val_per_dom - len(dom_rows)
-            if seq_h in seen_hashes:
-                if draws <= max_draws - rem_need:
-                    continue
-                if not warned_dup:
-                    print(f"[online-v2] warning: held-out '{dom}' yielded duplicate row after {draws} draws", flush=True)
-                    warned_dup = True
-            seen_hashes.add(seq_h)
-            dom_rows.append((seq_cpu, msk_cpu, doc_cpu))
+        dom_rows, dom_eff_cnt, dom_hashes = collect_stratified_val_domain_rows(
+            lambda d=dom: val_stream.next_seq(d),
+            val_per_dom,
+            tokenizer,
+            stratify_efforts=v2,
+            domain=dom,
+        )
+        val_effort_counts[dom] = dom_eff_cnt
+        val_doc_hashes[dom] = dom_hashes
+        if v2:
+            for seq_cpu, _, _ in dom_rows:
+                u_h = data_v2.user_prompt_hash_from_ids(
+                    seq_cpu.tolist(), val_stream._user_prefix, val_stream._im_end_id, tokenizer
+                )
+                if u_h:
+                    val_user_prompt_hashes.add(u_h)
         dom_rows.sort(key=lambda r: int(r[0].shape[0]))
         for vi in range(0, len(dom_rows), val_tb):
             grp = dom_rows[vi : vi + val_tb]
@@ -1819,8 +2066,20 @@ def train_online(args: argparse.Namespace) -> None:
             del samples_gpu
     if v2:
         val_stream.close()
+        stream = StratifiedTokenStream(tokenizer=tokenizer, seq_len=args.seq_len, seed=train_seed, queue_size=6,
+                                       data_mix=args.data_mix, split="train",
+                                       exclude_user_prompt_hashes=val_user_prompt_hashes, **stream_kw)
+    meta["val_effort_counts"] = val_effort_counts
+    meta["val_doc_hashes"] = val_doc_hashes
+    meta["val_user_prompt_exclusion_count"] = len(val_user_prompt_hashes)
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     torch.cuda.empty_cache()
-    print(f"[online-v2] Val set ready. Starting stratified online training for {args.steps} steps!", flush=True)
+    print(
+        f"[online-v2] Val set ready (effort_counts={val_effort_counts} | "
+        f"cross_source_exclusion_hashes={len(val_user_prompt_hashes)}). "
+        f"Starting stratified online training for {args.steps} steps!",
+        flush=True,
+    )
 
     def build_anchor_inputs(sample: dict, anchors: torch.Tensor, is_eval: bool = False):
         input_ids = sample["input_ids"]
@@ -2092,11 +2351,60 @@ def train_online(args: argparse.Namespace) -> None:
     failed = False
     nonfinite_streak = 0
     last_loss = float("nan")
+    last_lr = float(args.lr)
     last_tau, last_slots = 1.0, [0.0] * cfg.gamma
     last_dom_train_tau: dict[str, float] = {}
     best_path = out_dir / "best.safetensors"
     ckpt_meta = build_checkpoint_metadata(cfg)
     ar_conf_max = max(0, int(getattr(args, "ar_conf_max_chunks", 1)))
+
+    def _build_ckpt_payload(step_val: int) -> dict:
+        return {
+            "model": raw_drafter.state_dict(),
+            "optimizer": opt.state_dict(),
+            "step": step_val,
+            "successful_steps": successful_steps,
+            "skipped_steps": skipped_steps,
+            "best_tau": best_tau,
+            "best_step": best_step,
+            "config_fingerprint": resume_fp,
+            "total_teacher_tokens": total_teacher_tokens,
+            "total_draft_tokens": total_draft_tokens,
+            "elapsed_sec": elapsed_offset + (time.time() - t0),
+            "last_lr": float(last_lr),
+            "prev_total_steps": int(args.steps),
+            "extend_from_step": int(lr_kw.get("extend_from_step", 0)),
+            "extend_from_lr": float(lr_kw.get("extend_from_lr", 0.0)),
+        }
+
+    def _write_resume_meta(step_val: int) -> None:
+        meta_file = ckpt_dir / "resume_state.meta.json"
+        tmp_meta = ckpt_dir / "resume_state.meta.json.tmp"
+        tmp_meta.write_text(
+            json.dumps(
+                {
+                    "step": int(step_val),
+                    "target_steps": int(args.steps),
+                    "last_lr": float(last_lr),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_meta, meta_file)
+
+    pre_decay_step = (
+        _wsd_pre_decay_step(
+            int(args.steps),
+            int(args.warmup_steps),
+            int(getattr(args, "lr_decay_steps", 0)),
+            extend_from_step=int(lr_kw.get("extend_from_step", 0)),
+            extend_warmup_steps=int(lr_kw.get("extend_warmup_steps", 50)),
+        )
+        if str(getattr(args, "lr_schedule", "cosine")) == "wsd"
+        else 0
+    )
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
@@ -2164,7 +2472,8 @@ def train_online(args: argparse.Namespace) -> None:
                 break
             st = time.time()
 
-            cur_lr = compute_step_lr(float(args.lr), step, int(args.warmup_steps), int(args.steps))
+            cur_lr = compute_step_lr(float(args.lr), step, int(args.warmup_steps), int(args.steps), **lr_kw)
+            last_lr = float(cur_lr)
             if hasattr(opt, "set_lr"):
                 opt.set_lr(cur_lr)
             else:
@@ -2447,23 +2756,13 @@ def train_online(args: argparse.Namespace) -> None:
                             best_step_tag=best_step,
                         )
 
-            if args.save_every > 0 and step % args.save_every == 0:
-                _atomic_torch_save(
-                    {
-                        "model": raw_drafter.state_dict(),
-                        "optimizer": opt.state_dict(),
-                        "step": step,
-                        "successful_steps": successful_steps,
-                        "skipped_steps": skipped_steps,
-                        "best_tau": best_tau,
-                        "best_step": best_step,
-                        "config_fingerprint": resume_fp,
-                        "total_teacher_tokens": total_teacher_tokens,
-                        "total_draft_tokens": total_draft_tokens,
-                        "elapsed_sec": elapsed_offset + (time.time() - t0),
-                    },
-                    ckpt_dir / "resume_state.pt",
-                )
+            if pre_decay_step > 0 and step == pre_decay_step:
+                _atomic_torch_save(_build_ckpt_payload(step), ckpt_dir / "resume_state_pre_decay.pt")
+                print(f"[ckpt] saved step {step} resume_state_pre_decay.pt", flush=True)
+
+            if (args.save_every > 0 and step % args.save_every == 0) or step == args.steps:
+                _atomic_torch_save(_build_ckpt_payload(step), ckpt_dir / "resume_state.pt")
+                _write_resume_meta(step)
                 print(f"[ckpt] saved step {step} resume_state.pt", flush=True)
     except BaseException:
         failed = True
@@ -2473,22 +2772,8 @@ def train_online(args: argparse.Namespace) -> None:
         if not failed:
             save_weights(raw_drafter.state_dict(), out_dir / "final.safetensors", metadata=ckpt_meta)
         if stopped_by_flag and not failed and completed_step > start_step:
-            _atomic_torch_save(
-                {
-                    "model": raw_drafter.state_dict(),
-                    "optimizer": opt.state_dict(),
-                    "step": completed_step,
-                    "successful_steps": successful_steps,
-                    "skipped_steps": skipped_steps,
-                    "best_tau": best_tau,
-                    "best_step": best_step,
-                    "config_fingerprint": resume_fp,
-                    "total_teacher_tokens": total_teacher_tokens,
-                    "total_draft_tokens": total_draft_tokens,
-                    "elapsed_sec": elapsed_offset + (time.time() - t0),
-                },
-                ckpt_dir / "resume_state.pt",
-            )
+            _atomic_torch_save(_build_ckpt_payload(completed_step), ckpt_dir / "resume_state.pt")
+            _write_resume_meta(completed_step)
             print(f"[ckpt] saved step {completed_step} resume_state.pt", flush=True)
         # Ensure best.safetensors exists only if no baseline/eval best was saved yet
         best_path = out_dir / "best.safetensors"
@@ -2598,6 +2883,8 @@ def main() -> None:
                    help="Explicitly allow resuming an old checkpoint missing config_fingerprint")
     p.add_argument("--allow-non-ar-confidence-head", action="store_true",
                    help="Explicitly allow training confidence_head without --ar-conf-rollout")
+    p.add_argument("--allow-step-extension", action="store_true",
+                   help="Allow resuming past saved --steps (mutable: steps, lr_schedule, lr_decay_steps, lr_min_ratio, lr)")
     p.add_argument("--verify-resume-parity", type=Path, default=None,
                    help="Fresh-process CPU verification: load resume_state.pt strictly and verify one next optimizer step")
     p.add_argument("--start-step", type=int, default=0, help="Resume step counter seamlessly when warm-resuming from weights")
@@ -2615,6 +2902,11 @@ def main() -> None:
     p.add_argument("--loss-mode", choices=["exact", "topk"], default="topk")
     p.add_argument("--topk", type=int, default=128)
     p.add_argument("--lr", type=float, default=1.2e-4)
+    p.add_argument("--lr-schedule", choices=["cosine", "wsd", "constant"], default="cosine")
+    p.add_argument("--lr-min-ratio", type=float, default=0.1)
+    p.add_argument("--lr-decay-steps", type=int, default=0)
+    p.add_argument("--extend-lr-scale", type=float, default=0.5)
+    p.add_argument("--extend-warmup-steps", type=int, default=50)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--warmup-steps", type=int, default=50)
     p.add_argument("--eval-every", type=int, default=50)

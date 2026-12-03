@@ -403,3 +403,278 @@ def test_effort_max_tokens_override_and_session_pin_dry_run() -> None:
     assert "pinned=p6gen-en-w0-g4b" in out
     assert "effort_max_tokens=low:6144,medium:8192,xhigh:12288,none:4096" in out
     assert "chunks=0-23 keep_alive=1" in out
+
+
+def test_publish_legacy_dedup_split_decontam_and_merge_out_dir(tmp_path: Path) -> None:
+    def _rec(rid: str, prompt: str, *, domain: str = "ja-supp") -> dict:
+        return {
+            "id": rid,
+            "domain": domain,
+            "source": "s",
+            "mode": "think",
+            "reasoning_effort": "medium",
+            "finish_reason": "stop",
+            "has_think_close": True,
+            "n_answer_tokens": 8,
+            "n_comp_tokens": 30,
+            "prompt": prompt,
+            "input_ids": list(range(40)),
+            "loss_mask": [False] * 10 + [True] * 30,
+        }
+
+    # 1. Duplicate ID across non-legacy worker shards must fail (ok=False, worker_duplicate_ids==1)
+    w0 = tmp_path / "worker" / "shard_w0_0000.jsonl"
+    w1 = tmp_path / "worker" / "shard_w1_0000.jsonl"
+    w0.parent.mkdir(parents=True)
+    w0.write_text(json.dumps(_rec("dup_w", "Prompt A")) + "\n", encoding="utf-8")
+    w1.write_text(json.dumps(_rec("dup_w", "Prompt B")) + "\n", encoding="utf-8")
+    rep_wdup = pub.validate_and_dedup_shards([w0, w1], domain="ja")
+    assert rep_wdup["ok"] is False
+    assert rep_wdup["worker_duplicate_ids"] == 1
+    assert rep_wdup["legacy_duplicate_ids"] == 0
+    assert rep_wdup["duplicate_ids"] == 1
+
+    # 2. Duplicate ID across legacy JA shards succeeds (ok=True, legacy_duplicate_ids==1)
+    leg1 = tmp_path / "leg_v1" / "shard_0000.jsonl"
+    leg2 = tmp_path / "leg_t10" / "shard_0000.jsonl"
+    leg1.parent.mkdir()
+    leg2.parent.mkdir()
+    leg_row = {
+        "id": "leg_dup",
+        "domain": None,
+        "temperature": 0.6,
+        "n_answer_tokens": 12,
+        "n_comp_tokens": 20,
+        "prompt": "Legacy prompt one",
+        "input_ids": list(range(30)),
+        "loss_mask": [False] * 10 + [True] * 20,
+    }
+    leg_eval = {
+        "id": "leg_eval",
+        "domain": None,
+        "temperature": 1.0,
+        "n_answer_tokens": 12,
+        "n_comp_tokens": 20,
+        "prompt": "Eval benchmark prompt",
+        "input_ids": list(range(30)),
+        "loss_mask": [False] * 10 + [True] * 20,
+    }
+    leg1.write_text(json.dumps(leg_row) + "\n" + json.dumps(leg_eval) + "\n", encoding="utf-8")
+    leg2.write_text(json.dumps({**leg_row, "prompt": "Legacy prompt duplicate copy"}) + "\n", encoding="utf-8")
+
+    # Worker dir with one ja-supp row and one stale shard in merge-out-dir
+    wk_clean = tmp_path / "wk_clean" / "shard_w0_0000.jsonl"
+    wk_clean.parent.mkdir()
+    wk_clean.write_text(json.dumps(_rec("supp_1", "Fresh Japanese prompt")) + "\n", encoding="utf-8")
+
+    decontam = tmp_path / "decontam.jsonl"
+    decontam.write_text(json.dumps({"problem": "  eval BENCHMARK prompt "}) + "\n", encoding="utf-8")
+
+    merge_out = tmp_path / "merged_out"
+    merge_out.mkdir()
+    stale = merge_out / "shard_9999.jsonl"
+    stale.write_text("{\"stale\": true}\n", encoding="utf-8")
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "publish_domain_think_hf.py"),
+            "--domain", "ja",
+            "--local-dir", str(wk_clean.parent),
+            "--legacy-ja-dir", str(leg1.parent),
+            "--legacy-ja-dir", str(leg2.parent),
+            "--merge-out-dir", str(merge_out),
+            "--decontam-file", str(decontam),
+            "--allow-gate-warnings",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert not stale.exists()
+    rep_file = merge_out / "validation_report.json"
+    assert rep_file.is_file()
+    rep = json.loads(rep_file.read_text(encoding="utf-8"))
+    assert rep["ok"] is True
+    assert rep["worker_duplicate_ids"] == 0
+    assert rep["legacy_duplicate_ids"] == 1
+    assert rep["duplicate_ids"] == 1
+    assert rep["decontam_skipped"] == 1
+    assert rep["clean_rows"] == 2
+    assert rep["clean_total_tokens"] == 70
+    assert rep["clean_gen_tokens"] == 50
+    assert "gt_16384" in rep["lengths"]
+
+    merged_rows = [json.loads(ln) for ln in (merge_out / "shard_0000.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(merged_rows) == 2
+    assert all(r["domain"] == "ja" for r in merged_rows)
+
+
+def test_ja_26key_schema_parity_and_reversed_datasets_load(tmp_path: Path) -> None:
+    datasets = pytest.importorskip("datasets")
+
+    supp_row = {
+        "id": "supp_1",
+        "domain": "ja-supp",
+        "source": "ja-supp",
+        "subsource": "s_sub",
+        "chunk_id": 3,
+        "mode": "think",
+        "reasoning_effort": "medium",
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "top_k": 20,
+        "is_greedy": False,
+        "finish_reason": "stop",
+        "has_think_close": True,
+        "has_system": False,
+        "has_tools": False,
+        "n_prompt_tokens": 10,
+        "n_think_tokens": 12,
+        "n_answer_tokens": 8,
+        "n_comp_tokens": 20,
+        "tail_compress_ratio": 1.0,
+        "model": "Qwen/Qwen3.8-27B",
+        "prompt": "Supp prompt 1",
+        "thinking": "step",
+        "answer": "ans",
+        "input_ids": list(range(30)),
+        "loss_mask": [False] * 10 + [True] * 20,
+    }
+    legacy_row_1 = {
+        "id": "leg_1",
+        "temperature": 0.6,
+        "n_answer_tokens": 8,
+        "n_comp_tokens": 20,
+        "n_prompt_tokens": 10,
+        "n_think_tokens": 12,
+        "tail_compress_ratio": 1.0,
+        "model": "Qwen/Qwen3.8-27B",
+        "prompt": "Legacy prompt 1",
+        "thinking": "t1",
+        "answer": "a1",
+        "input_ids": list(range(30)),
+        "loss_mask": [False] * 10 + [True] * 20,
+    }
+    legacy_row_2 = {**legacy_row_1, "id": "leg_2", "prompt": "Legacy prompt 2", "chunk_id": None}
+
+    norm = pub.normalize_legacy_ja_record(legacy_row_1)
+    assert set(norm.keys()) == set(supp_row.keys())
+    assert len(norm) == 26
+    assert norm["chunk_id"] == -1
+    assert norm["has_system"] is False
+    assert norm["has_tools"] is False
+
+    wk_dir = tmp_path / "wk"
+    leg_dir = tmp_path / "leg"
+    merge_dir = tmp_path / "merged"
+    wk_dir.mkdir()
+    leg_dir.mkdir()
+    (wk_dir / "shard_w0_0000.jsonl").write_text(json.dumps(supp_row) + "\n", encoding="utf-8")
+    (leg_dir / "shard_0000.jsonl").write_text(
+        json.dumps(legacy_row_1) + "\n" + json.dumps(legacy_row_2) + "\n",
+        encoding="utf-8",
+    )
+
+    rep = pub.validate_and_dedup_shards(
+        [wk_dir / "shard_w0_0000.jsonl"],
+        domain="ja",
+        legacy_paths=[leg_dir / "shard_0000.jsonl"],
+        merge_out_dir=merge_dir,
+        shard_size=1,
+    )
+    assert rep["ok"] is True
+    assert rep["clean_rows"] == 3
+    shards = sorted(str(p) for p in merge_dir.glob("shard_*.jsonl"))
+    assert len(shards) == 3
+    rev_shards = list(reversed(shards))  # legacy-first order used to fail with int64 -> null CastError
+
+    ds_arrow = datasets.load_dataset("json", data_files=rev_shards, split="train")
+    assert len(ds_arrow) == 3
+    assert len(ds_arrow.column_names) == 26
+    assert set(ds_arrow["chunk_id"]) == {-1, 3}
+
+    ds_stream = datasets.load_dataset("json", data_files=rev_shards, split="train", streaming=True)
+    stream_rows = list(ds_stream)
+    assert len(stream_rows) == 3
+    assert [r["chunk_id"] for r in stream_rows] == [-1, -1, 3]
+
+
+def test_drop_malformed_tags_subsource_cap_and_clean_gt8192_gate(tmp_path: Path) -> None:
+    def _mk(
+        rid: str,
+        prompt: str,
+        *,
+        source: str = "s1",
+        subsource: str = "sub1",
+        effort: str = "low",
+        finish: str = "stop",
+        answer: str = "ok",
+        total_len: int = 30,
+    ) -> dict:
+        prompt_len = min(10, total_len // 3)
+        comp_len = total_len - prompt_len
+        return {
+            "id": rid,
+            "domain": "code",
+            "source": source,
+            "subsource": subsource,
+            "mode": "think",
+            "reasoning_effort": effort,
+            "finish_reason": finish,
+            "has_think_close": True,
+            "n_answer_tokens": 8,
+            "n_comp_tokens": comp_len,
+            "prompt": prompt,
+            "answer": answer,
+            "input_ids": list(range(total_len)),
+            "loss_mask": [False] * prompt_len + [True] * comp_len,
+        }
+
+    s_filter = tmp_path / "filter.jsonl"
+    filter_rows = [
+        _mk("bad_tc", "P bad tc", answer="oops </tool_call>"),
+        _mk("bad_th", "P bad th", answer="leak </think> ok"),
+        _mk("good_tc", "P good tc", answer="<tool_call>{\"a\":1}</tool_call>"),
+        _mk("swe_1", "P swe 1", source="swe-smith", subsource="swe-smith"),
+        _mk("swe_2", "P swe 2", source="swe-smith", subsource="swe-smith"),
+        _mk("swe_3", "P swe 3", source="swe-smith", subsource="swe-smith"),
+        _mk("swe_4", "P swe 4", source="swe-smith", subsource="swe-smith"),
+    ]
+    s_filter.write_text("".join(json.dumps(r) + "\n" for r in filter_rows), encoding="utf-8")
+
+    rep_f = pub.validate_and_dedup_shards(
+        [s_filter],
+        domain="code",
+        effort_mix_spec="low:1.0,medium:0.0,xhigh:0.0",
+        max_subsource_rows=pub.parse_subsource_caps(["swe-smith:2"]),
+        drop_malformed_tags=True,
+    )
+    assert rep_f["ok"] is True
+    assert rep_f["malformed_tag_skipped"] == 2
+    assert rep_f["subsource_cap_skipped"] == 2
+    assert rep_f["clean_rows"] == 3
+
+    # Verify gate_warnings uses clean_gt_8192 instead of raw length-truncated >8192 rows
+    s_gate = tmp_path / "gate.jsonl"
+    gate_rows: list[dict] = []
+    for i in range(10):
+        gate_rows.append(_mk(f"cl_l_{i}", f"PL {i}", effort="low", total_len=200))
+    for i in range(8):
+        gate_rows.append(_mk(f"cl_m_{i}", f"PM {i}", effort="medium", total_len=200))
+    for i in range(3):
+        gate_rows.append(_mk(f"cl_x_{i}", f"PX {i}", effort="xhigh", total_len=200))
+    for i in range(2):
+        gate_rows.append(_mk(f"cl_long_{i}", f"PLong {i}", effort="low", total_len=8300))
+    for i in range(5):
+        gate_rows.append(_mk(f"tr_{i}", f"PT {i}", effort="xhigh", finish="length", total_len=8300))
+    s_gate.write_text("".join(json.dumps(r) + "\n" for r in gate_rows), encoding="utf-8")
+
+    rep_g = pub.validate_and_dedup_shards(
+        [s_gate],
+        domain="code",
+        effort_mix_spec="low:0.50,medium:0.35,xhigh:0.15",
+    )
+    assert rep_g["lengths"]["gt_8192"] == 7  # 7/28 = 25.0% raw > 20%
+    assert rep_g["lengths"]["clean_gt_8192"] == 2  # 2/28 = 7.1% clean < 20%
+    assert rep_g["gate_warnings"] == []

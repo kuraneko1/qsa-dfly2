@@ -1138,3 +1138,191 @@ def test_loss_stats_breakdown_and_corr_layer_upper_clamp() -> None:
     assert total_parts == pytest.approx(float(loss.detach().item()), abs=1e-5)
 
 
+def test_lr_schedules_wsd_extension_and_resume_fingerprint() -> None:
+    import train_dfly2_online as tdo
+
+    # 1. Constant + WSD plateau/decay + pre-decay checkpoint step
+    assert tdo.compute_step_lr(8e-5, 500, 80, 1500, schedule="constant") == pytest.approx(8e-5)
+    assert tdo._wsd_pre_decay_step(1500, 80, 250) == 1250
+    assert tdo.compute_step_lr(8e-5, 40, 80, 1500, schedule="wsd", decay_steps=250) == pytest.approx(4e-5)
+    assert tdo.compute_step_lr(8e-5, 80, 80, 1500, schedule="wsd", decay_steps=250) == pytest.approx(8e-5)
+    assert tdo.compute_step_lr(8e-5, 1250, 80, 1500, schedule="wsd", decay_steps=250) == pytest.approx(8e-5)
+    assert tdo.compute_step_lr(8e-5, 1500, 80, 1500, schedule="wsd", decay_steps=250) == pytest.approx(8e-6)
+
+    # 2. Cosine & WSD extensions from decayed step 1500 -> 3000
+    assert tdo.compute_step_lr(
+        8e-5, 1525, 80, 3000, schedule="cosine", extend_from_step=1500, extend_from_lr=8e-6, extend_lr_scale=0.5, extend_warmup_steps=50
+    ) == pytest.approx(2.4e-5)
+    assert tdo.compute_step_lr(
+        8e-5, 1550, 80, 3000, schedule="cosine", extend_from_step=1500, extend_from_lr=8e-6, extend_lr_scale=0.5, extend_warmup_steps=50
+    ) == pytest.approx(4e-5)
+    assert tdo.compute_step_lr(
+        8e-5, 3000, 80, 3000, schedule="cosine", extend_from_step=1500, extend_from_lr=8e-6, extend_lr_scale=0.5, extend_warmup_steps=50
+    ) == pytest.approx(8e-6)
+
+    assert tdo._wsd_pre_decay_step(3000, 80, 250, extend_from_step=1500, extend_warmup_steps=50) == 2750
+    assert tdo.compute_step_lr(
+        8e-5, 1550, 80, 3000, schedule="wsd", decay_steps=250, extend_from_step=1500, extend_from_lr=8e-6, extend_lr_scale=0.5, extend_warmup_steps=50
+    ) == pytest.approx(4e-5)
+    assert tdo.compute_step_lr(
+        8e-5, 2750, 80, 3000, schedule="wsd", decay_steps=250, extend_from_step=1500, extend_from_lr=8e-6, extend_lr_scale=0.5, extend_warmup_steps=50
+    ) == pytest.approx(4e-5)
+    assert tdo.compute_step_lr(
+        8e-5, 3000, 80, 3000, schedule="wsd", decay_steps=250, extend_from_step=1500, extend_from_lr=8e-6, extend_lr_scale=0.5, extend_warmup_steps=50
+    ) == pytest.approx(8e-6)
+
+    # 3. _lr_kwargs_from_args for pre-decay resume vs decayed resume vs preemption retry
+    ext_args = argparse.Namespace(
+        lr=8e-5, steps=3000, lr_schedule="wsd", lr_min_ratio=0.1, lr_decay_steps=250,
+        allow_step_extension=True, extend_lr_scale=0.5, extend_warmup_steps=50,
+    )
+    kw_pre = tdo._lr_kwargs_from_args(
+        ext_args, saved_step=1250, saved_fp={"steps": 1500, "warmup_steps": 80}, saved_last_lr=8e-5
+    )
+    assert kw_pre["extend_from_step"] == 0
+    assert tdo.compute_step_lr(8e-5, 1251, 80, 3000, **kw_pre) == pytest.approx(8e-5)
+
+    kw_dec = tdo._lr_kwargs_from_args(
+        ext_args, saved_step=1500, saved_fp={"steps": 1500, "warmup_steps": 80}, saved_last_lr=8e-6
+    )
+    assert kw_dec["extend_from_step"] == 1500 and kw_dec["extend_from_lr"] == pytest.approx(8e-6)
+
+    kw_preempt = tdo._lr_kwargs_from_args(
+        ext_args, saved_step=2000, saved_fp={"steps": 3000, "warmup_steps": 80}, saved_last_lr=4e-5,
+        saved_extend_from_step=1500, saved_extend_from_lr=8e-6,
+    )
+    assert kw_preempt["extend_from_step"] == 1500 and kw_preempt["extend_from_lr"] == pytest.approx(8e-6)
+
+    # 4. verify_resume_fingerprint rules
+    fp1500 = tdo.build_resume_fingerprint(
+        argparse.Namespace(
+            data_mix="v2",
+            loss_mode="e2e_kl_ce",
+            dpace_target="both",
+            teacher_top_k=0,
+            teacher_top_p=1.0,
+            ja_nothink_weight=0.0,
+            select_metric="ar_greedy_tau",
+            reinit_mtp_fusion=False,
+            seq_len=16384,
+            weight_decay=0.01,
+            seed=5001,
+            steps=1500,
+            lr=8e-5,
+            lr_schedule="wsd",
+            lr_min_ratio=0.1,
+            lr_decay_steps=250,
+            warmup_steps=80,
+            val_pct=1.0,
+        )
+    )
+    fp3000 = {**fp1500, "steps": 3000, "lr_schedule": "cosine", "lr_decay_steps": 0, "lr": 4e-5}
+    with pytest.raises(ValueError, match="mismatch"):
+        tdo.verify_resume_fingerprint(fp1500, fp3000, allow_step_extension=False)
+    tdo.verify_resume_fingerprint(fp1500, fp3000, allow_step_extension=True)
+    tdo.verify_resume_fingerprint(fp3000, fp3000, allow_step_extension=True)  # preemption retry exact match
+    with pytest.raises(ValueError, match="> saved steps"):
+        tdo.verify_resume_fingerprint(fp3000, {**fp3000, "steps": 2000}, allow_step_extension=True)
+    with pytest.raises(ValueError, match="immutable"):
+        tdo.verify_resume_fingerprint(fp1500, {**fp3000, "seed": 9999}, allow_step_extension=True)
+
+
+def test_collect_stratified_val_domain_rows_and_phase6c_modal_presets(monkeypatch) -> None:
+    import train_dfly2_online as tdo
+
+    class _CharTok:
+        SPECIAL = ["<|im_start|>", "<|im_end|>", "<think>", "</think>"]
+
+        def encode(self, text, add_special_tokens=False):
+            out, i = [], 0
+            while i < len(text):
+                for j, sp in enumerate(self.SPECIAL):
+                    if text.startswith(sp, i):
+                        out.append(100000 + j)
+                        i += len(sp)
+                        break
+                else:
+                    out.append(ord(text[i]))
+                    i += 1
+            return out
+
+    tok = _CharTok()
+    samples = []
+    for idx in range(20):
+        eff, think = (("none", False), ("low", True), ("medium", True), ("xhigh", True))[idx % 4]
+        doc = dv.encode_chat(tok, f"k{idx}", "src", f"Q {idx}", "s" if think else "", f"A {idx}", think=think, reasoning_effort=eff)
+        assert doc is not None
+        samples.append((torch.tensor(doc.ids), torch.tensor(doc.mask), torch.zeros(len(doc.ids), dtype=torch.long)))
+
+    it_mixed = iter([samples[0], *samples])  # include duplicate at start
+    sel, counts, hashes = tdo.collect_stratified_val_domain_rows(lambda: next(it_mixed), 8, tok, stratify_efforts=True, domain="en")
+    assert len(sel) == 8 and len(set(hashes)) == 8
+    assert set(counts.keys()) == {"none", "low", "medium", "xhigh"}
+
+    only_med = []
+    for idx in range(64):
+        doc = dv.encode_chat(tok, f"m{idx}", "src", f"QM {idx}", "s", "A", think=True, reasoning_effort="medium")
+        assert doc is not None
+        only_med.append((torch.tensor(doc.ids), torch.tensor(doc.mask), torch.zeros(len(doc.ids), dtype=torch.long)))
+    it_med = iter(only_med)
+    sel_fb, counts_fb, _ = tdo.collect_stratified_val_domain_rows(lambda: next(it_med), 8, tok, stratify_efforts=True, domain="math")
+    assert len(sel_fb) == 8 and counts_fb == {"medium": 8}
+
+    # Phase 6C Modal preset tests
+    fake_modal = types.ModuleType("modal")
+    fake_modal.App = lambda *a, **k: types.SimpleNamespace(function=lambda **_: (lambda fn: fn), local_entrypoint=lambda: (lambda fn: fn))
+    fake_modal.Volume = types.SimpleNamespace(from_name=lambda *a, **k: None)
+    fake_modal.Secret = types.SimpleNamespace(from_dict=lambda *a, **k: None)
+    fake_img = types.SimpleNamespace(**{k: (lambda *a, **k: fake_img) for k in ("apt_install", "run_commands", "pip_install", "add_local_dir")})
+    fake_modal.Image = types.SimpleNamespace(from_registry=lambda *a, **k: fake_img)
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.delitem(sys.modules, "modal_train_phase5", raising=False)
+    try:
+        mtp = importlib.import_module("modal_train_phase5")
+        base_ids = dict(
+            ja_think_hf_id="higa2515/p6-ja-qwen38-27b",
+            ja_think_revision="rev0",
+            en_think_hf_id="higa2515/p6-en-qwen38-27b",
+            en_think_revision="rev1",
+            code_think_hf_id="higa2515/p6-code-qwen38-27b",
+            code_think_revision="rev2",
+            math_think_hf_id="higa2515/p6-math-qwen38-27b",
+            math_think_revision="rev3",
+        )
+        # Non-smoke requires explicit ja_think_hf_id as well as en/code/math IDs & revisions
+        no_ja = {k: v for k, v in base_ids.items() if k != "ja_think_hf_id"}
+        with pytest.raises(ValueError, match="ja_think_hf_id"):
+            mtp.resolve_modal_config({"preset": "phase6-c-angelspec", **no_ja}, smoke=False)
+
+        c6a = mtp.resolve_modal_config({"preset": "phase6-c-angelspec", **base_ids}, smoke=False)
+        assert c6a["seq_len"] == 16384 and c6a["val_samples"] == 64
+        assert c6a["ja_nothink_weight"] == pytest.approx(0.0)
+        assert c6a["en_own_weight"] == pytest.approx(0.60)
+        assert c6a["code_own_weight"] == pytest.approx(0.70)
+        assert c6a["math_own_weight"] == pytest.approx(0.70)
+        assert c6a["lr_schedule"] == "wsd" and c6a["lr_decay_steps"] == 250
+
+        c6c = mtp.resolve_modal_config({"preset": "phase6-c-compat", **base_ids}, smoke=False)
+        assert c6c["run_id"] == "dfly2-p6c-compat" and c6c["seq_len"] == 16384 and c6c["lr_schedule"] == "wsd"
+
+        c_smoke = mtp.resolve_modal_config({"preset": "phase6-c-angelspec"}, smoke=True)
+        assert c_smoke["run_id"] == "dfly2-p6c-angelspec-smoke"
+        assert c_smoke["steps"] == 20 and c_smoke["val_samples"] == 16
+
+        c_ext = mtp.resolve_modal_config(
+            {
+                "preset": "phase6-c-angelspec",
+                **base_ids,
+                "steps": 3000,
+                "allow_step_extension": True,
+                "resume_from_pre_decay": True,
+            },
+            smoke=False,
+        )
+        assert c_ext["steps"] == 3000
+        assert c_ext["allow_step_extension"] is True
+        assert c_ext["resume_from_pre_decay"] is True
+    finally:
+        sys.modules.pop("modal_train_phase5", None)
+
+

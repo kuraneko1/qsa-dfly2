@@ -257,11 +257,19 @@ _VOL_ROOT = Path("/vol")
 _BASE_DEFAULTS: dict[str, object] = {
     "preset": "none",
     "run_id": "dfly2-p5",
+    "seq_len": 8192,
     "steps": 1500,
     "eval_every": 100,
     "save_every": 250,
     "val_samples": 32,
     "lr": 8e-5,
+    "lr_schedule": "cosine",
+    "lr_min_ratio": 0.1,
+    "lr_decay_steps": 0,
+    "allow_step_extension": False,
+    "resume_from_pre_decay": False,
+    "extend_lr_scale": 0.5,
+    "extend_warmup_steps": 50,
     "weight_decay": 0.01,
     "warmup_steps": 80,
     "teacher_batch": 2,
@@ -321,6 +329,7 @@ _BASE_DEFAULTS: dict[str, object] = {
 PHASE6_PRESETS: dict[str, dict[str, object]] = {
     "phase6-compat": {
         "run_id": "dfly2-p6-compat",
+        "val_samples": 64,
         "paired_layers": "51,55,59",
         "gamma": 5,
         "mtp_fusion_mode": "slot0",
@@ -344,6 +353,7 @@ PHASE6_PRESETS: dict[str, dict[str, object]] = {
     },
     "phase6-l63-ablation": {
         "run_id": "dfly2-p6-l63-ablation",
+        "val_samples": 64,
         "paired_layers": "51,55,59,63",
         "gamma": 5,
         "mtp_fusion_mode": "slot0",
@@ -366,6 +376,7 @@ PHASE6_PRESETS: dict[str, dict[str, object]] = {
     },
     "phase6-angelspec": {
         "run_id": "dfly2-p6-angelspec",
+        "val_samples": 64,
         "paired_layers": "47,51,55,59,63",
         "gamma": 6,
         "mtp_fusion_mode": "broadcast",
@@ -391,6 +402,38 @@ PHASE6_PRESETS: dict[str, dict[str, object]] = {
         "argmax_ce_weight": 0.0,
         "no_warm_start": True,
     },
+}
+
+PHASE6_PRESETS["phase6-c-compat"] = {
+    **PHASE6_PRESETS["phase6-compat"],
+    "run_id": "dfly2-p6c-compat",
+    "seq_len": 16384,
+    "val_samples": 64,
+    "ja_think_hf_id": "",
+    "ja_nothink_weight": 0.0,
+    "en_own_weight": 0.60,
+    "code_own_weight": 0.70,
+    "math_own_weight": 0.70,
+    "lr_schedule": "wsd",
+    "lr_decay_steps": 250,
+    "save_every": 250,
+    "eval_every": 100,
+}
+
+PHASE6_PRESETS["phase6-c-angelspec"] = {
+    **PHASE6_PRESETS["phase6-angelspec"],
+    "run_id": "dfly2-p6c-angelspec",
+    "seq_len": 16384,
+    "val_samples": 64,
+    "ja_think_hf_id": "",
+    "ja_nothink_weight": 0.0,
+    "en_own_weight": 0.60,
+    "code_own_weight": 0.70,
+    "math_own_weight": 0.70,
+    "lr_schedule": "wsd",
+    "lr_decay_steps": 250,
+    "save_every": 250,
+    "eval_every": 100,
 }
 
 
@@ -433,16 +476,36 @@ def resolve_modal_config(
         warmup_steps=warmup_steps,
         max_wall_min=max_wall_min,
     )
+    if preset.startswith("phase6-c") and not smoke:
+        missing = [
+            k for k in (
+                "ja_think_hf_id", "en_think_hf_id", "code_think_hf_id", "math_think_hf_id",
+                "ja_think_revision", "en_think_revision", "code_think_revision", "math_think_revision",
+            )
+            if not str(out.get(k) or "").strip()
+        ]
+        if missing:
+            raise ValueError(
+                f"Preset {preset!r} (non-smoke) requires explicit pinned dataset IDs/revisions; missing: {missing}"
+            )
     return out
 
 
 def _execute_train(
     run_id: str = "dfly2-p5",
+    seq_len: int = 8192,
     steps: int = 1500,
     eval_every: int = 100,
     save_every: int = 250,
     val_samples: int = 32,
     lr: float = 8e-5,
+    lr_schedule: str = "cosine",
+    lr_min_ratio: float = 0.1,
+    lr_decay_steps: int = 0,
+    allow_step_extension: bool = False,
+    resume_from_pre_decay: bool = False,
+    extend_lr_scale: float = 0.5,
+    extend_warmup_steps: int = 50,
     weight_decay: float = 0.01,
     warmup_steps: int = 80,
     teacher_batch: int = 2,
@@ -572,12 +635,26 @@ def _execute_train(
 
         warm_path = warm_dir / "best.safetensors"
         resume_ckpt = out_dir / "checkpoints" / "resume_state.pt"
-        if not is_smoke and not resume_ckpt.exists() and (out_dir / "best.safetensors").exists():
+        pre_decay_ckpt = out_dir / "checkpoints" / "resume_state_pre_decay.pt"
+        resume_meta = out_dir / "checkpoints" / "resume_state.meta.json"
+        chosen_resume: Path | None = None
+        if resume_from_pre_decay and pre_decay_ckpt.exists():
+            meta_target_steps = 0
+            if resume_meta.exists():
+                try:
+                    meta_target_steps = int(json.loads(resume_meta.read_text(encoding="utf-8")).get("target_steps", 0))
+                except Exception:
+                    meta_target_steps = 0
+            if (not resume_ckpt.exists()) or (0 < meta_target_steps < steps):
+                chosen_resume = pre_decay_ckpt
+        if chosen_resume is None and resume_ckpt.exists():
+            chosen_resume = resume_ckpt
+        if not is_smoke and chosen_resume is None and (out_dir / "best.safetensors").exists():
             raise RuntimeError(
                 f"Refusing to overwrite existing {out_dir / 'best.safetensors'} without {resume_ckpt}; "
                 f"choose a new --run-id or clean {out_dir} first."
             )
-        if not no_warm_start and not resume_ckpt.exists():
+        if not no_warm_start and chosen_resume is None:
             if not warm_start_gdrive:
                 if not warm_path.exists():
                     raise FileNotFoundError("No /vol/warmstart/best.safetensors and warm_start_gdrive is empty")
@@ -600,7 +677,7 @@ def _execute_train(
             "--model-id", "higa2515/Qwen3.8-27B-QSA-BF16",
             "--out-dir", str(out_dir),
             "--run-id", run_id,
-            "--seq-len", "8192",
+            "--seq-len", str(seq_len),
             "--seq-buckets", "1024,2048,4096,8192,16384",
             "--val-pct", "1.0",
             "--max-pos-offset", str(max_pos_offset),
@@ -654,6 +731,11 @@ def _execute_train(
             "--fp8-teacher-granularity", "per_row",
             "--fp8-drafter",
             "--lr", str(lr),
+            "--lr-schedule", str(lr_schedule),
+            "--lr-min-ratio", str(lr_min_ratio),
+            "--lr-decay-steps", str(lr_decay_steps),
+            "--extend-lr-scale", str(extend_lr_scale),
+            "--extend-warmup-steps", str(extend_warmup_steps),
             "--weight-decay", str(weight_decay),
             "--warmup-steps", str(warmup_steps),
             "--eval-every", str(eval_every),
@@ -680,8 +762,11 @@ def _execute_train(
             cmd.append("--wakeup-dead-gates")
         if ar_conf_rollout:
             cmd.append("--ar-conf-rollout")
-        if resume_ckpt.exists():
-            cmd.extend(["--resume", str(resume_ckpt)])
+        if allow_step_extension:
+            cmd.append("--allow-step-extension")
+        if chosen_resume is not None:
+            print(f"[modal] resuming trainer from {chosen_resume}", flush=True)
+            cmd.extend(["--resume", str(chosen_resume)])
         elif not no_warm_start and warm_path.exists():
             cmd.extend(["--init-weights", str(warm_path)])
         if reinit_mtp_fusion:
@@ -817,7 +902,7 @@ def _resolve_params(
             eval_every = 10
         if "save_every" not in exp and save_every == 250:
             save_every = 20
-        if "val_samples" not in exp and val_samples == 32:
+        if "val_samples" not in exp and val_samples in (32, 64):
             val_samples = 16
         if "warmup_steps" not in exp and warmup_steps == 80:
             warmup_steps = 10
@@ -839,9 +924,9 @@ def _print_dry_run(cfg: dict, smoke: bool) -> None:
     print(f"TIMEOUT / WALLCAP : modal timeout={timeout_min}m | trainer --max-wall-min={cfg['max_wall_min']:.0f}m")
     print(f"RUN_ID / STEPS    : {cfg['run_id']} / {cfg['steps']} (eval_every={cfg['eval_every']}, save_every={cfg['save_every']}, val_samples={cfg['val_samples']}, seed={cfg['seed']})")
     print(f"ARCH / GATES      : layers={cfg['paired_layers']} gamma={cfg['gamma']} fusion={cfg['mtp_fusion_mode']} causal={cfg['causal_attn']} conf_head={cfg['enable_confidence_head']} wakeup={cfg['wakeup_dead_gates']} (inj={cfg['inj_gate_init']}, blk={cfg['block_gate_bias_init']})")
-    print(f"OPT / LR / WD     : opt={cfg['optimizer']} lr={cfg['lr']} (new_x{cfg['new_module_lr_scale']}) wd={cfg['weight_decay']} muon_wd={cfg['muon_weight_decay']} beta2={cfg['adam_beta2']} warmup={cfg['warmup_steps']} prec={cfg['optimizer_precision']}")
-    print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, chunk_blocks={cfg['chunk_blocks']}, early_boost={cfg['early_anchor_boost']}@{cfg['early_anchor_window']}, 1024 anchors/seq")
-    print(f"DATA_MIX          : v2 (ja_think={cfg['ja_think_hf_id']}, en={cfg['en_think_hf_id'] or 'legacy'}@{cfg['en_own_weight']}, code={cfg['code_think_hf_id'] or 'legacy'}@{cfg['code_own_weight']}, math={cfg['math_think_hf_id'] or 'legacy'}@{cfg['math_own_weight']})")
+    print(f"OPT / LR / WD     : opt={cfg['optimizer']} lr={cfg['lr']} (new_x{cfg['new_module_lr_scale']}) sched={cfg.get('lr_schedule', 'cosine')}(min={cfg.get('lr_min_ratio', 0.1)}, decay={cfg.get('lr_decay_steps', 0)}, extend={cfg.get('allow_step_extension', False)}, pre_decay={cfg.get('resume_from_pre_decay', False)}) wd={cfg['weight_decay']} muon_wd={cfg['muon_weight_decay']} beta2={cfg['adam_beta2']} warmup={cfg['warmup_steps']} prec={cfg['optimizer_precision']}")
+    print(f"BATCHING          : teacher_batch={cfg['teacher_batch']}, anchor_batch={cfg['anchor_batch']}, seq_len={cfg.get('seq_len', 16384)}, chunk_blocks={cfg['chunk_blocks']}, early_boost={cfg['early_anchor_boost']}@{cfg['early_anchor_window']}, 1024 anchors/seq")
+    print(f"DATA_MIX          : v2 (ja_think={cfg['ja_think_hf_id']}[nothink={cfg.get('ja_nothink_weight', 0.10)}], en={cfg['en_think_hf_id'] or 'legacy'}@{cfg['en_own_weight']}, code={cfg['code_think_hf_id'] or 'legacy'}@{cfg['code_own_weight']}, math={cfg['math_think_hf_id'] or 'legacy'}@{cfg['math_own_weight']})")
     print(f"LOSS / EVAL       : {cfg['loss_mode']} e2e_tv={cfg['e2e_tv_weight']} conf_w={cfg['confidence_head_weight']}(sem={cfg['confidence_semantics']},ar={cfg['ar_conf_rollout']},max={cfg['ar_conf_max_chunks']}) argmax_ce={cfg['argmax_ce_weight']} dpace={cfg['dpace_target']} | select={cfg['select_metric']} (T=1.0 k=20 p=0.95)")
     print(f"WARM_START        : {'DISABLED' if cfg['no_warm_start'] else cfg['warm_start_gdrive']}")
     print(f"GDRIVE_DEST       : {cfg['gdrive_dest'] or 'Modal Volume only (/vol/runs/' + cfg['run_id'] + ')'}")
@@ -866,8 +951,16 @@ def main(
     lr: float | None = None,
     weight_decay: float | None = None,
     warmup_steps: int | None = None,
+    lr_schedule: str | None = None,
+    lr_min_ratio: float | None = None,
+    lr_decay_steps: int | None = None,
+    allow_step_extension: bool | None = None,
+    resume_from_pre_decay: bool | None = None,
+    extend_lr_scale: float | None = None,
+    extend_warmup_steps: int | None = None,
     teacher_batch: int | None = None,
     anchor_batch: int | None = None,
+    seq_len: int | None = None,
     chunk_blocks: int | None = None,
     loss_mode: str | None = None,
     argmax_ce_weight: float | None = None,
@@ -929,8 +1022,16 @@ def main(
         lr=lr,
         weight_decay=weight_decay,
         warmup_steps=warmup_steps,
+        lr_schedule=lr_schedule,
+        lr_min_ratio=lr_min_ratio,
+        lr_decay_steps=lr_decay_steps,
+        allow_step_extension=allow_step_extension,
+        resume_from_pre_decay=resume_from_pre_decay,
+        extend_lr_scale=extend_lr_scale,
+        extend_warmup_steps=extend_warmup_steps,
         teacher_batch=teacher_batch,
         anchor_batch=anchor_batch,
+        seq_len=seq_len,
         chunk_blocks=chunk_blocks,
         loss_mode=loss_mode,
         argmax_ce_weight=argmax_ce_weight,
@@ -1005,7 +1106,14 @@ if __name__ == "__main__":
     ap.add_argument("--dry-run", action="store_true", default=False)
     ap.add_argument(
         "--preset",
-        choices=["none", "phase6-compat", "phase6-l63-ablation", "phase6-angelspec"],
+        choices=[
+            "none",
+            "phase6-compat",
+            "phase6-l63-ablation",
+            "phase6-angelspec",
+            "phase6-c-compat",
+            "phase6-c-angelspec",
+        ],
         default="none",
     )
     ap.add_argument("--run-id")
@@ -1016,8 +1124,16 @@ if __name__ == "__main__":
     ap.add_argument("--lr", type=float)
     ap.add_argument("--weight-decay", type=float)
     ap.add_argument("--warmup-steps", type=int)
+    ap.add_argument("--lr-schedule", choices=["cosine", "wsd", "constant"])
+    ap.add_argument("--lr-min-ratio", type=float)
+    ap.add_argument("--lr-decay-steps", type=int)
+    ap.add_argument("--allow-step-extension", action="store_true")
+    ap.add_argument("--resume-from-pre-decay", action="store_true")
+    ap.add_argument("--extend-lr-scale", type=float)
+    ap.add_argument("--extend-warmup-steps", type=int)
     ap.add_argument("--teacher-batch", type=int)
     ap.add_argument("--anchor-batch", type=int)
+    ap.add_argument("--seq-len", type=int)
     ap.add_argument("--chunk-blocks", type=int)
     ap.add_argument("--loss-mode")
     ap.add_argument("--argmax-ce-weight", type=float)

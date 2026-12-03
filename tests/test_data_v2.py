@@ -1065,3 +1065,94 @@ def test_master_weight_state_dict_cpu_isolated_and_modal_final_commit_retries(tm
         assert calls == 4
     finally:
         sys.modules.pop("modal_train_phase5", None)
+
+
+def test_mero_medium_vs_ukisai_xhigh_effort():
+    tok = CharTok()
+    srcs_en = {s.name: s for s, _ in dv.make_sources()["en"]}
+    mero_conv = srcs_en["mero_en"].conv
+    ukisai_conv = srcs_en["ukisai"].conv
+
+    doc_mero = mero_conv(
+        {"messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "<think>t</think>hi"}]},
+        tok,
+    )
+    doc_ukisai = ukisai_conv(
+        {
+            "trial_name": "t1",
+            "conversations": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "<think>t</think>hi"}],
+        },
+        tok,
+    )
+    assert doc_mero is not None and doc_ukisai is not None
+
+    pref_med = tok.encode(dv.render_prompt("Hello", think=True, reasoning_effort="medium"))
+    pref_xh = tok.encode(dv.render_prompt("Hello", think=True, reasoning_effort="xhigh"))
+    xh_marker = tok.encode(dv.REASONING_INSTRUCTIONS["xhigh"])
+    assert doc_mero.ids[: len(pref_med)] == pref_med
+    assert dv._find_subseq(doc_mero.ids, xh_marker) == -1
+    assert doc_ukisai.ids[: len(pref_xh)] == pref_xh
+    assert dv._find_subseq(doc_ukisai.ids, xh_marker) >= 0
+
+
+def test_user_prompt_hash_effort_inference_and_stream_exclusion(monkeypatch):
+    class _DecTok(CharTok):
+        def decode(self, ids, skip_special_tokens=False):
+            inv = {100000 + i: sp for i, sp in enumerate(self.SPECIAL)}
+            return "".join(inv[x] if x in inv else chr(x) for x in ids)
+
+    char_tok = CharTok()
+    dec_tok = _DecTok()
+    user_prefix = char_tok.encode("<|im_start|>user\n", add_special_tokens=False)
+    im_end_id = char_tok.encode("<|im_end|>", add_special_tokens=False)[0]
+
+    for tok in (char_tok, dec_tok):
+        for eff, think in (("none", False), ("low", True), ("medium", True), ("xhigh", True)):
+            doc = dv.encode_chat(
+                tok,
+                f"k_{eff}",
+                "src",
+                f"Solve   Task {eff}",
+                "step" if think else "",
+                "done",
+                think=think,
+                reasoning_effort=eff,
+            )
+            assert doc is not None
+            assert dv.infer_effort_bucket_from_ids(doc.ids, doc.mask, tok) == eff
+
+    d1 = dv.encode_chat(dec_tok, "k1", "s", "  Hello   WORLD ", "step", "ans", think=True, reasoning_effort="low")
+    d2 = dv.encode_chat(dec_tok, "k2", "s", "hello world", "other", "ans2", think=True, reasoning_effort="xhigh")
+    assert d1 is not None and d2 is not None
+    turn_ids = dv.extract_user_turn_ids(d1.ids, user_prefix, im_end_id)
+    assert turn_ids == dec_tok.encode("Hello   WORLD", add_special_tokens=False)
+    h1 = dv.user_prompt_hash_from_ids(d1.ids, user_prefix, im_end_id, dec_tok)
+    h2 = dv.user_prompt_hash_from_ids(d2.ids, user_prefix, im_end_id, dec_tok)
+    assert h1 is not None and h1 == h2
+    assert dv.user_prompt_hash_from_ids(d1.ids, user_prefix, im_end_id, char_tok) is not None
+
+    fresh = dv.encode_chat(dec_tok, "k_ok", "s", "Completely fresh prompt", "step", "ans", think=True, reasoning_effort="medium")
+    assert fresh is not None
+    rows_by_dom = {
+        "math": [
+            (d2.ids, d2.mask, [0] * len(d2.ids)),  # collides with d1 prompt hash -> skipped
+            (fresh.ids, fresh.mask, [0] * len(fresh.ids)),
+        ],
+        "code": [(fresh.ids, fresh.mask, [0] * len(fresh.ids))],
+        "en": [(fresh.ids, fresh.mask, [0] * len(fresh.ids))],
+        "ja": [(fresh.ids, fresh.mask, [0] * len(fresh.ids))],
+    }
+    monkeypatch.setattr(dv, "build_domain_streams", lambda *a, **kw: {k: iter(v) for k, v in rows_by_dom.items()})
+    stream = StratifiedTokenStream(
+        dec_tok,
+        seq_len=2048,
+        queue_size=4,
+        data_mix="v2",
+        exclude_user_prompt_hashes={h1},
+    )
+    try:
+        seq, _, _ = stream.next_seq("math")
+        assert seq.tolist() == fresh.ids
+        assert stream.stats.get("_val_leak_skipped", 0) == 1
+    finally:
+        stream.close()

@@ -194,7 +194,11 @@ def _first_user_key(row: dict, msg_key: str) -> str | None:
     return hashlib.sha1(user.encode("utf-8", "ignore")).hexdigest()
 
 
-def conv_think_messages(source: str, msg_key: str = "messages") -> Callable[[dict, object], Doc | None]:
+def conv_think_messages(
+    source: str,
+    msg_key: str = "messages",
+    reasoning_effort: str = "xhigh",
+) -> Callable[[dict, object], Doc | None]:
     """meromorphic / ukisai: optional system + first user turn + first assistant turn with non-empty think block."""
     def _conv(row: dict, tok) -> Doc | None:
         msgs = row.get(msg_key) or []
@@ -214,8 +218,84 @@ def conv_think_messages(source: str, msg_key: str = "messages") -> Callable[[dic
             if xhigh and sys_msg.strip().startswith(xhigh):
                 sys_msg = sys_msg.strip()[len(xhigh):].strip() or None
         key = _first_user_key(row, msg_key) or hashlib.sha1(user.encode("utf-8", "ignore")).hexdigest()
-        return encode_chat(tok, key, source, user, reasoning, answer, think=True, system=sys_msg)
+        return encode_chat(tok, key, source, user, reasoning, answer, think=True,
+                           reasoning_effort=reasoning_effort, system=sys_msg)
     return _conv
+
+
+def _find_subseq(seq: list[int], sub: list[int], start: int = 0) -> int:
+    """Return first index >= ``start`` where ``sub`` appears contiguously in ``seq``, or -1."""
+    m = len(sub)
+    if m == 0:
+        return start if 0 <= start <= len(seq) else -1
+    limit = len(seq) - m + 1
+    first = sub[0]
+    for i in range(max(0, start), limit):
+        if seq[i] == first and seq[i : i + m] == sub:
+            return i
+    return -1
+
+
+def extract_user_turn_ids(ids: list[int], user_prefix: list[int], im_end_id: int) -> list[int] | None:
+    """Extract the first user turn's token IDs bounded by ``user_prefix`` and ``im_end_id``."""
+    if not ids or not user_prefix:
+        return None
+    pos = _find_subseq(ids, user_prefix)
+    if pos < 0:
+        return None
+    val_start = pos + len(user_prefix)
+    for j in range(val_start, len(ids)):
+        if ids[j] == im_end_id:
+            return ids[val_start:j]
+    return ids[val_start:]
+
+
+def user_prompt_hash_from_ids(ids: list[int], user_prefix: list[int], im_end_id: int, tokenizer) -> str | None:
+    """Return normalized SHA-1 of the first user turn extracted from tokenized ``ids``."""
+    turn_ids = extract_user_turn_ids(ids, user_prefix, im_end_id)
+    if not turn_ids:
+        return None
+    if hasattr(tokenizer, "decode"):
+        text = str(tokenizer.decode(turn_ids, skip_special_tokens=False) or "")
+        norm = " ".join(text.split()).lower()
+        if not norm:
+            return None
+        return hashlib.sha1(norm.encode("utf-8", "ignore")).hexdigest()
+    raw = ",".join(str(x) for x in turn_ids)
+    return hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()
+
+
+def infer_effort_bucket_from_ids(ids: list[int], mask: list[bool], tokenizer) -> str:
+    """Classify a v2 document row into ``none`` / ``low`` / ``medium`` / ``xhigh`` from its prompt prefix."""
+    p_end = next((i for i, m in enumerate(mask) if m), len(ids))
+    prefix = list(ids[:p_end])
+    if hasattr(tokenizer, "encode"):
+        close_toks = list(tokenizer.encode("</think>", add_special_tokens=False))
+        if close_toks and _find_subseq(prefix, close_toks) >= 0:
+            return "none"
+        if hasattr(tokenizer, "decode"):
+            ptxt = str(tokenizer.decode(prefix, skip_special_tokens=False) or "")
+            if REASONING_INSTRUCTIONS["xhigh"] in ptxt or "Reasoning effort is set to xhigh." in ptxt:
+                return "xhigh"
+            if REASONING_INSTRUCTIONS["low"] in ptxt or "Reasoning effort is set to low." in ptxt:
+                return "low"
+            return "medium"
+        xhigh_toks = list(tokenizer.encode("Reasoning effort is set to xhigh.", add_special_tokens=False))
+        if xhigh_toks and _find_subseq(prefix, xhigh_toks) >= 0:
+            return "xhigh"
+        low_toks = list(tokenizer.encode("Reasoning effort is set to low.", add_special_tokens=False))
+        if low_toks and _find_subseq(prefix, low_toks) >= 0:
+            return "low"
+        return "medium"
+    if hasattr(tokenizer, "decode"):
+        ptxt = str(tokenizer.decode(prefix, skip_special_tokens=False) or "")
+        if "</think>" in ptxt:
+            return "none"
+        if "Reasoning effort is set to xhigh." in ptxt:
+            return "xhigh"
+        if "Reasoning effort is set to low." in ptxt:
+            return "low"
+    return "medium"
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -366,7 +446,7 @@ def make_sources(ja_nothink_weight: float = 0.4,
 
     def mero(dom):
         return Source(f"mero_{dom}", "meromorphic/Qwen3.8-27B-Distillation-40K", "mero", "*.parquet",
-                      conv_think_messages(f"mero_{dom}"), ("messages", "domain"),
+                      conv_think_messages(f"mero_{dom}", reasoning_effort="medium"), ("messages", "domain"),
                       keep=lambda r, d=dom: MERO_DOMAIN.get(r.get("domain")) == d,
                       key_fn=lambda r: _first_user_key(r, "messages"))
 
