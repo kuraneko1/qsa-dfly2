@@ -91,8 +91,8 @@ python3 scripts/train_dfly2_online.py \
 python3 scripts/train_dfly2_online.py \
   --resume ./runs/dfly2-p6c-cont/checkpoints/resume_state.pt \
   --out-dir ./runs/dfly2-p6c-cont \
-  --steps 6000 --allow-step-extension \
-  # ※ ここにパターン B と同一の不変フラグ（--paired-layers, --gamma, --seq-len 等）をすべて併記
+  --steps 6000 --allow-step-extension
+# ※ 実際の実行時は、上記コマンドの末尾にパターン B と同一の不変フラグ（--paired-layers, --gamma, --seq-len 等）をすべて併記
 ```
 
 ---

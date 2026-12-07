@@ -1346,7 +1346,7 @@ def main() -> None:
                 self._send_json(401, {"error": "Unauthorized"})
                 return
 
-            length = int(self.headers.get("Content-Length", "0"))
+            length = min(max(int(self.headers.get("Content-Length", "0") or 0), 0), 65536)
             raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
             body = json.loads(raw or "{}")
 

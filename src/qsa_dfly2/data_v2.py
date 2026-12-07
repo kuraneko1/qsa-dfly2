@@ -394,6 +394,13 @@ def iter_docs(src: Source, tok, seed: int, split: str, val_pct: float, local_dir
                 consecutive_errors = 0
                 yield doc
         except Exception as e:  # network hiccups on the Hub: retry with exponential backoff
+            err_l = f"{type(e).__name__}: {e}".lower()
+            if any(k in err_l for k in ("401", "403", "unauthorized", "gated", "repositorynotfound", "not found")):
+                print(
+                    f"[data_v2] fatal auth/not-found error on {src.name} ({type(e).__name__}: {e}); source disabled",
+                    flush=True,
+                )
+                return
             had_error = True
             consecutive_errors += 1
             backoff = min(60.0, 2.0 * (2 ** min(consecutive_errors - 1, 5)))

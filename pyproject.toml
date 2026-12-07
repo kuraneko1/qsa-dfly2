@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -13,16 +13,22 @@ dependencies = [
     "torch>=2.4",
     "pyyaml>=6.0",
     "numpy>=1.24",
+    "safetensors>=0.4",
+    "transformers>=5.0",
+    "datasets>=2.20",
+    "huggingface_hub>=0.34",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "safetensors>=0.4",
-    "transformers>=5.0",
+    "cryptography>=42.0",
 ]
 modal = [
     "modal>=0.70",
+]
+fp8 = [
+    "torchao>=0.7",
 ]
 
 [tool.setuptools.packages.find]

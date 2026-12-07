@@ -1,10 +1,10 @@
 # 評価・切り分け・Logit Lens 解析
 
-公開チェックポイント `dfly2-p6c-angelspec-v2`（Step 3100）を [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patch `0017`, 汎用 `ggml` op のみ）上で実測した結果と、MTP との差の原因を切り分けた診断ログです。
+公開チェックポイント `dfly2-p6c-angelspec-v2`（Step 3100）を [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patch `0019`, 汎用 `ggml` op のみ）上で実測した結果と、MTP との差の原因を切り分けた診断ログです。
 
 ## 1. エンドツーエンド速度（V100 32GB 単体, Greedy, `-ngl 99 -np 1 -fa 1`）
 
-使用ファイル: `base-exact.gguf` + `qsa-indexer-v2-q8_0.gguf`（55.7 MB）+ `dfly2-p6c-Q4_K_M.gguf`（1.26 GB）。
+使用ファイル: `Qwen3.8-27B-Q4_K_M.gguf` + `qsa-indexer-v2-q8_0.gguf`（55.7 MB）+ `dfly2-p6c-Q4_K_M.gguf`（1.26 GB）。
 
 | 構成 | 8k 平均 (`math / code / ja`) | 8k 倍率 | 27.4k (`-c 40960`, `q8_0` KV) | 27.4k 倍率 | Needle `AURORA-9421` |
 |---|---:|---:|---:|---:|:---:|
@@ -48,3 +48,5 @@
 1. **最大のボトルネックは `s1`（`code 60.0% / ja 56.1%`）および `s2/s3`（`55〜60%`）:** 内蔵 MTP 単体（`n_max=1`）の `s1` は `code 83.5% / math 91.0% / ja 75.2%`。DMTP で `s1` のみ MTP に置き換えても、`s2/s3` の DFly2 側が `55.6% / 60.0%` のままのため `code tau = 2.56` で頭打ちになる。
 2. **`L0`–`L3` の寄与が薄く `L4` に集中:** 前半 4 層が `15%→25%` で停滞しており、中間層への deep supervision 余地が大きい。
 3. **`s2`–`s4` における `IntraBlockCorrection` の実効寄与の約 9 割は `CorrSwiGLU`:** `L4 → CorrSwiGLU` で `+25〜+33pt` 改善する一方、Cross/Prefix Attention（`CorrSwiGLU → FinalPost`）は `0〜+5pt`（一部 `-4.8pt`）にとどまる。
+
+> **評価条件の注記:** 短期 8k は 3 ドメイン（math / code / ja）各 1 プロンプト、長期 27.4k は針プロンプト 1 本・greedy（`temperature=0`）・単一 V100（`-np 1`）での測定です。アブレーションは `code`（`-0.04` 量子化 / `-0.03` QSA）のほか `math` では `-0.07` / `-0.04`（計 `-0.11`）の差が出ています。また Logit Lens の `s2`–`s4` は前段通過分のみの条件付き標本（`s4` は `N=21`、`1 トークン = 4.8pt`）である点に留意してください。

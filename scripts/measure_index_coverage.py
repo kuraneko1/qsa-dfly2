@@ -104,7 +104,7 @@ def main() -> None:
     if args.scores_pt is None:
         parser.error("Provide --scores-pt or --synthetic")
 
-    payload = torch.load(args.scores_pt, map_location="cpu")
+    payload = torch.load(args.scores_pt, map_location="cpu", weights_only=True)
     if isinstance(payload, torch.Tensor):
         payload = {"layer": payload}
 

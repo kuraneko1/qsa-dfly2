@@ -32,3 +32,14 @@ This repository builds upon and draws technical inspiration from the following o
 - **Basalt (`jesdga95/basalt`)** — MIT License (https://github.com/jesdga95/basalt)
 - **vLLM (`vllm-project/vllm`)** — Apache-2.0 License (https://github.com/vllm-project/vllm)
 - **SGLang (`sgl-project/sglang`)** — Apache-2.0 License (https://github.com/sgl-project/sglang)
+
+## Public Training Datasets (`src/qsa_dfly2/data_v2.py`)
+
+When training with public Hugging Face sources, `data_v2.py` streams from the following community datasets (verify each upstream dataset's license terms before commercial redistribution of derived weights):
+
+- `Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K`
+- `Ukisai/Qwen3.8-27B-Japanese-Distill`
+- `logic65/whittle-distill-qwen3.8-27b` (composite upstream prompt terms)
+- `DaoCloud/Qwen3.8-27B-Drafter-SFT` (composite upstream prompt terms)
+- `Mero-AI/Qwen3.8-27B-Distill-SFT`
+- `JonasLoos/Qwen3.8-27B-thinking-completions` (`CC-BY-SA-4.0`)
