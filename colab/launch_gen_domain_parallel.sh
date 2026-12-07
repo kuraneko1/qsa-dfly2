@@ -112,7 +112,7 @@ if [ -z "${POOL_FILE}" ]; then
   POOL_FILE="${REPO_DIR}/runs/p6_prompt_pools/${DOMAIN}/prompts_pool.json"
 fi
 if [ -z "${GDRIVE_DEST}" ]; then
-  GDRIVE_DEST="gdrive:qsa-dfly2-archive/p6-${DOMAIN}-qwen38-27b"
+  GDRIVE_DEST="gdrive:your-archive/p6-${DOMAIN}-qwen38-27b"
 fi
 
 BASE_SESSION="${BASE_SESSION:-p6gen-${DOMAIN}-${WORKER_ID}}"

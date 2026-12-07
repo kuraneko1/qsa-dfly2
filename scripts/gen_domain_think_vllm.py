@@ -585,7 +585,7 @@ def main() -> None:
     if args.no_gdrive or gd_raw.lower() == "none":
         args.gdrive_dest = ""
     elif not gd_raw:
-        args.gdrive_dest = f"gdrive:qsa-dfly2-archive/p6-{args.domain}-qwen38-27b"
+        args.gdrive_dest = f"gdrive:your-archive/p6-{args.domain}-qwen38-27b"
 
     worker_tag = (args.worker_id or "").strip()
     chunk_range = parse_chunk_range(args.chunks)

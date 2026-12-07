@@ -362,7 +362,7 @@ def main() -> None:
     )
     p.add_argument("--model-id", type=str, default="Qwen/Qwen3.8-27B")
     p.add_argument("--out-dir", type=Path, default=Path("/content/ja_think_out"))
-    p.add_argument("--gdrive-dest", type=str, default="gdrive:qsa-dfly2-archive/ja-think-qwen38-27b")
+    p.add_argument("--gdrive-dest", type=str, default="gdrive:your-archive/ja-think-qwen38-27b")
     p.add_argument("--num-prompts", type=int, default=30000)
     p.add_argument("--shard-size", type=int, default=500)
     p.add_argument("--max-tokens", type=int, default=16384)

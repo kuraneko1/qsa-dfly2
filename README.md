@@ -14,7 +14,7 @@
 - **BF16 チェックポイント (Step 3100):** [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 - **変換済み GGUF (`Q4_K_M` / `Q8_0` / `BF16` + QSA Indexer):** [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)
 - **ベースモデル (QSA BF16 / GGUF):** [`higa2515/Qwen3.8-27B-QSA-BF16`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) · [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF)
-- **`llama.cpp` パッチ (`0001`–`0017`, 汎用 `ggml` op のみ):** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)
+- **`llama.cpp` パッチ (`0001`–`0018`, 汎用 `ggml` op のみ):** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)
 - **QSA Indexer 学習リポジトリ:** [`kuraneko1/qsa-indexer-forge`](https://github.com/kuraneko1/qsa-indexer-forge)
 
 ## 目次
@@ -42,7 +42,7 @@
 - 48,000 語の縮小ドラフト語彙（`draft_vocab_48k_v2.txt`）を構築・A/B 評価する（`scripts/build_draft_vocab.py`）
 - 凍結した `Qwen3.8-27B-QSA-BF16` 教師モデルから、4 ドメイン均衡（`math / code / en / ja`）・最大 16,384 token のオンライン蒸留を実行する（`scripts/train_dfly2_online.py`, `scripts/modal_train_phase5.py`）
 - WSD スケジュール（`resume_state_pre_decay.pt` からのステップ延長）または公開 `best.safetensors`（`--init-weights`）から継続学習を実行する
-- 学習済み BF16 重みを `llama.cpp-qsa-sidecar` パッチ（`0001`–`0017`）で GGUF 変換・量子化し、単体 GPU で推論評価する
+- 学習済み BF16 重みを `llama.cpp-qsa-sidecar` パッチ（`0001`–`0018`）で GGUF 変換・量子化し、単体 GPU で推論評価する
 
 ## ドキュメント
 
@@ -140,7 +140,7 @@ modal run scripts/modal_train_phase5.py \
 
 ## GGUF 変換と `llama.cpp` 実行
 
-[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（パッチ `0001`–`0017`）を適用した `llama.cpp` で変換・量子化・推論します。
+[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（パッチ `0001`–`0018`）を適用した `llama.cpp` で変換・量子化・推論します。
 
 ```bash
 # BF16 -> GGUF -> Q4_K_M / Q8_0
@@ -159,7 +159,7 @@ python3 convert_dfly2_to_gguf.py ./ckpt-step3100/best.safetensors \
 
 ## 実測値・切り分け・Logit Lens の入口
 
-V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0017` + `qsa-indexer-v2-q8_0.gguf`, 汎用 `ggml` op のみ）の要約：
+V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0018` + `qsa-indexer-v2-q8_0.gguf`, 汎用 `ggml` op のみ）の要約：
 
 | 構成 | 8k 平均 (`math / code / ja`) | 27.4k (`-c 40960`, `q8_0` KV) | Needle `AURORA-9421` |
 |---|---:|---:|:---:|

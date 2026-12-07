@@ -144,5 +144,5 @@ if [ "${AUTO_STOP}" = "1" ]; then
   echo "[$(date -Is)] Stopping Colab session ${SESSION} to save compute units..."
   colab stop --session "${SESSION}" || true
 fi
-notify "train_done" "Colab WebUI" "学習完了・Z170 SATA 回収＆インスタンス停止完了 (${SESSION})。"
+notify "train_done" "Colab WebUI" "学習完了・ローカルストレージ回収＆インスタンス停止完了 (${SESSION})。"
 echo "[$(date -Is)] === Complete ==="

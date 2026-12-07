@@ -22,9 +22,9 @@ GREEDY_RATIO="${GREEDY_RATIO:-0.0}"
 QUANTIZATION="${QUANTIZATION:-fp8}"
 if [ -z "${GDRIVE_DEST:-}" ]; then
   if [ "${MODE}" = "nothink" ]; then
-    GDRIVE_DEST="gdrive:qsa-dfly2-archive/ja-nothink-qwen38-27b"
+    GDRIVE_DEST="gdrive:your-archive/ja-nothink-qwen38-27b"
   else
-    GDRIVE_DEST="gdrive:qsa-dfly2-archive/ja-think-qwen38-27b"
+    GDRIVE_DEST="gdrive:your-archive/ja-think-qwen38-27b"
   fi
 fi
 

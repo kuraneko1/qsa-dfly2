@@ -259,7 +259,7 @@ def _summarize_run_result(
     return result
 
 
-DEFAULT_WARM_START_GDRIVE = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors"
+DEFAULT_WARM_START_GDRIVE = "gdrive:your-archive/dfly2-p4/best.safetensors"
 
 
 def _resolve_warm_start_path(warm_dir: Path, warm_start_gdrive: str) -> tuple[Path, bool]:
@@ -369,7 +369,7 @@ PHASE6_PRESETS: dict[str, dict[str, object]] = {
         "chunk_blocks": 64,
         "select_metric": "ar_greedy_tau",
         "argmax_ce_weight": 0.0,
-        "warm_start_gdrive": "gdrive:qsa-dfly2-archive/dfly2-p5/best.safetensors",
+        "warm_start_gdrive": "gdrive:your-archive/dfly2-p5/best.safetensors",
     },
     "phase6-l63-ablation": {
         "run_id": "dfly2-p6-l63-ablation",
@@ -598,7 +598,7 @@ def _execute_train(
     reinit_mtp_fusion: bool = False,
     max_pos_offset: int = 0,
     max_wall_min: float = 330.0,
-    warm_start_gdrive: str = "gdrive:qsa-dfly2-archive/dfly2-p4/best.safetensors",
+    warm_start_gdrive: str = "gdrive:your-archive/dfly2-p4/best.safetensors",
     gdrive_dest: str = "",
     no_warm_start: bool = False,
     is_smoke: bool = False,

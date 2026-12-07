@@ -14,9 +14,9 @@
 {"source": "ab_prompts_16:code_en_13", "prompt": "Write a JavaScript function that debounces another function, with comments."}
 {"source": "ab_prompts_16:math_think_14", "prompt": "What is 17 * 23?"}
 {"source": "ab_prompts_16:math_think_15", "prompt": "Why are there infinitely many prime numbers?"}
-{"source": "z170_p5_14:en_think_00", "prompt": "Explain the difference between TCP and UDP with concrete real-world examples."}
-{"source": "z170_p5_14:en_think_01", "prompt": "Explain how the Raft consensus algorithm achieves leader election and log replication."}
-{"source": "z170_p5_14:en_think_02", "prompt": "Explain why speculative decoding preserves the exact output distribution of the target model."}
+{"source": "eval_p5_14:en_think_00", "prompt": "Explain the difference between TCP and UDP with concrete real-world examples."}
+{"source": "eval_p5_14:en_think_01", "prompt": "Explain how the Raft consensus algorithm achieves leader election and log replication."}
+{"source": "eval_p5_14:en_think_02", "prompt": "Explain why speculative decoding preserves the exact output distribution of the target model."}
 {"source": "angelspec:gsm8k.jsonl", "prompt": "Craig has 2 twenty dollar bills. He buys six squirt guns for $2 each.  He also buys 3 packs of water balloons for $3 each.  How much money does he have left?"}
 {"source": "angelspec:gsm8k.jsonl", "prompt": "Mark took a test yesterday that consisted of 75 questions. He completed the test at a rate of 5 questions per hour. Today, he took another test of 100 questions at the same rate. If Mark had 8 hours to complete the first test and 6 hours to complete the second one, how many questions did he leave incomplete?"}
 {"source": "angelspec:gsm8k.jsonl", "prompt": "There are 30 students in Marissa’s class. Each student started the year with 10 pencils. After two months, 1/5 of the total pencils in class were used. At the end of the year, only 1/3 of the remaining pencils were left. How many pencils were left?"}
