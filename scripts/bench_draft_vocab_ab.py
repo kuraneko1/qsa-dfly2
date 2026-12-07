@@ -10,7 +10,7 @@ ids and the first token where the output departs from plain decode.  Summarise w
 """
 import json, os, re, subprocess, sys, time
 
-BIN = os.path.expanduser("~/Strata-dfly2/engine/build-sm70/strata-qsa27b")
+BIN = os.environ.get("STRATA_QSA27B_BIN", "strata-qsa27b")
 MODEL = "./models/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf"
 DFLY2 = "./models/qsa27b/dfly2-runs/dfly2-p4/best.safetensors"
 V1 = "./models/qsa27b/draft_vocab_48k.txt"
@@ -40,7 +40,8 @@ CONFIGS = [
 
 prompts = json.load(open(sys.argv[1]))
 out = open(sys.argv[2], "a", encoding="utf-8")
-env = dict(os.environ, CUDA_VISIBLE_DEVICES="1")  # GPU1 only: GPU0 belongs to another agent
+env = dict(os.environ)
+env.setdefault("CUDA_VISIBLE_DEVICES", "0")
 for p in prompts:
     ref_tokens = None
     for cname, extra in CONFIGS:

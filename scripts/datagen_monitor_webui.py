@@ -12,7 +12,7 @@ user-triggered ``POST /api/peek`` button performs a single bounded remote inspec
 from __future__ import annotations
 
 import argparse
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -321,10 +321,22 @@ def parse_colab_usage_output(raw: str) -> dict[str, Any]:
 class DatagenMonitorState:
     """Thread-safe passive state aggregator for multi-domain Colab datagen."""
 
-    def __init__(self, runs_root: Path, domains: list[str], poll_sec: float = 4.0) -> None:
+    def __init__(
+        self,
+        runs_root: Path,
+        domains: list[str],
+        poll_sec: float = 4.0,
+        rclone_remote: str | None = None,
+    ) -> None:
         self.runs_root = runs_root
         self.base_domains = [d for d in domains if d]
         self.poll_sec = max(1.5, float(poll_sec))
+        raw_remote = (
+            os.environ.get("QSA_DFLY2_RCLONE_REMOTE", "gdrive:your-archive")
+            if rclone_remote is None
+            else rclone_remote
+        )
+        self.rclone_remote = raw_remote.strip().rstrip("/")
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._sessions: list[dict[str, str]] = []
@@ -388,6 +400,8 @@ class DatagenMonitorState:
             self._colab_checked_at = time.time()
 
     def _refresh_gdrive_lists(self) -> None:
+        if not self.rclone_remote:
+            return
         env = _subproc_env()
         now = time.time()
         for dom in self._effective_domains():
@@ -397,7 +411,7 @@ class DatagenMonitorState:
                 last_t = self._gdrive_checked_at.get(dom, 0.0)
             if now - last_t < 42.0:
                 continue
-            dest = f"/p6-{dom}-qwen38-27b/w0"
+            dest = f"{self.rclone_remote}/p6-{dom}-qwen38-27b/w0"
             try:
                 r = subprocess.run(
                     [_RCLONE_BIN, "lsjson", "--timeout=10s", "--contimeout=10s", "--retries=1", "--files-only", dest],
@@ -1007,12 +1021,22 @@ def main() -> None:
     p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8791)
     p.add_argument("--poll-sec", type=float, default=4.0)
+    p.add_argument(
+        "--rclone-remote",
+        type=str,
+        default=os.environ.get("QSA_DFLY2_RCLONE_REMOTE", "gdrive:your-archive"),
+    )
     p.add_argument("--token", type=str, default="")
     args = p.parse_args()
 
     token = args.token.strip() or os.environ.get("WEBUI_TOKEN", "").strip() or secrets.token_urlsafe(12)
     domains = [d.strip() for d in args.domains.split(",") if d.strip()]
-    monitor = DatagenMonitorState(args.runs_root, domains, poll_sec=args.poll_sec)
+    monitor = DatagenMonitorState(
+        args.runs_root,
+        domains,
+        poll_sec=args.poll_sec,
+        rclone_remote=args.rclone_remote,
+    )
     monitor.start()
 
     class Handler(BaseHTTPRequestHandler):
@@ -1029,7 +1053,10 @@ def main() -> None:
             raw_cookie = self.headers.get("Cookie", "")
             if raw_cookie:
                 c = SimpleCookie()
-                c.load(raw_cookie)
+                try:
+                    c.load(raw_cookie)
+                except CookieError:
+                    return ""
                 if "qsa_datagen_tok" in c:
                     return c["qsa_datagen_tok"].value
             return ""

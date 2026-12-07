@@ -18,4 +18,4 @@ colab exec --session "${SESSION}" -- "import torch; print('CUDA:', torch.cuda.is
 
 echo ""
 echo "To watch real-time training graphs locally in your browser:"
-echo "  python3 scripts/monitor_webui.py --colab-session ${SESSION} --remote-metrics /content/runs/smoke/metrics.jsonl --port 8765"
+echo "  python3 scripts/monitor_webui.py --colab-session ${SESSION} --remote-dir /content/runs/smoke --port 8765"

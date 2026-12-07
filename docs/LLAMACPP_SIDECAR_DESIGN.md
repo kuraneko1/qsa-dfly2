@@ -1,7 +1,9 @@
 # llama.cpp サイドカー設計: QSA indexer と DFly2 を別ファイルで読み込む
 
+> **アーカイブ注記（旧設計メモ）:** 本文書はサイドカー実装着手時点（2026-12-05）の設計原案（3 分割パッチ案 `P1`–`P3`・F32 Indexer 試算など）です。最終出荷版は **Phase 6c 最終仕様**（`5 層 [47, 51, 55, 59, 63]`、`gamma=6`、`48,128` 語 `d2t` ショートリスト、`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` GGUF テンソル）に基づき、**Patches `0001`–`0020`** として [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（配布 GGUF・`Q8_0` Indexer を含む: [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）で公開済みです。現行モデル仕様と実測ベンチマークは [`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
+
 - 作成: 2026-12-05
-- 対象: 本家 llama.cpp `b13004`（`a105b19`）に当てるパッチ
+- 対象: 本家 llama.cpp `b13004`（`a105b19`）に当てるパッチ（最終公開版は Patches `0001`–`0020`）
 - 位置づけ: [`ENGINE_DESIGN.md`](ENGINE_DESIGN.md) は fork（Qwen3.8-27B-QSA-llama.cpp）への組み込みを前提にした旧設計。llama.cpp に関してはこの文書が置き換える。
 
 ---
@@ -267,12 +269,12 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 
 ---
 
-## 9. 未決事項
+## 9. 未決事項（すべて解決済み）
 
-- ~~`--qsa-dense` は必要か~~ → 最初の版では作らない（2026-12-05）。
-- パッチの置き場所（推奨: GitHub の新しいリポジトリ）。
-- indexer GGUF の公開先（推奨: DFly2 と同じ新しい HF リポジトリ）。
-- 本家への提出を目指すか。パッチを3本に分けておけば可能である。
+- ~~`--qsa-dense` は必要か~~ → **解決済み:** 最初の版では作らない方針どおり省略（2026-12-05）。QSA 無効化比較は `--qsa-indexer` 未指定のベース GGUF で直接測定可能（[`EVALUATION.md`](EVALUATION.md) §2）。
+- ~~パッチの置き場所（推奨: GitHub の新しいリポジトリ）~~ → **解決済み:** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patches `0001`–`0020`、変換スクリプト `convert_dfly2_to_gguf.py` / `convert_qsa_indexer_to_gguf.py` / `scripts/qsa-strip-indexer.py` 同梱）にて公開。
+- ~~indexer GGUF の公開先（推奨: DFly2 と同じ新しい HF リポジトリ）~~ → **解決済み:** [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF) にて QSA Indexer v2（`Q8_0` / `F32`）および DFly2（`Q4_K_M` / `Q8_0` / `BF16`）を同梱公開。
+- ~~本家への提出を目指すか~~ → **解決済み:** 汎用 `ggml` op のみで構成した独立パッチ群（`0001`–`0020`）として [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar) で保守・配布し、上流提案可能な粒度で管理。
 
 ---
 

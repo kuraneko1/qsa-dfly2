@@ -1,3 +1,14 @@
+# [アーカイブ注記 / 初期設計用設定メモ]
+# この YAML は Phase 0〜1 時点の 3 層・gamma=5 初期プロトタイプ設定です。
+# 最終公開された Phase 6c チェックポイント (Step 3100) および GGUF / llama.cpp サイドカー
+# (Patches 0001–0020: https://github.com/kuraneko1/llama.cpp-qsa-sidecar ,
+#  GGUF: https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF ) では以下の仕様に更新されています:
+#   - 5 層 paired_layers: [47, 51, 55, 59, 63], gamma: 6, causal_attn: true, broadcast fusion
+#   - 48,128 トークン縮小語彙 (configs/draft_vocab/draft_vocab_48k_v2.txt -> GGUF d2t テンソル)
+#   - GGUF 形式: dfly2.* KV メタデータ + プレフィックスなし blk.{i}.* テンソル命名
+# 現行仕様は docs/ARCHITECTURE.md・docs/EVALUATION.md および
+# scripts/modal_train_phase5.py (--preset phase6-c-angelspec) を参照してください。
+#
 # Qwen3.8-27B QSA x DFly2 初期設定
 
 target:

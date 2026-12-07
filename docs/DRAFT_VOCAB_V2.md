@@ -1,5 +1,7 @@
 # Draft-head ショートリスト v2（`draft_vocab_48k_v2.txt`）
 
+> **アーカイブ注記（旧設計メモ）:** 本文書後半の A/B 速度実測は Phase 4 時点の中間モデル（`dfly2-p4`, `gamma=5`）およびカスタム検証バイナリによる記録です。この **`48,128` 語ショートリスト（`draft_vocab_48k_v2.txt`）自体は最終 Phase 6c でもそのまま採用**されており、最終版（`5 層 [47, 51, 55, 59, 63]`、`gamma=6`、GGUF 内 `d2t` テンソル＋`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` テンソル）および `llama.cpp` パッチ群 **`0001`–`0020`**（[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)、[`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）の現行仕様とベンチマークは [`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
+
 - **ファイル**: [`configs/draft_vocab/draft_vocab_48k_v2.txt`](../configs/draft_vocab/draft_vocab_48k_v2.txt)（48,128 ID、1 行 1 ID、昇順）
 - **評価レポート**: [`configs/draft_vocab/draft_vocab_48k_v2.report.json`](../configs/draft_vocab/draft_vocab_48k_v2.report.json)
 - **ビルダー**: [`scripts/build_draft_vocab.py`](../scripts/build_draft_vocab.py)（テスト: [`tests/test_build_draft_vocab.py`](../tests/test_build_draft_vocab.py)）
@@ -77,13 +79,13 @@ M15 の v1（`draft_vocab_48k.txt`、spec 513 + JA 16,000 + EN/Code 31,615）に
 - 推奨する A/B：v1 / v2 × {DFly2, MTP k=3} × {JA Culture `<think>`, JA Tech NoThink, JA Python NoThink, Code}。出力が full-vocab 版と SHA256 で一致することも確認する（verify は 248K のままなので、一致するはず）。
 - **作り直すとき**：自前 JA の生成が進んだり、NoThink の生成が加わったりしたら、`--data-dir` に追加してビルダーを再実行する（約 1 分）。
 
-## V100 32GB GPU1 での A/B 実測（2026-12-01）
+## V100 32GB 単体での A/B 実測（2026-12-01, Phase 4 時点）
 
 ### 条件
 
 | 項目 | 内容 |
 |---|---|
-| バイナリ | `~/Strata-dfly2/engine/build-sm70/strata-qsa27b`（`feat/qsa-mla-m14`） |
+| バイナリ | `strata-qsa27b`（環境変数 `STRATA_QSA27B_BIN`、V100 `sm_70` ビルド） |
 | ターゲット | `v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf`（GQA 版、`--ctx 8192`） |
 | ドラフター | DFly2：`dfly2-p4/best.safetensors` を `--dfly2-q4` で。MTP：`--mtp-k 3` |
 | プロンプト | 16 本（[`configs/draft_vocab/ab_prompts_16.json`](../configs/draft_vocab/ab_prompts_16.json)）。JA think 4、JA NoThink 4、JA Python 3、EN Code 3、Math/Reasoning think 2。すべて 256 トークン生成 |

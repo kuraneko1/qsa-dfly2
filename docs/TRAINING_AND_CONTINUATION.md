@@ -13,7 +13,7 @@
 - オンライン蒸留（`scripts/train_dfly2_online.py`）に **Muon (`fp32_master`)**・**W8A8 FP8 教師 (`torchao`)**・**`fla` Triton GDN + native `causal_conv1d`**・**`resume_state.pt` 厳密再開パリティ検証**を組み込み。
 
 ### Phase 5: 48k 縮小語彙と 4 ドメイン均衡オンライン蒸留
-- Qwen3.8 の 248,320 語彙から高頻度 48,000 語（`configs/draft_vocab/draft_vocab_48k_v2.txt`）を抽出し、LM head 計算量を **5.17× 削減**（[DRAFT_VOCAB_V2.md](DRAFT_VOCAB_V2.md)）。
+- Qwen3.8 の 248,320 語彙から高頻度 48,128 語（`configs/draft_vocab/draft_vocab_48k_v2.txt`）を抽出し、LM head 計算量を **約 5.16× 削減**（[DRAFT_VOCAB_V2.md](DRAFT_VOCAB_V2.md)）。
 - 1 step = 4 ドメイン均衡バッチ（`math` 1 + `code` 1 + `en` 1 + `ja` 1）により、ステップ間のドメイン勾配分散を抑制。
 
 ### Phase 6c: 本学習 `dfly2-p6c-angelspec-v2`（Step 3100・公開版）
@@ -57,10 +57,12 @@ modal run scripts/modal_train_phase5.py \
   --math-think-hf-id higa2515/p6-math-qwen38-27b --math-think-revision a77f137721a5da475e2bad01e3a3347d54712388
 ```
 
-> リモート GPU でのスモーク＋再開パリティ検証を行う場合は `--steps 2 --smoke` を指定してください（設定確認のみなら `--smoke --dry-run`）。なお 4 つの `higa2515/p6-*-qwen38-27b` データセットは現在非公開（HTTP 401）のため、外部環境では独自データセット ID に差し替えて実行してください。
+> リモート GPU でのスモーク＋再開パリティ検証を行う場合は `--steps 2 --smoke` を指定してください（設定確認のみなら `--smoke --dry-run`）。なお 4 つの `higa2515/p6-*-qwen38-27b` データセットおよび `--ja-think-hf-id` の既定値 `higa2515/ja-think-qwen38-27b` は現在非公開（HTTP 401）のため、外部環境で公開データセットのみを使う場合は独自データセット ID に差し替えるか、`--ja-nothink-weight 1.0`（日本語枠を公開 [`Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K`](https://huggingface.co/datasets/Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K) 100% に切り替え）を指定してください。
 
 ### パターン B: 公開済み `best.safetensors` から別環境で継続学習する
-Modal Volume の `resume_state.pt` を持たない場合、Hugging Face 上の `best.safetensors` を `--init-weights` として読み込み、新ランで継続学習します（Optimizer 状態は初期化されるため、ピーク LR は `2e-4`〜`3e-4` 程度に控えめにし、`--warmup-steps 80` を推奨）。
+Modal Volume の `resume_state.pt` を持たない場合、Hugging Face 上の `best.safetensors` を `--init-weights` として読み込み、新ランで継続学習します（Optimizer 状態は初期化されるため、ピーク LR は `--lr 1.5e-4`〜`3e-4` 程度に控えめにし、`--warmup-steps 80`〜`150` を推奨）。
+
+> **公開データのみで実行する場合の注意:** `--ja-think-hf-id` の既定値（`higa2515/ja-think-qwen38-27b`）も非公開リポジトリのため、公開データセットのみで走らせる場合は下記のように **`--ja-nothink-weight 1.0`** を渡して日本語ストリームを公開 `Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K` 100% に切り替えてください（自前で `scripts/gen_ja_think_vllm.py` / `scripts/gen_domain_think_vllm.py` により生成したデータを使う場合は `--data-local-dir` または独自の `--ja-think-hf-id` を指定）。
 
 ```bash
 hf download higa2515/Qwen3.8-27B-QSA-DFly2 best.safetensors config.json draft_vocab_48k_v2.txt \
@@ -78,6 +80,7 @@ python3 scripts/train_dfly2_online.py \
   --paired-layers 47,51,55,59,63 --gamma 6 --causal-attn --mtp-fusion-mode broadcast \
   --enable-confidence-head --confidence-semantics conditional --confidence-head-weight 1.0 --ar-conf-rollout \
   --loss-mode exact --e2e-tv-weight 1.0 --dpace-target overlap --select-metric ar_greedy_tau \
+  --ja-nothink-weight 1.0 \
   --fp8-teacher --compile --val-samples 64 \
   --eval-draft-vocab ./ckpt-step3100/draft_vocab_48k_v2.txt
 ```

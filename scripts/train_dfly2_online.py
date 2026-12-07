@@ -1790,7 +1790,6 @@ def train_online(args: argparse.Namespace) -> None:
         "lr_min_ratio": getattr(args, "lr_min_ratio", 0.1),
         "lr_decay_steps": getattr(args, "lr_decay_steps", 0),
         "allow_step_extension": bool(getattr(args, "allow_step_extension", False)),
-        "seq_len": args.seq_len,
         "weight_decay": args.weight_decay,
         "warmup_steps": args.warmup_steps,
         "max_wall_min": args.max_wall_min,

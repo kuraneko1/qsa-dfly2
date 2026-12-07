@@ -1,10 +1,13 @@
 # 評価・切り分け・Logit Lens 解析
 
-公開チェックポイント `dfly2-p6c-angelspec-v2`（Step 3100）を [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patch `0019`, 汎用 `ggml` op のみ）上で実測した結果と、MTP との差の原因を切り分けた診断ログです。
+公開 BF16 チェックポイント [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)（`dfly2-p6c-angelspec-v2`, Step 3100）から変換した配布 GGUF [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF) を、[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patches `0001`–`0020` / Patch `0020`, 汎用 `ggml` op のみ）上で実測した結果と、MTP との差の原因を切り分けた診断ログです。
+
+- **平均受理長 `tau` ($\tau$) の定義:** $\tau = 1 + (\text{平均受理ドラフトトークン数})$（検証 1 ラウンドあたりに確定する総トークン数の平均。ドラフトが全棄却でもターゲット検証のボーナストークン 1 個が進むため $\tau \ge 1$）。
+- **DMTP（Draft Multi-Token Prediction, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)）:** スロット 1 を高精度なターゲット内蔵 MTP 層（`blk.64`）で予測し、スロット `2..N` を DFly2 サイドカーで一括補完するハイブリッド構成（`LLAMA_DFLY2_DMTP=1`）。
 
 ## 1. エンドツーエンド速度（V100 32GB 単体, Greedy, `-ngl 99 -np 1 -fa 1`）
 
-使用ファイル: `Qwen3.8-27B-Q4_K_M.gguf` + `qsa-indexer-v2-q8_0.gguf`（55.7 MB）+ `dfly2-p6c-Q4_K_M.gguf`（1.26 GB）。
+使用ファイル: `Qwen3.8-27B-Q4_K_M.gguf` + `qsa-indexer-v2-q8_0.gguf`（55.7 MB）+ `dfly2-p6c-Q4_K_M.gguf`（1.26 GB）。既定の適応ドラフト長制御（`LLAMA_SPEC_ADAPTIVE=1`）有効時の実測値です。
 
 | 構成 | 8k 平均 (`math / code / ja`) | 8k 倍率 | 27.4k (`-c 40960`, `q8_0` KV) | 27.4k 倍率 | Needle `AURORA-9421` |
 |---|---:|---:|---:|---:|:---:|
@@ -18,9 +21,11 @@
 
 ## 2. 量子化・QSA 疎化の切り分け（8k `n_max=3`, `LLAMA_SPEC_ADAPTIVE=0`）
 
+モデル固有の受理率を純粋に比較するため、以下では適応打ち切りを無効化（`LLAMA_SPEC_ADAPTIVE=0`、毎回固定 3 トークン提案）しています。そのため §1 の `LLAMA_SPEC_ADAPTIVE=1`（`code` で `tau=2.51` / `58.91 t/s`）に対し、同一 `Q4_K_M` + QSA 条件の `code` は `tau=2.49` / `55.56 t/s` となります。
+
 | 条件 | `code` (`tau` / `t/s`) | `math` (`tau` / `t/s`) | `ja` (`tau` / `t/s`) | 切り分け結論 |
 |---|---:|---:|---:|---|
-| `Q4_K_M` + QSA | `2.49` / `55.56` | `2.94` / `66.32` | `1.91` / `43.11` | ベースライン |
+| `Q4_K_M` + QSA | `2.49` / `55.56` | `2.94` / `66.32` | `1.91` / `43.11` | 固定長ベースライン (`LLAMA_SPEC_ADAPTIVE=0`) |
 | `Q8_0` + QSA | `2.53` / `56.37` | `3.01` / `67.66` | `1.90` / `42.56` | `Q4_K_M` 量子化ロスは `code -0.04` のみ |
 | `BF16` + QSA | `2.53` / `50.92` | `3.01` / `60.98` | `1.90` / `38.40` | `Q8_0` と完全一致（量子化ロスゼロ） |
 | `BF16` + Dense（QSA なし） | `2.56` / `53.48` | `3.05` / `64.37` | `1.90` / `40.11` | QSA 疎化ロスは `code -0.03` のみ |
@@ -29,7 +34,10 @@
 
 ## 3. DFly2 層別 Logit Lens（`Q8_0` + QSA, `n_max=6`）
 
-各層出力（`L0`〜`L4`）および `IntraBlockCorrection` の `CorrSwiGLU` 直後・最終出力（`FinalPost`）をターゲットの `output_norm` + 48k `lm_head` へ射影し、ターゲットモデルの実際の greedy 正解トークンとの Top-1 一致率を計測しました。
+各層出力（`L0`〜`L4`）および `IntraBlockCorrection` の `CorrSwiGLU` 直後・最終出力（`FinalPost`）をターゲットの `output_norm` + 48,128 語 `lm_head` へ射影し、ターゲットモデルの実際の greedy 正解トークンとの Top-1 一致率を計測しました。
+
+- **`L4→Final` Fix / Brk の定義:** `Fix` は `L4(63) pre`（補正前）で不正解だった位置が `FinalPost`（`IntraBlockCorrection` 後）で正解に修正された割合、`Brk` は逆に `L4(63) pre` で正解だった位置が `FinalPost` で不正解に崩れた割合（正味改善幅 = `Fix - Brk`）。
+- **`s5`–`s6` の省略理由:** `s2` 以降は前段スロットが連続受理されたラウンドのみを母数とする条件付き標本であり、`s5`・`s6` は到達標本数が `N < 15` と少なく統計的ばらつきが大きいため表から省略しています。
 
 ### Code タスク
 
@@ -45,8 +53,8 @@
 - **JA:** `s1: 42.3% → 56.1% → 56.1%` / `s2: 24.6% → 50.7% → 50.7%` / `s3: 17.1% → 42.9% → 45.7%`
 
 ### 診断から得られた結論
-1. **最大のボトルネックは `s1`（`code 60.0% / ja 56.1%`）および `s2/s3`（`55〜60%`）:** 内蔵 MTP 単体（`n_max=1`）の `s1` は `code 83.5% / math 91.0% / ja 75.2%`。DMTP で `s1` のみ MTP に置き換えても、`s2/s3` の DFly2 側が `55.6% / 60.0%` のままのため `code tau = 2.56` で頭打ちになる。
+1. **最大のボトルネックは `s1`（`code 60.0% / ja 56.1%`）および `s2/s3`（`55〜60%`）:** 内蔵 MTP 単体（`n_max=1`）の `s1` は `code 83.5% / math 91.0% / ja 75.2%`。DMTP（[arXiv:2611.37561](https://arxiv.org/abs/2611.37561)）で `s1` のみ MTP に置き換えても、`s2/s3` の DFly2 側が `55.6% / 60.0%` のままのため `code tau = 2.56` で頭打ちになる。
 2. **`L0`–`L3` の寄与が薄く `L4` に集中:** 前半 4 層が `15%→25%` で停滞しており、中間層への deep supervision 余地が大きい。
 3. **`s2`–`s4` における `IntraBlockCorrection` の実効寄与の約 9 割は `CorrSwiGLU`:** `L4 → CorrSwiGLU` で `+25〜+33pt` 改善する一方、Cross/Prefix Attention（`CorrSwiGLU → FinalPost`）は `0〜+5pt`（一部 `-4.8pt`）にとどまる。
 
-> **評価条件の注記:** 短期 8k は 3 ドメイン（math / code / ja）各 1 プロンプト、長期 27.4k は針プロンプト 1 本・greedy（`temperature=0`）・単一 V100（`-np 1`）での測定です。アブレーションは `code`（`-0.04` 量子化 / `-0.03` QSA）のほか `math` では `-0.07` / `-0.04`（計 `-0.11`）の差が出ています。また Logit Lens の `s2`–`s4` は前段通過分のみの条件付き標本（`s4` は `N=21`、`1 トークン = 4.8pt`）である点に留意してください。
+> **評価条件の注記:** 短期 8k は 3 ドメイン（math / code / ja）各 1 プロンプト、長期 27.4k は針プロンプト 1 本・greedy（`temperature=0`）・単一 V100（`-np 1`）での測定です。アブレーションは `code`（`-0.04` 量子化 / `-0.03` QSA）のほか `math` では `-0.07` / `-0.04`（計 `-0.11`）の差が出ています。また Logit Lens の `s2`–`s4` は前段通過分のみの条件付き標本（`s4` は `N=21`、`1 トークン = 4.8pt`；`s5`–`s6` は `N < 15` のため省略）である点に留意してください。

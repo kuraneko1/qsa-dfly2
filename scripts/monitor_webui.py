@@ -853,6 +853,8 @@ async function savePrefs() {{
   const prefs = {{
     task_queued: document.getElementById('pref_task_queued').checked,
     gpu_ready: document.getElementById('pref_gpu_ready').checked,
+    compile_start: document.getElementById('pref_compile_start').checked,
+    first_step: document.getElementById('pref_first_step').checked,
     train_done: document.getElementById('pref_train_done').checked,
     train_error: document.getElementById('pref_train_error').checked,
     checkpoint: document.getElementById('pref_checkpoint').checked,
@@ -1528,12 +1530,33 @@ def main() -> None:
                 self._send_json(401, {"error": "Unauthorized"})
                 return
 
-            length = min(max(int(self.headers.get("Content-Length", "0") or 0), 0), 65536)
-            raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-            body = json.loads(raw or "{}")
+            try:
+                raw_len = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
+            if raw_len < 0 or raw_len > 65536:
+                self._send_json(
+                    400,
+                    {"error": "Payload exceeds 64 KiB limit" if raw_len > 65536 else "Invalid Content-Length"},
+                )
+                return
+            try:
+                raw = self.rfile.read(raw_len).decode("utf-8") if raw_len > 0 else "{}"
+                body = json.loads(raw or "{}")
+            except (ValueError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON body"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "JSON body must be an object"})
+                return
 
             if parsed.path == "/api/push/subscribe":
-                count = webpush.save_subscription(body)
+                try:
+                    count = webpush.save_subscription(body)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
                 self._send_json(200, {"ok": True, "count": count})
                 return
 
@@ -1582,14 +1605,26 @@ def main() -> None:
                     (rdir / "STOP").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), encoding="utf-8")
                     msg = f"安全停止フラグを作成しました ({rdir / 'STOP'})"
                     if args.colab_session:
+                        remote_stop = f"{args.remote_dir.rstrip('/')}/STOP"
+                        proc = None
                         try:
-                            subprocess.Popen(
+                            proc = subprocess.Popen(
                                 ["colab", "exec", "-s", args.colab_session, "-f", "/dev/stdin"],
                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                            ).communicate(f"open('{args.remote_dir.rstrip('/')}/STOP','w').write('stop')\n".encode(), timeout=15)
+                            )
+                            proc.communicate(
+                                f"open({remote_stop!r}, 'w').write('stop')\n".encode("utf-8"),
+                                timeout=15,
+                            )
                             msg += f" + Colab({args.colab_session}) へ送信"
+                        except subprocess.TimeoutExpired:
+                            if proc is not None:
+                                proc.kill()
+                                proc.communicate()
                         except Exception:
-                            pass
+                            if proc is not None and proc.poll() is None:
+                                proc.kill()
+                                proc.communicate()
                     self._send_json(200, {"ok": True, "message": msg})
                     return
 

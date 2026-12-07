@@ -678,3 +678,16 @@ def test_drop_malformed_tags_subsource_cap_and_clean_gt8192_gate(tmp_path: Path)
     assert rep_g["lengths"]["gt_8192"] == 7  # 7/28 = 25.0% raw > 20%
     assert rep_g["lengths"]["clean_gt_8192"] == 2  # 2/28 = 7.1% clean < 20%
     assert rep_g["gate_warnings"] == []
+
+
+def test_datagen_monitor_rclone_remote_default_and_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("QSA_DFLY2_RCLONE_REMOTE", raising=False)
+    st_default = dmw.DatagenMonitorState(tmp_path, ["code"])
+    assert st_default.rclone_remote == "gdrive:your-archive"
+
+    monkeypatch.setenv("QSA_DFLY2_RCLONE_REMOTE", "myremote:bucket/sub/")
+    st_env = dmw.DatagenMonitorState(tmp_path, ["code"])
+    assert st_env.rclone_remote == "myremote:bucket/sub"
+
+    st_arg = dmw.DatagenMonitorState(tmp_path, ["code"], rclone_remote="custom:archive/")
+    assert st_arg.rclone_remote == "custom:archive"

@@ -288,3 +288,32 @@ def test_render_html_and_js_syntax(tmp_path: Path) -> None:
         js_file.write_text(m.group(1), encoding="utf-8")
         res = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
         assert res.returncode == 0, f"JS syntax error: {res.stderr}"
+
+
+def test_webpush_no_crypto_fallback_and_monitor_saveprefs_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import monitor_webui as mw
+    import webpush as wp
+
+    monkeypatch.setattr(wp, "_HAS_CRYPTO", False)
+    vapid = wp.load_or_create_vapid(tmp_path / "vapid.json")
+    assert vapid == {"private_pem": "", "public_b64u": "", "subject": ""}
+    ok, code, msg = wp.send_web_push({"endpoint": "https://example.com", "keys": {}}, {"title": "t"})
+    assert ok is False and code == 0 and "cryptography" in msg
+    bcast = wp.broadcast_push("title", "body", force=True)
+    assert bcast["sent"] == 0 and "cryptography" in bcast["message"]
+
+    html = mw.render_html("tok-sync-check")
+    m_prefs = re.search(r"async function savePrefs\(\)\s*\{(.*?)\};", html, flags=re.DOTALL)
+    assert m_prefs is not None
+    prefs_block = m_prefs.group(1)
+    assert "compile_start:" in prefs_block
+    assert "first_step:" in prefs_block
+
+    m_js = re.search(r"<script>(.*)</script>", html, flags=re.DOTALL)
+    assert m_js is not None
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_file = tmp_path / "colab_webui.js"
+        js_file.write_text(m_js.group(1), encoding="utf-8")
+        res = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+        assert res.returncode == 0, f"JS syntax error in scripts/monitor_webui.py: {res.stderr}"

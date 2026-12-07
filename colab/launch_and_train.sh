@@ -139,7 +139,11 @@ with open("${REMOTE_DIR}/train.log", "w") as lf:
 PYEOF
 
 echo "[$(date -Is)] Fetching artifacts locally..."
-bash "${REPO_DIR}/colab/fetch_run.sh" "${SESSION}" "${REMOTE_DIR}" "${LOCAL_RUN_DIR}"
+if [[ -f "${REPO_DIR}/colab/fetch_run.sh" ]]; then
+  bash "${REPO_DIR}/colab/fetch_run.sh" "${SESSION}" "${REMOTE_DIR}" "${LOCAL_RUN_DIR}"
+else
+  echo "[info] fetch_run.sh not present; skipping local pull"
+fi
 if [ "${AUTO_STOP}" = "1" ]; then
   echo "[$(date -Is)] Stopping Colab session ${SESSION} to save compute units..."
   colab stop --session "${SESSION}" || true

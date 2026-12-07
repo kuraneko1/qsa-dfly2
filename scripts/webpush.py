@@ -21,11 +21,16 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    _HAS_CRYPTO = True
+except ImportError:
+    _HAS_CRYPTO = False
 
 STATE_DIR = Path.home() / ".cache/qsa-dfly2-webui"
 VAPID_PATH = STATE_DIR / "vapid.json"
@@ -53,6 +58,8 @@ def b64u_decode(text: str) -> bytes:
 
 
 def load_or_create_vapid(path: Path = VAPID_PATH) -> dict[str, str]:
+    if not _HAS_CRYPTO:
+        return {"private_pem": "", "public_b64u": "", "subject": ""}
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
@@ -134,7 +141,7 @@ def clear_all_subscriptions(path: Path = SUBS_PATH) -> int:
     subs = load_subscriptions(path)
     n = len(subs)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("[]\n")
+    path.write_text("[]\n", encoding="utf-8")
     return n
 
 
@@ -199,6 +206,8 @@ def encrypt_aes128gcm(plaintext: bytes, p256dh_b64u: str, auth_b64u: str) -> byt
 
 
 def send_web_push(sub: dict[str, Any], payload: dict[str, Any], vapid: dict[str, str] | None = None) -> tuple[bool, int, str]:
+    if not _HAS_CRYPTO:
+        return False, 0, "cryptography is not installed"
     vapid = vapid or load_or_create_vapid()
     endpoint = sub["endpoint"]
     keys = sub["keys"]
@@ -237,6 +246,8 @@ def broadcast_push(
     tag: str = "qsa-dfly2",
     force: bool = False,
 ) -> dict[str, Any]:
+    if not _HAS_CRYPTO:
+        return {"sent": 0, "failed": 0, "message": "cryptography 未導入のため Push 通知は無効です"}
     prefs = load_prefs()
     if not force and event != "test" and event in prefs and not prefs[event]:
         return {"sent": 0, "failed": 0, "skipped_by_pref": True}
@@ -268,7 +279,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Send Web Push notification to registered iOS/PWA devices")
     parser.add_argument("--title", required=True)
     parser.add_argument("--body", required=True)
-    parser.add_argument("--event", default="test", choices=["test", "task_queued", "gpu_ready", "train_done", "train_error", "checkpoint"])
+    parser.add_argument(
+        "--event",
+        default="test",
+        choices=["test", "task_queued", "gpu_ready", "compile_start", "first_step", "train_done", "train_error", "checkpoint"],
+    )
     parser.add_argument("--url", default="/")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()

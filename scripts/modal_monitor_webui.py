@@ -2708,9 +2708,26 @@ def main() -> None:
                 self._send_json(401, {"error": "Unauthorized"})
                 return
 
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-            body = json.loads(raw or "{}")
+            try:
+                raw_len = int(self.headers.get("Content-Length", "0") or 0)
+            except ValueError:
+                self._send_json(400, {"error": "Invalid Content-Length"})
+                return
+            if raw_len < 0 or raw_len > 65536:
+                self._send_json(
+                    400,
+                    {"error": "Payload exceeds 64 KiB limit" if raw_len > 65536 else "Invalid Content-Length"},
+                )
+                return
+            try:
+                raw = self.rfile.read(raw_len).decode("utf-8") if raw_len > 0 else "{}"
+                body = json.loads(raw or "{}")
+            except (ValueError, json.JSONDecodeError):
+                self._send_json(400, {"error": "Invalid JSON body"})
+                return
+            if not isinstance(body, dict):
+                self._send_json(400, {"error": "JSON body must be an object"})
+                return
 
             if parsed.path == "/api/sync":
                 req_run = str(body.get("run") or "")
@@ -2720,7 +2737,11 @@ def main() -> None:
                 return
 
             if parsed.path == "/api/push/subscribe":
-                count = webpush.save_subscription(body)
+                try:
+                    count = webpush.save_subscription(body)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
                 self._send_json(200, {"ok": True, "count": count})
                 return
 

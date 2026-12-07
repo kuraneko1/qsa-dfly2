@@ -2,7 +2,7 @@
 
 > **English TL;DR:** Online distillation & evaluation toolkit for a 5-layer block-parallel **DFly2** drafter (2.15B, zero draft KV cache, zero draft prefill) targeting **Qwen3.8-27B QSA**. Reaches **1.46×–1.52×** over QSA baseline on a single V100 32GB (`57.49 t/s` 8k avg, `48.60 t/s` 27.4k) with universal `ggml` ops; built-in MTP remains faster today (`63.68 / 58.63 t/s`, `1.68×–1.76×`).
 
-**Qwen3.8-27B QSA**（Full Attention 16 層に Qwen Sparse Attention + v2 Indexer を組み込んだモデル）向けに、ブロック並列投機的デコーディング手法 **DFly2**（[arXiv:2611.34776](https://arxiv.org/abs/2611.34776)）の 5 層サイドカードラフタをオンライン蒸留し、Hugging Face / GGUF / `llama.cpp` へ接続するための学習・評価リポジトリです。
+**Qwen3.8-27B QSA**（ベース [`Qwen/Qwen3.8-27B`](https://huggingface.co/Qwen/Qwen3.8-27B) の Full Attention 16 層に Qwen Sparse Attention [[arXiv:2608.30320](https://arxiv.org/abs/2608.30320)] + v2 Indexer を組み込んだモデル）向けに、ブロック並列投機的デコーディング手法 **DFly2**（[arXiv:2611.34776](https://arxiv.org/abs/2611.34776)）の 5 層サイドカードラフタをオンライン蒸留し、Hugging Face / GGUF / `llama.cpp` へ接続するための学習・評価リポジトリです。
 
 モデル重みや大規模データセット本体は含みません。学習済み BF16 チェックポイント（Step 3100）および GGUF・`llama.cpp` パッチは下記に公開しています。
 
@@ -14,7 +14,7 @@
 - **BF16 チェックポイント (Step 3100):** [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 - **変換済み GGUF (`Q4_K_M` / `Q8_0` / `BF16` + QSA Indexer):** [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)
 - **ベースモデル (QSA BF16 / GGUF):** [`higa2515/Qwen3.8-27B-QSA-BF16`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) · [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF)
-- **`llama.cpp` パッチ (`0001`–`0019`, 汎用 `ggml` op のみ):** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)
+- **`llama.cpp` パッチ (`0001`–`0020`, 汎用 `ggml` op のみ):** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)
 - **QSA Indexer 学習リポジトリ:** [`kuraneko1/qsa-indexer-forge`](https://github.com/kuraneko1/qsa-indexer-forge)
 
 ## 目次
@@ -39,10 +39,10 @@
 ## できること
 
 - Phase 0 のブロック内 Top-K Mass Coverage を実測する（`scripts/measure_index_coverage.py`）
-- 48,000 語の縮小ドラフト語彙（`draft_vocab_48k_v2.txt`）を構築・A/B 評価する（`scripts/build_draft_vocab.py`）
+- 48,128 語の縮小ドラフト語彙（`configs/draft_vocab/draft_vocab_48k_v2.txt`）を構築・A/B 評価する（`scripts/build_draft_vocab.py`）
 - 凍結した `Qwen3.8-27B-QSA-BF16` 教師モデルから、4 ドメイン均衡（`math / code / en / ja`）・最大 16,384 token のオンライン蒸留を実行する（`scripts/train_dfly2_online.py`, `scripts/modal_train_phase5.py`）
 - WSD スケジュール（`resume_state_pre_decay.pt` からのステップ延長）または公開 `best.safetensors`（`--init-weights`）から継続学習を実行する
-- 学習済み BF16 重みを `llama.cpp-qsa-sidecar` パッチ（`0001`–`0019`）で GGUF 変換・量子化し、単体 GPU で推論評価する
+- 学習済み BF16 重みを `llama.cpp-qsa-sidecar` パッチ（`0001`–`0020`）で GGUF 変換・量子化し、単体 GPU で推論評価する
 
 ## ドキュメント
 
@@ -53,10 +53,12 @@
 | [学習履歴・継続学習ガイド](docs/TRAINING_AND_CONTINUATION.md) | Phase 0〜6c（Step 3100）の全学習設定・収束指標・継続学習 3 パターン・次期改善指針 |
 | [評価・切り分け・Logit Lens](docs/EVALUATION.md) | V100 32GB 実測、量子化/QSA 切り分け、層別 Logit Lens、DMTP 実測、限界 |
 | [アーキテクチャ設計](docs/ARCHITECTURE.md) | GQA 版 DFly2 の数式、ペアリング層 `[47,51,55,59,63]`、`IntraBlockCorrection`、損失設計 |
-| [48k ドラフト語彙設計](docs/DRAFT_VOCAB_V2.md) | 248k → 48k 語彙圧縮の選定基準とカバー率検証 |
-| [`llama.cpp` サイドカー統合設計](docs/LLAMACPP_SIDECAR_DESIGN.md) | GGUF テンソル仕様（`dfly2.*`）、ターゲット KV / QSA Top-K 共有グラフ設計 |
-| [Phase 0 Coverage 計測結果](docs/PHASE0_COVERAGE_RESULTS.md) | QSA v2 Indexer のブロック内 Top-K 維持率の実測 |
-| [Credits & Attributions](CREDITS.md) | 参照論文・フレームワーク・推論エンジンの出典一覧 |
+| [48k ドラフト語彙設計](docs/DRAFT_VOCAB_V2.md) | 248,320 → 48,128 語彙圧縮の選定基準とカバー率検証（アーカイブ注記付き） |
+| [`llama.cpp` サイドカー統合設計](docs/LLAMACPP_SIDECAR_DESIGN.md) | GGUF 仕様（`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` テンソル）、KV / QSA Top-K 共有グラフ原案（旧設計メモ） |
+| [エンジン設計メモ](docs/ENGINE_DESIGN.md) | Phase 1 時点の初期推論パス・KV エイリアシング設計メモ（旧設計メモ） |
+| [Phase 0 Coverage 計測結果](docs/PHASE0_COVERAGE_RESULTS.md) | QSA v2 Indexer のブロック内 Top-K 維持率の実測（旧設計メモ） |
+| [Training Monitor WebUI](webui/) | JSONL ベースのリアルタイム学習モニター WebUI + iOS PWA Web Push 通知 |
+| [Credits & Attributions](CREDITS.md) | 参照論文・公開チェックポイント・データセット・推論エンジンの出典一覧 |
 
 ## これまで実施した学習（Phase 0 → Phase 6c Step 3100）
 
@@ -64,7 +66,7 @@
 |---|---|---|
 | **Phase 0** | QSA v2 Indexer のブロック内 Top-K Mass Coverage 検証 | アンカー行の Top-K 選択が $\gamma=5\text{〜}7$ スロット先まで高く維持されることを確認 |
 | **Phase 1–4** | GQA 版 DFly2 PyTorch 実装（`src/qsa_dfly2/model.py`）、オンライン蒸留パイプライン、再開パリティ検証 | Muon + FP32 master weight、`torch.compile`、`fla` + `causal_conv1d`、W8A8 FP8 教師を確立 |
-| **Phase 5** | 48k 縮小語彙（`draft_vocab_48k_v2.txt`）構築、4 ドメイン均衡バッチ、16k オンライン蒸留パイロット | LM head 計算量を 5.17× 削減し、Modal Blackwell 上での長時間学習を安定化 |
+| **Phase 5** | 48,128 語の縮小語彙（`configs/draft_vocab/draft_vocab_48k_v2.txt`）構築、4 ドメイン均衡バッチ、16k オンライン蒸留パイロット | LM head 計算量を約 5.16× 削減し、Modal Blackwell 上での長時間学習を安定化 |
 | **Phase 6c** | 本学習 `dfly2-p6c-angelspec-v2`（**Step 3100**, `gamma=6`, `IntraBlockCorrection` + `L2-norm Confidence Head`） | 教師 31.3M / ドラフト 57.0M tokens 学習、val `ar_greedy_tau = 3.993`（loss `1.345`）、HF 公開 |
 
 Step 3100（`dfly2-p6c-angelspec-v2`）の主要条件：
@@ -97,7 +99,7 @@ python3 scripts/modal_train_phase5.py --preset phase6-c-angelspec --smoke --dry-
 
 ### 1. 公開 BF16 重み（`best.safetensors`）から継続学習する（外部環境向け・推奨）
 
-> **注意:** Phase 6c 本学習で使用した 4 つの `higa2515/p6-*-qwen38-27b` データセットは非公開（HTTP 401）のため、外部環境では公開データセットまたは `scripts/gen_domain_think_vllm.py` で生成したローカルデータを `--data-local-dir` 等で指定してください。
+> **注意:** Phase 6c 本学習で使用した 4 つの `higa2515/p6-*-qwen38-27b` データセットおよび `--ja-think-hf-id` の既定値（`higa2515/ja-think-qwen38-27b`）は非公開（HTTP 401）です。公開データセットのみで走らせる場合は下記のように `--ja-nothink-weight 1.0`（日本語枠を公開 `Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K` 100% に切り替え）を指定し、自前生成データを併用する場合は `scripts/gen_domain_think_vllm.py` の出力を `--data-local-dir` 等で指定してください。
 
 ```bash
 pip install -U "huggingface_hub>=0.34"
@@ -115,7 +117,7 @@ python3 scripts/train_dfly2_online.py \
   --enable-confidence-head --confidence-semantics conditional --confidence-head-weight 1.0 --ar-conf-rollout \
   --loss-mode exact --e2e-tv-weight 1.0 --dpace-target overlap --select-metric ar_greedy_tau \
   --ja-nothink-weight 1.0 \
-  --fp8-teacher --compile \
+  --fp8-teacher --compile --val-samples 64 \
   --eval-draft-vocab configs/draft_vocab/draft_vocab_48k_v2.txt
 ```
 
@@ -141,7 +143,7 @@ modal run scripts/modal_train_phase5.py \
 
 ## GGUF 変換と `llama.cpp` 実行
 
-[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（パッチ `0001`–`0019`）を適用した `llama.cpp` で変換・量子化・推論します。
+[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（パッチ `0001`–`0020`）を適用した `llama.cpp` で変換・量子化・推論します（生成される DFly2 GGUF は `dfly2.*` KV メタデータと接頭辞なし `blk.{i}.*` / `d2t` テンソルを持ちます）。
 
 ```bash
 # BF16 -> GGUF -> Q4_K_M / Q8_0
@@ -152,16 +154,20 @@ python3 convert_dfly2_to_gguf.py /path/to/qsa-dfly2/ckpt-step3100/best.safetenso
 ./build/bin/llama-quantize dfly2-p6c-BF16.gguf dfly2-p6c-Q4_K_M.gguf Q4_K_M
 
 # 推論（QSA Indexer Q8_0 + DFly2 Q4_K_M）
-# -m には未マージの dense Qwen3.8-27B GGUF（または qsa-strip-indexer.py 適用済みファイル）を指定してください
+# -m には未マージの dense Qwen3.8-27B GGUF（例: unsloth/Qwen3.8-27B-GGUF）または
+# scripts/qsa-strip-indexer.py 適用済みファイルを指定してください
+# （注意: 内蔵 MTP や DMTP を併用する場合は blk.64 が必要なため --drop-nextn を付けないでください）
 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
   --qsa-indexer qsa-indexer-v2-q8_0.gguf \
   --spec-type draft-dfly2 -md dfly2-p6c-Q4_K_M.gguf -ngld 99 \
   --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
 ```
 
+`-m` には [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) などの未マージ dense GGUF をそのまま渡せます。マージ済み QSA GGUF から Indexer を分離する場合はサイドカー側の `scripts/qsa-strip-indexer.py` を使用してください（MTP / DMTP 実行時は `--drop-nextn` を指定しないこと）。
+
 ## 実測値・切り分け・Logit Lens の入口
 
-V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0019` + `qsa-indexer-v2-q8_0.gguf`, 汎用 `ggml` op のみ）の要約：
+V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0020` + `qsa-indexer-v2-q8_0.gguf`, 汎用 `ggml` op のみ）の要約です。**DMTP**（Draft Multi-Token Prediction, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)）はスロット 1 をターゲット内蔵 MTP（`blk.64`）、スロット `2..N` を DFly2 で生成するハイブリッド構成（`LLAMA_DFLY2_DMTP=1`）です。
 
 | 構成 | 8k 平均 (`math / code / ja`) | 27.4k (`-c 40960`, `q8_0` KV) | Needle `AURORA-9421` |
 |---|---:|---:|:---:|
@@ -180,8 +186,9 @@ V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0019` + `qsa-indexer-v2-q8_0.g
 ```text
 src/qsa_dfly2/        GQA版 DFly2 モデル実装・KV共有・IntraBlockCorrection・損失関数
 scripts/              オンライン蒸留 (train_dfly2_online.py), Modal ランナー, 語彙構築, データ生成
-configs/              基本設定 YAML、decontamination 評価プロンプト、48k ドラフト語彙
+configs/              基本設定 YAML、decontamination 評価プロンプト、48,128 語ドラフト語彙
 colab/                Colab 向けデータ生成・実験ランチャー
+webui/                JSONL ベースのリアルタイム学習モニター WebUI + iOS PWA Web Push
 tests/                モデル形状・データパイプライン・Phase 6 プリセット・再開パリティの単体テスト
 docs/                 アーキテクチャ、学習履歴・継続ガイド、評価・Logit Lens、llama.cpp 統合設計
 ```

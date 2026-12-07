@@ -19,9 +19,19 @@ dependencies = [
     "huggingface_hub>=0.34",
 ]
 
+[project.urls]
+Repository = "https://github.com/kuraneko1/qsa-dfly2"
+Documentation = "https://github.com/kuraneko1/qsa-dfly2/tree/main/docs"
+Checkpoint = "https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2"
+SidecarPatches = "https://github.com/kuraneko1/llama.cpp-qsa-sidecar"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "cryptography>=42.0",
+]
+webui = [
+    "pillow>=10.0",
     "cryptography>=42.0",
 ]
 modal = [
