@@ -69,7 +69,7 @@ def load_or_create_vapid(path: Path = VAPID_PATH) -> dict[str, str]:
     data = {
         "private_pem": priv_pem,
         "public_b64u": b64u_encode(pub_raw),
-        "subject": "mailto:kuraneko1@users.noreply.github.com",
+        "subject": os.environ.get("WEBPUSH_SUBJECT", "mailto:admin@example.com"),
     }
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     os.chmod(path, 0o600)

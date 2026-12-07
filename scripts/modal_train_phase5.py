@@ -7,7 +7,7 @@ artifacts, and training checkpoints/logs.
 
 Usage:
   # Local zero-cost dry-run config & credit estimate check:
-  /home/ryu/.local/share/uv/tools/modal/bin/python3 scripts/modal_train_phase5.py --smoke --dry-run
+  python3 scripts/modal_train_phase5.py --smoke --dry-run
   modal run scripts/modal_train_phase5.py --smoke --dry-run
 
   # 20-step RTX PRO 6000 smoke verification (45m hard timeout, ~35m wall cap):

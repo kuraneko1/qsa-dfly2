@@ -32,7 +32,7 @@ from gen_ja_think_vllm import _extract_user_prompt  # noqa: E402
 
 DEFAULT_MODEL_ID = "Qwen/Qwen3.8-27B"
 DEFAULT_DECONTAM_FILE = REPO_ROOT / "configs" / "decontam_eval_prompts.jsonl"
-DEFAULT_LOCAL_JA_T10_DIR = Path("/home/ryu/projects/qsa-dfly2-datagen/runs/ja-think-t10-final")
+DEFAULT_LOCAL_JA_T10_DIR = Path("./runs/ja-think-t10-final")
 
 EFFORT_MAX_TOKENS_OPTION_B: dict[str, int] = {
     "xhigh": 12288,

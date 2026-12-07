@@ -27,7 +27,7 @@
 | 教師モデル | `higa2515/Qwen3.8-27B-QSA-BF16`（凍結, `fp8_teacher=per_row`） |
 | ドラフタ構成 | 5 層（`paired_layers=[47,51,55,59,63]`, `d=5120`, `n_ff=17408`, `n_head=24`, `n_kv=4`, `head_dim=256`, `rope_dim=64`, `gamma=6`, `causal_attn=true`） |
 | 補正 & 信頼度ヘッド | `IntraBlockCorrection`（`context_corr_layer_idx=4`, `block_gate_bias_init=0.25`）+ L2-norm `confidence_head`（`conditional`, `detach=true`, `ar_conf_rollout=true`） |
-| 損失関数 | Exact KL（`topk=128`）+ `e2e_tv_weight=1.0` + `dpace_target=overlap` + `confidence_head_weight=1.0` |
+| 損失関数 | Exact Hybrid LK（KL + TV、248k 全語彙）+ `e2e_tv_weight=1.0` + `dpace_target=overlap` + `confidence_head_weight=1.0` |
 | 最適化 | `Muon` (`fp32_master`, `lr=5e-4`, `muon_wd=0.1`, `momentum=0.95`, `ns_steps=5`, `adam_beta2=0.95`, `new_module_lr_scale=2.0`) |
 | LR スケジュール | WSD（`warmup=80`, `lr_decay_steps=700`, `lr_min_ratio=0.1`, `allow_step_extension=true`） |
 | バッチ / 系列長 | `seqs_per_step=4`（4 ドメイン均等）, `seq_buckets=1024,2048,4096,8192,16384`, `anchors_per_seq=1024`, `anchor_batch=128`, `early_anchor_boost=0.1` |
@@ -57,7 +57,7 @@ modal run scripts/modal_train_phase5.py \
   --math-think-hf-id higa2515/p6-math-qwen38-27b --math-think-revision a77f137721a5da475e2bad01e3a3347d54712388
 ```
 
-> まず 2 ステップのドライラン兼再開パリティ検証を行う場合は `--smoke` を付けて実行してください。
+> リモート GPU でのスモーク＋再開パリティ検証を行う場合は `--steps 2 --smoke` を指定してください（設定確認のみなら `--smoke --dry-run`）。なお 4 つの `higa2515/p6-*-qwen38-27b` データセットは現在非公開（HTTP 401）のため、外部環境では独自データセット ID に差し替えて実行してください。
 
 ### パターン B: 公開済み `best.safetensors` から別環境で継続学習する
 Modal Volume の `resume_state.pt` を持たない場合、Hugging Face 上の `best.safetensors` を `--init-weights` として読み込み、新ランで継続学習します（Optimizer 状態は初期化されるため、ピーク LR は `2e-4`〜`3e-4` 程度に控えめにし、`--warmup-steps 80` を推奨）。
@@ -71,34 +71,38 @@ python3 scripts/train_dfly2_online.py \
   --init-weights ./ckpt-step3100/best.safetensors \
   --out-dir ./runs/dfly2-p6c-cont \
   --steps 4000 \
-  --lr 2.5e-4 --lr-schedule wsd --warmup-steps 80 --lr-decay-steps 800 --lr-min-ratio 0.1 \
+  --lr 1.5e-4 --lr-schedule wsd --warmup-steps 150 --lr-decay-steps 800 --lr-min-ratio 0.1 \
   --optimizer muon --optimizer-precision fp32_master \
-  --muon-weight-decay 0.1 --muon-momentum 0.95 --muon-ns-steps 5 \
-  --seqs-per-step 4 --seq-len 16384 --anchors-per-seq 1024 --anchor-batch 128 \
-  --gamma 6 --causal-attn --mtp-fusion-mode broadcast \
-  --enable-confidence-head --confidence-semantics conditional --ar-conf-rollout \
-  --e2e-tv-weight 1.0 --dpace-target overlap --loss-mode exact --topk 128 \
-  --eval-draft-vocab configs/draft_vocab/draft_vocab_48k_v2.txt
+  --muon-weight-decay 0.1 --muon-momentum 0.95 --muon-ns-steps 5 --adam-beta2 0.95 \
+  --seq-len 16384 --anchors-per-seq 1024 --anchor-batch 128 --early-anchor-boost 0.1 \
+  --paired-layers 47,51,55,59,63 --gamma 6 --causal-attn --mtp-fusion-mode broadcast \
+  --enable-confidence-head --confidence-semantics conditional --confidence-head-weight 1.0 --ar-conf-rollout \
+  --loss-mode exact --e2e-tv-weight 1.0 --dpace-target overlap --select-metric ar_greedy_tau \
+  --fp8-teacher --compile --val-samples 64 \
+  --eval-draft-vocab ./ckpt-step3100/draft_vocab_48k_v2.txt
 ```
 
 ### パターン C: 同一マシンで中断から厳密再開する
 中断されたランの `checkpoints/resume_state.pt` が手元にある場合は `--resume` を渡します。
 
+> **重要:** `verify_resume_fingerprint()` は不変ハイパーパラメータ（`--paired-layers`, `--gamma`, `--seq-len`, `--optimizer`, `--loss-mode` 等）の一致を厳密に検証します。再開時は**元ランと同一の不変フラグをすべて渡したうえで**、`--steps`（および任意で `--lr`, `--lr-decay-steps`, `--lr-min-ratio`）のみ変更してください。
+
 ```bash
 python3 scripts/train_dfly2_online.py \
   --resume ./runs/dfly2-p6c-cont/checkpoints/resume_state.pt \
   --out-dir ./runs/dfly2-p6c-cont \
-  --steps 6000 --allow-step-extension
+  --steps 6000 --allow-step-extension \
+  # ※ ここにパターン B と同一の不変フラグ（--paired-layers, --gamma, --seq-len 等）をすべて併記
 ```
 
 ---
 
 ## 3. Logit Lens・切り分け結果から見えた次期学習の改善指針
 
-Step 3100 に対する実測切り分けと層別 Logit Lens（[EVALUATION.md](EVALUATION.md)）から、**MTP (`code 64.91 t/s, tau=2.94`) を超えるための具体的な次期学習ポイント**が特定されています。
+Step 3100 に対する実測切り分けと層別 Logit Lens（[EVALUATION.md](EVALUATION.md)）から、**MTP (`code 64.93 t/s, tau=2.94`) を超えるための具体的な次期学習ポイント**が特定されています。
 
 1. **総トークン数・ステップ数の拡大（31M → 150M–300M+ tokens）:** Step 3100 は `best_step = 3100` のまま上昇途中で終了しており、まだ収束しきっていません。まずは WSD 延長で 10,000〜20,000 step まで伸ばすのが最も再現性の高い手です。
 2. **Code / 日本語ドメインの強化と語彙拡充:** 現状の 48k 語彙は英語・数式寄り（`math s1=83.8%`）に対し、`code s1=60.0%`・`ja s1=56.1%` が明確なボトルネック。Code / JA のデータ比率引き上げと、日本語サブワードの 48k→64k 語彙見直しが直接効きます。
 3. **アーキテクチャ改訂（次期メジャー版向け）:**
    - **バックボーン `L0`–`L3` への Deep Supervision:** Logit Lens で `L0`–`L3` が `15%→25%` で停滞し `L4` のみに仕事が集中しているため、中間層への補助損失を追加して 5 層全体の表現力を引き出す。
-   - **`IntraBlockCorrection` の `CorrSwiGLU` 強化:** 修正量の約 9 割（`+25〜+33pt`）を `CorrSwiGLU` が担い、Cross/Prefix Attention の寄与は `0〜5pt` にとどまっているため、SwiGLU の容量増強または 2 段化が最優先。
+   - **`IntraBlockCorrection` の `CorrSwiGLU` 強化:** `s2`–`s4` の修正量の約 9 割（`+25〜+33pt`）を `CorrSwiGLU` が担い、Cross/Prefix Attention の寄与は `0〜5pt` にとどまっているため、SwiGLU の容量増強または 2 段化が最優先。

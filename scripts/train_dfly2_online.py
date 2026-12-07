@@ -3008,7 +3008,7 @@ def main() -> None:
     p.add_argument("--start-step", type=int, default=0, help="Resume step counter seamlessly when warm-resuming from weights")
     p.add_argument("--hf-repo", type=str, default=None)
     p.add_argument("--hf-prefix", type=str, default="")
-    p.add_argument("--gdrive-dest", type=str, default="", help="Optional rclone Google Drive destination (e.g. gdrive:qsa-dfly2-archive/dfly2-p3)")
+    p.add_argument("--gdrive-dest", type=str, default="", help="Optional rclone Google Drive destination (e.g. /dfly2-p3)")
     p.add_argument("--seq-len", type=int, default=8192)
     p.add_argument("--top-k-blocks", type=int, default=512)
     p.add_argument("--max-pos-offset", type=int, default=0)

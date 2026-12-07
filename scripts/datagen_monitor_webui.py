@@ -397,7 +397,7 @@ class DatagenMonitorState:
                 last_t = self._gdrive_checked_at.get(dom, 0.0)
             if now - last_t < 42.0:
                 continue
-            dest = f"gdrive:qsa-dfly2-archive/p6-{dom}-qwen38-27b/w0"
+            dest = f"/p6-{dom}-qwen38-27b/w0"
             try:
                 r = subprocess.run(
                     [_RCLONE_BIN, "lsjson", "--timeout=10s", "--contimeout=10s", "--retries=1", "--files-only", dest],
@@ -1002,9 +1002,9 @@ setInterval(() => fetchState(false), 3000);
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Real-time 3-pane Phase 6 Colab Datagen Monitor WebUI")
-    p.add_argument("--runs-root", type=Path, default=Path("/home/ryu/projects/qsa-dfly2/runs"))
+    p.add_argument("--runs-root", type=Path, default=Path("./runs"))
     p.add_argument("--domains", type=str, default="code,math,en")
-    p.add_argument("--host", type=str, default="0.0.0.0")
+    p.add_argument("--host", type=str, default="127.0.0.1")
     p.add_argument("--port", type=int, default=8791)
     p.add_argument("--poll-sec", type=float, default=4.0)
     p.add_argument("--token", type=str, default="")

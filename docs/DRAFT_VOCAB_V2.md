@@ -3,8 +3,8 @@
 - **ファイル**: [`configs/draft_vocab/draft_vocab_48k_v2.txt`](../configs/draft_vocab/draft_vocab_48k_v2.txt)（48,128 ID、1 行 1 ID、昇順）
 - **評価レポート**: [`configs/draft_vocab/draft_vocab_48k_v2.report.json`](../configs/draft_vocab/draft_vocab_48k_v2.report.json)
 - **ビルダー**: [`scripts/build_draft_vocab.py`](../scripts/build_draft_vocab.py)（テスト: [`tests/test_build_draft_vocab.py`](../tests/test_build_draft_vocab.py)）
-- **使い方（IKISUGI M15）**: `--draft-vocab-file /mnt/data2/qsa27b/draft_vocab_48k_v2.txt`。サイズが同じなので、VRAM と `draft_head` の時間は v1 と変わらない。
-- **Z170 での A/B 結果（末尾の節）**: MTP k=3 は全体で +13%（51.3 → 58.1 tok/s）、日本語では +11〜23%。DFly2 は +3%（44.0 → 45.4 tok/s）。
+- **使い方（IKISUGI M15）**: `--draft-vocab-file ./models/qsa27b/draft_vocab_48k_v2.txt`。サイズが同じなので、VRAM と `draft_head` の時間は v1 と変わらない。
+- **V100 32GB での A/B 結果（末尾の節）**: MTP k=3 は全体で +13%（51.3 → 58.1 tok/s）、日本語では +11〜23%。DFly2 は +3%（44.0 → 45.4 tok/s）。
 
 ## なぜ作り直したか
 
@@ -71,13 +71,13 @@ M15 の v1（`draft_vocab_48k.txt`、spec 513 + JA 16,000 + EN/Code 31,615）に
 
 ## 注意点と次の計測
 
-- **τ上限は実際の τ ではない**。上限が上がっても、実際の τ が同じだけ伸びるとは限らない。取りこぼしていたのは頻出トークンなので、日本語では実際の τ にも大きく効くはず。ただし、これは Z170 での実測でしか確かめられない。
+- **τ上限は実際の τ ではない**。上限が上がっても、実際の τ が同じだけ伸びるとは限らない。取りこぼしていたのは頻出トークンなので、日本語では実際の τ にも大きく効くはず。ただし、これは V100 32GB での実測でしか確かめられない。
 - **再学習は要らない**。Phase 4 の DFly2 は 248K の全語彙で学習しているので、リストだけ差し替えられる。MTP も同じリストを使って比べること。
 - **`draft_thresh` は測り直す**。48K 上の softmax の分母が変わるので、`d_p` の分布も変わる。比較は `--draft-thresh 0 --no-adaptive-spec`（固有 τ）と、運用する閾値の両方で行う。
 - 推奨する A/B：v1 / v2 × {DFly2, MTP k=3} × {JA Culture `<think>`, JA Tech NoThink, JA Python NoThink, Code}。出力が full-vocab 版と SHA256 で一致することも確認する（verify は 248K のままなので、一致するはず）。
 - **作り直すとき**：自前 JA の生成が進んだり、NoThink の生成が加わったりしたら、`--data-dir` に追加してビルダーを再実行する（約 1 分）。
 
-## Z170 GPU1 での A/B 実測（2026-12-01）
+## V100 32GB GPU1 での A/B 実測（2026-12-01）
 
 ### 条件
 

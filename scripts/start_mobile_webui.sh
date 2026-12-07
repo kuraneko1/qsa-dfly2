@@ -41,7 +41,7 @@ if [ -z "${TOKEN}" ]; then
   TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')"
 fi
 
-ARGS=(--runs-root "${RUNS_ROOT}" --host 0.0.0.0 --port "${PORT}" --token "${TOKEN}")
+ARGS=(--runs-root "${RUNS_ROOT}" --host 127.0.0.1 --port "${PORT}" --token "${TOKEN}")
 [ -n "${RUN_DIR}" ] && ARGS+=(--run-dir "${RUN_DIR}")
 if [ -n "${COLAB_SESSION}" ]; then
   ARGS+=(--colab-session "${COLAB_SESSION}" --remote-dir "${REMOTE_DIR}")

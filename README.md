@@ -1,11 +1,13 @@
 # qsa-dfly2
 
+> **English TL;DR:** Online distillation & evaluation toolkit for a 5-layer block-parallel **DFly2** drafter (2.15B, zero draft KV cache, zero draft prefill) targeting **Qwen3.8-27B QSA**. Reaches **1.46×–1.52×** over QSA baseline on a single V100 32GB (`57.49 t/s` 8k avg, `48.60 t/s` 27.4k) with universal `ggml` ops; built-in MTP remains faster today (`63.68 / 58.63 t/s`, `1.68×–1.76×`).
+
 **Qwen3.8-27B QSA**（Full Attention 16 層に Qwen Sparse Attention + v2 Indexer を組み込んだモデル）向けに、ブロック並列投機的デコーディング手法 **DFly2**（[arXiv:2611.34776](https://arxiv.org/abs/2611.34776)）の 5 層サイドカードラフタをオンライン蒸留し、Hugging Face / GGUF / `llama.cpp` へ接続するための学習・評価リポジトリです。
 
 モデル重みや大規模データセット本体は含みません。学習済み BF16 チェックポイント（Step 3100）および GGUF・`llama.cpp` パッチは下記に公開しています。
 
 > [!IMPORTANT]
-> **Research Preview**: 本リポジトリはコミュニティによる Qwen3.8-27B QSA への DFly2 適応（Step 3100 チェックポイント）の再現・継続学習用コードです。単体 V100 32GB の `llama.cpp`（汎用 `ggml` op のみ）では **QSA ベースライン比 1.37×–1.52×**（8k 平均 `57.49 t/s`、27.4k `48.60 t/s`）を達成していますが、Qwen3.8 内蔵の **MTP (`blk.64`)**（`63.68 / 58.63 t/s`, 1.69×–1.76×）にはまだ届いていません。論文の核心である **Draft KV キャッシュ 0 MiB・Draft Prefill 0 ms・Target KV + QSA Top-K 共有** がエンドツーエンドで成立することを実証し、さらなる継続学習の土台として公開しています。
+> **Research Preview**: 本リポジトリはコミュニティによる Qwen3.8-27B QSA への DFly2 適応（Step 3100 チェックポイント）の再現・継続学習用コードです。単体 V100 32GB の `llama.cpp`（汎用 `ggml` op のみ）では **QSA ベースライン比 1.37×–1.52×**（8k 平均 `57.49 t/s`、27.4k `48.60 t/s`）を達成していますが、Qwen3.8 内蔵の **MTP (`blk.64`)**（`63.68 / 58.63 t/s`, 1.68×–1.76×）にはまだ届いていません。論文の核心である **Draft KV キャッシュ 0 MiB・Draft Prefill 0 ms・Target KV + QSA Top-K 共有** がエンドツーエンドで成立することを実証し、さらなる継続学習の土台として公開しています。
 
 ## 公開資産
 
@@ -67,7 +69,7 @@
 
 Step 3100（`dfly2-p6c-angelspec-v2`）の主要条件：
 - **GPU / 環境:** NVIDIA RTX PRO 6000 Blackwell (`sm_120`, CUDA 12.8, PyTorch 2.11, FP8 per-row teacher + FP8 drafter)
-- **モデル:** 5 層（`paired_layers = [47, 51, 55, 59, 63]`, `gamma = 6`, `causal_attn = true`, `mtp_fusion_mode = broadcast`, `IntraBlockCorrection`, `confidence_head` L2-norm + conditional overlap）
+- **モデル:** 5 層（`paired_layers = [47, 51, 55, 59, 63]`, `gamma = 6`, `causal_attn = true`, `mtp_fusion_mode = broadcast`, `IntraBlockCorrection`, `confidence_head` L2-norm + AR conditional BCE）
 - **最適化:** Muon（`fp32_master`, `lr = 5e-4`, WSD `warmup = 80` / `decay = 700` / `min_ratio = 0.1`, `muon_wd = 0.1`, `momentum = 0.95`, `ns_steps = 5`, `new_module_lr_scale = 2.0`）
 - **データ:** 4 ドメイン均等（`math / code / en / ja`, `seqs_per_step = 4`, `seq_buckets = 1024..16384`, `anchors_per_seq = 1024`, 63 プロンプトの decontamination 済み val 1%）
 
@@ -87,12 +89,36 @@ pytest -q tests/
 Modal 実行設定のドライラン確認（リモート課金なし）：
 
 ```bash
-python3 scripts/modal_train_phase5.py --preset phase6-c-angelspec --dry-run
+pip install -e ".[dev,modal]"
+python3 scripts/modal_train_phase5.py --preset phase6-c-angelspec --smoke --dry-run
 ```
 
 ## 学習を継続・新規実行する
 
-### 1. Modal 上で WSD Pre-decay チェックポイントからステップ延長する（推奨・最適再開）
+### 1. 公開 BF16 重み（`best.safetensors`）から継続学習する（外部環境向け・推奨）
+
+> **注意:** Phase 6c 本学習で使用した 4 つの `higa2515/p6-*-qwen38-27b` データセットは非公開（HTTP 401）のため、外部環境では公開データセットまたは `scripts/gen_domain_think_vllm.py` で生成したローカルデータを `--data-local-dir` 等で指定してください。
+
+```bash
+pip install -U "huggingface_hub>=0.34"
+hf download higa2515/Qwen3.8-27B-QSA-DFly2 best.safetensors config.json draft_vocab_48k_v2.txt \
+  --local-dir ./ckpt-step3100
+
+python3 scripts/train_dfly2_online.py \
+  --model-id higa2515/Qwen3.8-27B-QSA-BF16 \
+  --init-weights ./ckpt-step3100/best.safetensors \
+  --out-dir ./runs/dfly2-cont-step3100 \
+  --steps 3000 --lr 1.5e-4 --lr-schedule wsd --warmup-steps 150 --lr-decay-steps 600 --lr-min-ratio 0.1 \
+  --optimizer muon --optimizer-precision fp32_master --adam-beta2 0.95 \
+  --seq-len 16384 --anchors-per-seq 1024 --anchor-batch 128 --early-anchor-boost 0.1 \
+  --paired-layers 47,51,55,59,63 --gamma 6 --causal-attn --mtp-fusion-mode broadcast \
+  --enable-confidence-head --confidence-semantics conditional --confidence-head-weight 1.0 --ar-conf-rollout \
+  --loss-mode exact --e2e-tv-weight 1.0 --dpace-target overlap --select-metric ar_greedy_tau \
+  --fp8-teacher --compile \
+  --eval-draft-vocab configs/draft_vocab/draft_vocab_48k_v2.txt
+```
+
+### 2. Modal 上で WSD Pre-decay チェックポイントからステップ延長する（同一 Modal Volume 保有時）
 
 WSD スケジュールの decay 突入前に自動保存される `resume_state_pre_decay.pt` を使い、Optimizer 状態（FP32 master + Muon momentum）を維持したままプラトー LR で総ステップ数を延長します。
 
@@ -110,25 +136,6 @@ modal run scripts/modal_train_phase5.py \
   --math-think-hf-id higa2515/p6-math-qwen38-27b --math-think-revision a77f137721a5da475e2bad01e3a3347d54712388
 ```
 
-### 2. 公開 BF16 重み（`best.safetensors`）から新規ランで継続学習する
-
-外部環境・ローカル GPU（80GB–96GB クラス）で Hugging Face の公開 Step 3100 重みを初期値として継続学習する場合は `--init-weights` を使います。
-
-```bash
-hf download higa2515/Qwen3.8-27B-QSA-DFly2 best.safetensors config.json draft_vocab_48k_v2.txt \
-  --local-dir ./ckpt-step3100
-
-python3 scripts/train_dfly2_online.py \
-  --model-id higa2515/Qwen3.8-27B-QSA-BF16 \
-  --init-weights ./ckpt-step3100/best.safetensors \
-  --out-dir ./runs/dfly2-cont-step3100 \
-  --steps 3000 --lr 2.5e-4 --lr-schedule wsd --warmup-steps 80 --lr-decay-steps 600 \
-  --optimizer muon --optimizer-precision fp32_master \
-  --gamma 6 --causal-attn --mtp-fusion-mode broadcast \
-  --enable-confidence-head --confidence-semantics conditional --ar-conf-rollout \
-  --eval-draft-vocab configs/draft_vocab/draft_vocab_48k_v2.txt
-```
-
 全オプション・推奨データ比率・Logit Lens にもとづくアーキテクチャ改善案は [学習履歴・継続学習ガイド](docs/TRAINING_AND_CONTINUATION.md) にまとめています。
 
 ## GGUF 変換と `llama.cpp` 実行
@@ -137,11 +144,14 @@ python3 scripts/train_dfly2_online.py \
 
 ```bash
 # BF16 -> GGUF -> Q4_K_M / Q8_0
-python3 convert_hf_to_gguf.py ./ckpt-step3100 --outfile dfly2-p6c-BF16.gguf --outtype bf16
+python3 convert_dfly2_to_gguf.py ./ckpt-step3100/best.safetensors \
+  --draft-vocab ./ckpt-step3100/draft_vocab_48k_v2.txt \
+  --outfile dfly2-p6c-BF16.gguf --outtype bf16
 ./build/bin/llama-quantize dfly2-p6c-BF16.gguf dfly2-p6c-Q4_K_M.gguf Q4_K_M
 
 # 推論（QSA Indexer Q8_0 + DFly2 Q4_K_M）
-./build/bin/llama-server -m base-exact.gguf \
+# -m には未マージの dense Qwen3.8-27B GGUF（または qsa-strip-indexer.py 適用済みファイル）を指定してください
+./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
   --qsa-indexer qsa-indexer-v2-q8_0.gguf \
   --spec-type draft-dfly2 -md dfly2-p6c-Q4_K_M.gguf -ngld 99 \
   --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
@@ -156,10 +166,10 @@ V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0017` + `qsa-indexer-v2-q8_0.g
 | QSA baseline | `37.83 t/s` | `33.22 t/s` | PASS |
 | **QSA + DFly2 `n_max=3`** | **`57.49 t/s`** (`65.70 / 58.91 / 47.86`, **1.52×**) | **`48.60 t/s`** (`51.71 ms/rnd`, **1.46×**) | PASS |
 | QSA + DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`) | `57.96 t/s` (`66.62 / 57.97 / 49.29`, 1.53×) | `46.76 t/s` (`53.74 ms/rnd`, 1.41×) | PASS |
-| QSA + 内蔵 MTP `n_max=3`（参考） | `63.68 t/s` (`71.42 / 64.93 / 54.68`, 1.69×) | `58.63 t/s` (`54.30 ms/rnd`, 1.76×) | PASS |
+| QSA + 内蔵 MTP `n_max=3`（参考） | `63.68 t/s` (`71.42 / 64.93 / 54.68`, 1.68×) | `58.63 t/s` (`54.30 ms/rnd`, 1.76×) | PASS |
 
 - **切り分け結果 (`code`, 8k):** `Q4_K_M` 量子化ロスは `-0.04 tau`、QSA 疎化ロスは `-0.03 tau` に過ぎず、MTP との差（`tau 2.51` vs `2.94`）の大半は Step 3100 時点のドラフタモデル側。
-- **Logit Lens 知見 (`code`, `Q8_0`):** バックボーン前半 `L0`–`L3` が `15%→25%` で停滞し `L4` で急に立ち上がる点、および `IntraBlockCorrection` の修正量の約 9 割を `CorrSwiGLU`（`+25〜+33pt`）が担い Cross/Prefix Attention の寄与が小さい点を確認。
+- **Logit Lens 知見 (`code`, `Q8_0`):** バックボーン前半 `L0`–`L3` が `15%→25%` で停滞し `L4` で急に立ち上がる点、および `s2`–`s4` における `IntraBlockCorrection` 修正量の約 9 割を `CorrSwiGLU`（`+25〜+33pt`）が担い Cross/Prefix Attention の寄与が小さい点を確認。
 
 詳細は [評価・切り分け・Logit Lens](docs/EVALUATION.md) を参照してください。
 

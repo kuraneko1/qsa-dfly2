@@ -2545,7 +2545,7 @@ def main() -> None:
     parser.add_argument("--modal-bin", type=str, default="")
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_MIRROR_DIR)
     parser.add_argument("--gpu-usd-per-hr", type=float, default=3.48)
-    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8792)
     parser.add_argument("--token", type=str, default="")
     parser.add_argument("--_volume-worker", action="store_true", help=argparse.SUPPRESS)

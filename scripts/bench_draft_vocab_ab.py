@@ -11,10 +11,10 @@ ids and the first token where the output departs from plain decode.  Summarise w
 import json, os, re, subprocess, sys, time
 
 BIN = os.path.expanduser("~/Strata-dfly2/engine/build-sm70/strata-qsa27b")
-MODEL = "/mnt/data2/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf"
-DFLY2 = "/mnt/data2/qsa27b/dfly2-runs/dfly2-p4/best.safetensors"
-V1 = "/mnt/data2/qsa27b/draft_vocab_48k.txt"
-V2 = "/mnt/data2/qsa27b/draft_vocab_48k_v2.txt"
+MODEL = "./models/qsa27b/v2-check-20261120/Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf"
+DFLY2 = "./models/qsa27b/dfly2-runs/dfly2-p4/best.safetensors"
+V1 = "./models/qsa27b/draft_vocab_48k.txt"
+V2 = "./models/qsa27b/draft_vocab_48k_v2.txt"
 for _flag, _name in (("--v1", "V1"), ("--v2", "V2")):
     if _flag in sys.argv:
         _i = sys.argv.index(_flag)

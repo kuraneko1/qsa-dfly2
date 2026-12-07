@@ -1264,7 +1264,7 @@ def main() -> None:
     parser.add_argument("--colab-session", type=str, default="")
     parser.add_argument("--remote-dir", type=str, default="/content/runs/smoke")
     parser.add_argument("--poll-sec", type=float, default=5.0)
-    parser.add_argument("--host", type=str, default="0.0.0.0")
+    parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--token", type=str, default="")
     args = parser.parse_args()

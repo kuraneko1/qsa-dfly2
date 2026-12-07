@@ -34,7 +34,7 @@ Any subset of these may be present.
 Example
   python scripts/build_draft_vocab.py --data-dir DATA --tokenizer /path/to/Qwen3.8-27B \
       --size 48128 --out configs/draft_vocab/draft_vocab_48k_v2.txt \
-      --compare /mnt/data2/qsa27b/draft_vocab_48k.txt --report-json configs/draft_vocab/draft_vocab_48k_v2.report.json
+      --compare ./models/qsa27b/draft_vocab_48k.txt --report-json configs/draft_vocab/draft_vocab_48k_v2.report.json
 """
 from __future__ import annotations
 

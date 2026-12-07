@@ -3,7 +3,7 @@
 DFly2（arXiv:2611.34776 Section 3.3）が成立するための大前提である「**1ステップ前（row $A-1$）にターゲットの Indexer が選んだ Top-512 ブロックが、続くドラフトスロット $A, A+1, \dots, A+\gamma-1$ の重要スコア質量をどれだけカバーできるか（Top-K Mass Coverage）**」を、ローカル実機で実測した。
 
 ## 測定条件
-- **実行環境**: Z170 PC **GPU1 専用**（`CUDA_VISIBLE_DEVICES=1`, Tesla PG500-216 32GB）
+- **実行環境**: V100 32GB PC **GPU1 専用**（`CUDA_VISIBLE_DEVICES=1`, Tesla PG500-216 32GB）
 - **モデル**: `Qwen3.8-27B-QSA-Unsloth-UD-Q4_K_M.gguf`（v2 Indexer）
 - **エンジン**: `Qwen3.8-27B-QSA-llama.cpp`（`libllama.so` の `cb_eval` で `indexer_score-{il}` / `indexer_top_blk-{il}` を直接フック）
 - **データ**: `rg-V.jsonl.gz` 長文プロンプト（16,384 トークンおよび 32,768 トークン Prefill 後、128 トークン継続デコード、120 アンカー平均、`K = 512` ブロック = 2,048 トークン）

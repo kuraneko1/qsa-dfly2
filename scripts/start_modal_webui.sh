@@ -77,7 +77,7 @@ ARGS=(
   --runs-prefix "${RUNS_PREFIX}"
   --app-name "${APP_NAME}"
   --poll-sec "${POLL_SEC}"
-  --host 0.0.0.0
+  --host 127.0.0.1
   --port "${PORT}"
   --token "${TOKEN}"
 )
