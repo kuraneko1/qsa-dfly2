@@ -31,7 +31,7 @@
 | 最適化 | `Muon` (`fp32_master`, `lr=5e-4`, `muon_wd=0.1`, `momentum=0.95`, `ns_steps=5`, `adam_beta2=0.95`, `new_module_lr_scale=2.0`) |
 | LR スケジュール | WSD（`warmup=80`, `lr_decay_steps=700`, `lr_min_ratio=0.1`, `allow_step_extension=true`） |
 | バッチ / 系列長 | `seqs_per_step=4`（4 ドメイン均等）, `seq_buckets=1024,2048,4096,8192,16384`, `anchors_per_seq=1024`, `anchor_batch=128`, `early_anchor_boost=0.1` |
-| 固定データセット | `higa2515/p6-math-qwen38-27b` (`a77f1377`), `p6-code-qwen38-27b` (`d0bbe7e5`), `p6-en-qwen38-27b` (`be077315`), `p6-ja-qwen38-27b` (`55074f8a`) |
+| 公開オンポリシーデータセット | [`higa2515/p6-math-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-math-qwen38-27b) (`a77f1377`), [`p6-code-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-code-qwen38-27b) (`d0bbe7e5`), [`p6-en-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-en-qwen38-27b) (`be077315`), [`p6-ja-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-ja-qwen38-27b) (`55074f8a`) |
 | Validation 分離 | `val_pct=1.0`（各ドメイン 16 文書、63 評価プロンプトをハッシュ除外済み） |
 | **最終結果 (Step 3100)** | `successful_steps=3100` (`skipped=0`), `best_step=3100`, `last_loss=1.3448`, `best_tau=3.993` (`ar_greedy_tau`), 教師 `31.30M` / ドラフト `56.97M` tokens |
 | `best.safetensors` SHA256 | `d913760e8a0c31399ff31fce0eeb731a273d87c423487379e935a878c3b3c772` (`4,299,903,770` bytes) |
@@ -57,12 +57,12 @@ modal run scripts/modal_train_phase5.py \
   --math-think-hf-id higa2515/p6-math-qwen38-27b --math-think-revision a77f137721a5da475e2bad01e3a3347d54712388
 ```
 
-> リモート GPU でのスモーク＋再開パリティ検証を行う場合は `--steps 2 --smoke` を指定してください（設定確認のみなら `--smoke --dry-run`）。なお 4 つの `higa2515/p6-*-qwen38-27b` データセットおよび `--ja-think-hf-id` の既定値 `higa2515/ja-think-qwen38-27b` は現在非公開（HTTP 401）のため、外部環境で公開データセットのみを使う場合は独自データセット ID に差し替えるか、`--ja-nothink-weight 1.0`（日本語枠を公開 [`Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K`](https://huggingface.co/datasets/Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K) 100% に切り替え）を指定してください。
+> リモート GPU でのスモーク＋再開パリティ検証を行う場合は `--steps 2 --smoke` を指定してください（設定確認のみなら `--smoke --dry-run`）。4 つの `higa2515/p6-*-qwen38-27b` データセット（および上記の固定 revision SHA）はすべて公開されているため、そのまま再現可能です。
 
 ### パターン B: 公開済み `best.safetensors` から別環境で継続学習する
 Modal Volume の `resume_state.pt` を持たない場合、Hugging Face 上の `best.safetensors` を `--init-weights` として読み込み、新ランで継続学習します（Optimizer 状態は初期化されるため、ピーク LR は `--lr 1.5e-4`〜`3e-4` 程度に控えめにし、`--warmup-steps 80`〜`150` を推奨）。
 
-> **公開データのみで実行する場合の注意:** `--ja-think-hf-id` の既定値（`higa2515/ja-think-qwen38-27b`）も非公開リポジトリのため、公開データセットのみで走らせる場合は下記のように **`--ja-nothink-weight 1.0`** を渡して日本語ストリームを公開 `Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K` 100% に切り替えてください（自前で `scripts/gen_ja_think_vllm.py` / `scripts/gen_domain_think_vllm.py` により生成したデータを使う場合は `--data-local-dir` または独自の `--ja-think-hf-id` を指定）。
+> **データセット指定:** Phase 6c 本学習で使用した 4 つのオンポリシーデータセット（`higa2515/p6-{ja,en,code,math}-qwen38-27b`）および既定の [`higa2515/ja-think-qwen38-27b`](https://huggingface.co/datasets/higa2515/ja-think-qwen38-27b) はすべて公開済みです。下記コマンドでは Phase 6c 本学習と同じブレンド比率（`ja 100%`・`en 60%`・`code 70%`・`math 70%`）を指定しています（自前生成データを使う場合は `--data-local-dir` または独自 HF ID に差し替え可能です）。
 
 ```bash
 hf download higa2515/Qwen3.8-27B-QSA-DFly2 best.safetensors config.json draft_vocab_48k_v2.txt \
@@ -80,7 +80,10 @@ python3 scripts/train_dfly2_online.py \
   --paired-layers 47,51,55,59,63 --gamma 6 --causal-attn --mtp-fusion-mode broadcast \
   --enable-confidence-head --confidence-semantics conditional --confidence-head-weight 1.0 --ar-conf-rollout \
   --loss-mode exact --e2e-tv-weight 1.0 --dpace-target overlap --select-metric ar_greedy_tau \
-  --ja-nothink-weight 1.0 \
+  --ja-think-hf-id higa2515/p6-ja-qwen38-27b \
+  --en-think-hf-id higa2515/p6-en-qwen38-27b --en-own-weight 0.6 \
+  --code-think-hf-id higa2515/p6-code-qwen38-27b --code-own-weight 0.7 \
+  --math-think-hf-id higa2515/p6-math-qwen38-27b --math-own-weight 0.7 \
   --fp8-teacher --compile --val-samples 64 \
   --eval-draft-vocab ./ckpt-step3100/draft_vocab_48k_v2.txt
 ```

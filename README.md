@@ -15,6 +15,7 @@
 - **変換済み GGUF (`Q4_K_M` / `Q8_0` / `BF16` + QSA Indexer):** [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)
 - **ベースモデル (QSA BF16 / GGUF):** [`higa2515/Qwen3.8-27B-QSA-BF16`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) · [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF)
 - **`llama.cpp` パッチ (`0001`–`0020`, 汎用 `ggml` op のみ):** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)
+- **オンポリシー学習データセット (Phase 6c 4 ドメイン + Phase 5 JA):** [`higa2515/p6-math-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-math-qwen38-27b) · [`higa2515/p6-code-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-code-qwen38-27b) · [`higa2515/p6-en-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-en-qwen38-27b) · [`higa2515/p6-ja-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-ja-qwen38-27b) · [`higa2515/ja-think-qwen38-27b`](https://huggingface.co/datasets/higa2515/ja-think-qwen38-27b)
 - **QSA Indexer 学習リポジトリ:** [`kuraneko1/qsa-indexer-forge`](https://github.com/kuraneko1/qsa-indexer-forge)
 
 ## 目次
@@ -99,7 +100,7 @@ python3 scripts/modal_train_phase5.py --preset phase6-c-angelspec --smoke --dry-
 
 ### 1. 公開 BF16 重み（`best.safetensors`）から継続学習する（外部環境向け・推奨）
 
-> **注意:** Phase 6c 本学習で使用した 4 つの `higa2515/p6-*-qwen38-27b` データセットおよび `--ja-think-hf-id` の既定値（`higa2515/ja-think-qwen38-27b`）は非公開（HTTP 401）です。公開データセットのみで走らせる場合は下記のように `--ja-nothink-weight 1.0`（日本語枠を公開 `Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K` 100% に切り替え）を指定し、自前生成データを併用する場合は `scripts/gen_domain_think_vllm.py` の出力を `--data-local-dir` 等で指定してください。
+Phase 6c 本学習で使用した 4 ドメインのオンポリシー生成データセット（`higa2515/p6-{math,code,en,ja}-qwen38-27b`）および Phase 5 既定の `higa2515/ja-think-qwen38-27b` はすべて Hugging Face Datasets に公開されているため、外部環境からも本学習と同一のデータ比率でそのまま継続学習できます。
 
 ```bash
 pip install -U "huggingface_hub>=0.34"
@@ -116,7 +117,10 @@ python3 scripts/train_dfly2_online.py \
   --paired-layers 47,51,55,59,63 --gamma 6 --causal-attn --mtp-fusion-mode broadcast \
   --enable-confidence-head --confidence-semantics conditional --confidence-head-weight 1.0 --ar-conf-rollout \
   --loss-mode exact --e2e-tv-weight 1.0 --dpace-target overlap --select-metric ar_greedy_tau \
-  --ja-nothink-weight 1.0 \
+  --ja-think-hf-id higa2515/p6-ja-qwen38-27b \
+  --en-think-hf-id higa2515/p6-en-qwen38-27b --en-own-weight 0.6 \
+  --code-think-hf-id higa2515/p6-code-qwen38-27b --code-own-weight 0.7 \
+  --math-think-hf-id higa2515/p6-math-qwen38-27b --math-own-weight 0.7 \
   --fp8-teacher --compile --val-samples 64 \
   --eval-draft-vocab configs/draft_vocab/draft_vocab_48k_v2.txt
 ```

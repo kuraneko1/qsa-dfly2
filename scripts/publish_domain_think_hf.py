@@ -375,11 +375,11 @@ def download_all_shards_from_gdrive(gdrive_src: str, local_dir: Path) -> None:
         raise RuntimeError(f"rclone copy failed ({r.returncode}): {r.stderr.strip()[:400]}")
 
 
-def push_to_hf(hf_repo: str, shard_paths: list[Path], summary_md: str) -> str:
+def push_to_hf(hf_repo: str, shard_paths: list[Path], summary_md: str, *, private: bool = True) -> str:
     from huggingface_hub import HfApi
 
     api = HfApi()
-    api.create_repo(repo_id=hf_repo, repo_type="dataset", private=True, exist_ok=True)
+    api.create_repo(repo_id=hf_repo, repo_type="dataset", private=private, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="hf_p6_domain_") as tmp:
         stage = Path(tmp)
         ddir = stage / "data"
@@ -416,7 +416,8 @@ def main() -> None:
     p.add_argument("--max-subsource-rows", action="append", default=[], help="Optional cap per source/subsource substring (e.g. swe-smith:250)")
     p.add_argument("--drop-malformed-tags", action="store_true", help="Drop rows with unmatched </tool_call> or stray </think> in answer")
     p.add_argument("--allow-gate-warnings", action="store_true")
-    p.add_argument("--push", action="store_true", help="Actually publish normalized clean shards to private --hf-repo")
+    p.add_argument("--push", action="store_true", help="Actually publish normalized clean shards to --hf-repo")
+    p.add_argument("--public", action="store_true", help="Create/publish --hf-repo as a public dataset instead of private")
     args = p.parse_args()
 
     if args.local_dir is None and not args.gdrive_src:
@@ -458,13 +459,14 @@ def main() -> None:
         if args.push:
             if not args.hf_repo:
                 p.error("--hf-repo is required with --push")
+            vis_label = "Public" if args.public else "Private"
             readme = (
                 f"---\nconfigs:\n  - config_name: default\n    data_files:\n"
                 f"      - split: train\n        path: data/shard_*.jsonl\n---\n\n"
-                f"# {args.hf_repo.split('/')[-1]} (Private)\n\n"
+                f"# {args.hf_repo.split('/')[-1]} ({vis_label})\n\n"
                 f"Clean rows: {report['clean_rows']}, valid anchors (gamma={args.gamma}): {report['valid_anchor_rows']}\n"
             )
-            pub_res = push_to_hf(args.hf_repo, [Path(x) for x in report["merged_paths"]], readme)
+            pub_res = push_to_hf(args.hf_repo, [Path(x) for x in report["merged_paths"]], readme, private=not args.public)
             print(f"[hf-published] {args.hf_repo}: {pub_res}", flush=True)
 
 

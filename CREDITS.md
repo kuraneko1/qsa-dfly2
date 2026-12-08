@@ -51,6 +51,14 @@ This repository builds upon and draws technical inspiration from the following o
 
 Verify each upstream dataset's license terms before commercial redistribution of derived weights.
 
+### Released On-Policy Qwen3.8-27B Trace Corpora
+
+- [`higa2515/p6-math-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-math-qwen38-27b) — `9,863` clean rows (`CC-BY-4.0`)
+- [`higa2515/p6-code-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-code-qwen38-27b) — `10,349` clean rows (`CC-BY-4.0`)
+- [`higa2515/p6-en-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-en-qwen38-27b) — `14,333` clean rows (composite `CC-BY-4.0` / `ODC-BY-1.0` / `Apache-2.0` / `MIT` / [Llama 3.1 Community License](https://www.llama.com/llama3_1/license/); *Built with Llama* on `2,028` `magpie-ultra-v0.1` prompts; `0` `CC-BY-NC` rows)
+- [`higa2515/p6-ja-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-ja-qwen38-27b) — `21,766` clean rows (`CC-BY-SA-4.0`)
+- [`higa2515/ja-think-qwen38-27b`](https://huggingface.co/datasets/higa2515/ja-think-qwen38-27b) — `5,000` Phase 5 Japanese `<think>` rows (`Apache-2.0`)
+
 ### Phase 5 / `data_v2.py` & `build_draft_vocab.py` Streaming Sources
 
 - [`Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K`](https://huggingface.co/datasets/Takenoko12345678/Japanese-SFT-Qwen3.8-27B-10K) (`Apache-2.0`)

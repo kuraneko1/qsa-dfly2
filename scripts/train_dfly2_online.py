@@ -3035,7 +3035,7 @@ def main() -> None:
     p.add_argument("--ja-nothink-weight", type=float, default=0.0,
                    help="share of takenoko NoThink rows inside JA domain (0.0 = 100%% Thinking-ON)")
     p.add_argument("--ja-think-hf-id", type=str, default=data_v2.DEFAULT_JA_THINK_HF_ID,
-                   help="v2: HF dataset ID for Thinking-ON JA corpus (e.g. higa2515/ja-think-qwen38-27b-t10)")
+                   help="v2: HF dataset ID for Thinking-ON JA corpus (e.g. higa2515/p6-ja-qwen38-27b)")
     p.add_argument("--ja-think-revision", type=str, default="",
                    help="v2: optional HF git revision/SHA to pin the Thinking-ON JA corpus")
     p.add_argument("--optimizer-precision", choices=["fp32_master", "bf16"], default="fp32_master",
