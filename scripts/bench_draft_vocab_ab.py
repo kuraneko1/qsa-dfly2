@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draft-vocab v1/v2 A/B for DFly2 and MTP on the IKISUGI qsa27b engine (single-GPU local benchmark).
+"""Draft-vocab v1/v2 A/B for DFly2 and MTP on the local qsa27b custom engine (single-GPU local benchmark).
 
 Runs every prompt of configs/draft_vocab/ab_prompts_16.json (official Qwen3.8 chat template, 256 tokens) through
 plain decode (twice, determinism check) and DFly2 / MTP k=3 with {full vocab, v1, v2} x {default controller,

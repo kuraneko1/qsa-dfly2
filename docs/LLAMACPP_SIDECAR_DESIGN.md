@@ -1,9 +1,9 @@
 # llama.cpp サイドカー設計: QSA indexer と DFly2 を別ファイルで読み込む
 
-> **アーカイブ注記（旧設計メモ）:** 本文書はサイドカー実装着手時点（2026-12-05）の設計原案（3 分割パッチ案 `P1`–`P3`・F32 Indexer 試算など）です。最終出荷版は **Phase 6c 最終仕様**（`5 層 [47, 51, 55, 59, 63]`、`gamma=6`、`48,128` 語 `d2t` ショートリスト、`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` GGUF テンソル）に基づき、**Patches `0001`–`0020`** として [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（配布 GGUF・`Q8_0` Indexer を含む: [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）で公開済みです。現行モデル仕様と実測ベンチマークは [`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
+> **アーカイブ注記（旧設計メモ）:** 本文書はサイドカー実装着手時点（2026-12-05）の設計原案（3 分割パッチ案 `P1`–`P3`・F32 Indexer 試算など）です。最終出荷版は **Phase 6c 最終仕様**（`5 層 [47, 51, 55, 59, 63]`、`gamma=6`、`48,128` 語 `d2t` ショートリスト、`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` GGUF テンソル）に基づき、**Patches `0001`–`0027`** として [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（配布 GGUF・`Q8_0` Indexer を含む: [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）で公開済みです。現行モデル仕様と実測ベンチマークは [`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
 
 - 作成: 2026-12-05
-- 対象: 本家 llama.cpp `b13004`（`a105b19`）に当てるパッチ（最終公開版は Patches `0001`–`0020`）
+- 対象: 本家 llama.cpp `b13004`（`a105b19`）に当てるパッチ（最終公開版は Patches `0001`–`0027`）
 - 位置づけ: [`ENGINE_DESIGN.md`](ENGINE_DESIGN.md) は fork（Qwen3.8-27B-QSA-llama.cpp）への組み込みを前提にした旧設計。llama.cpp に関してはこの文書が置き換える。
 
 ---
@@ -23,9 +23,9 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 - 別ファイル2: DFly2 GGUF。
 - 従来のマージ済み QSA GGUF も、そのまま読めること。
 - **全世代最適化**: NVIDIA Volta（sm_70）から Blackwell（sm_120）までを同じコードで動かし、速くする。特定の世代専用のカーネルは作らない（§5）。
-- **V100 向けに書いたもの（IKISUGI/Strata、fork のカーネル、V100 の都合で選んだ型）を、全世代版の土台にしない**（§5、§6）。
+- **V100 向けに書いたもの（初期の社内検証エンジン、fork のカーネル、V100 の都合で選んだ型）を、全世代版の土台にしない**（§5、§6）。
 
-**範囲外**: IKISUGI エンジン。AMD / Metal / Vulkan の最適化（標準の ggml 演算の組み合わせなので動く可能性はあるが、検証対象にしない）。学習側の変更。
+**範囲外**: 初期の社内検証エンジン。AMD / Metal / Vulkan の最適化（標準の ggml 演算の組み合わせなので動く可能性はあるが、検証対象にしない）。学習側の変更。
 
 ---
 
@@ -190,7 +190,7 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 ## 5. 全世代最適化の方針
 
 - **ルール0: V100 向けに書いたものを、全世代版にしない。**
-  - IKISUGI/Strata と fork（Qwen3.8-27B-QSA-llama.cpp）は V100 向けに書かれている。そこから次のものを持ち込まない。
+  - 初期の社内検証エンジンと fork（Qwen3.8-27B-QSA-llama.cpp）は V100 向けに書かれている。そこから次のものを持ち込まない。
     - カーネル（`ggml-cuda/qsa-attn*`、DFly2 の CUDA 実装など）
     - V100 向けの高速経路や起動条件
     - 環境変数のスイッチ
@@ -224,7 +224,7 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 - BF16 の速い演算（Tensor Core）は Ampere（sm_80）以降にしかない。Volta と Turing にはない。本家の cuBLAS 経路は、そういう GPU で BF16 の重みを大きいバッチで掛けるとき、F32 計算に切り替える。
 - 本家の Flash Attention は F32 で累積する。一方、量子化した重みを大きいバッチで掛ける cuBLAS 経路は、明示しない限り F16 で計算する。
 - 量子化行列積では活性化を Q8_1 に量子化し、そのスケールは FP16 で持つ。Q8_0 や Q4_K の重みのスケールも FP16 である。
-- llama.cpp の GDN の再帰状態は F32 である。IKISUGI #4 で問題になった BF16 への丸めは、ここでは起きない。KV キャッシュの既定は F16 である。
+- llama.cpp の GDN の再帰状態は F32 である。初期検証実装で問題になった BF16 への丸めは、ここでは起きない。KV キャッシュの既定は F16 である。
 
 ### 6.2 ルール
 
@@ -272,9 +272,9 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf \
 ## 9. 未決事項（すべて解決済み）
 
 - ~~`--qsa-dense` は必要か~~ → **解決済み:** 最初の版では作らない方針どおり省略（2026-12-05）。QSA 無効化比較は `--qsa-indexer` 未指定のベース GGUF で直接測定可能（[`EVALUATION.md`](EVALUATION.md) §2）。
-- ~~パッチの置き場所（推奨: GitHub の新しいリポジトリ）~~ → **解決済み:** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patches `0001`–`0020`、変換スクリプト `convert_dfly2_to_gguf.py` / `convert_qsa_indexer_to_gguf.py` / `scripts/qsa-strip-indexer.py` 同梱）にて公開。
+- ~~パッチの置き場所（推奨: GitHub の新しいリポジトリ）~~ → **解決済み:** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patches `0001`–`0027`、変換スクリプト `convert_dfly2_to_gguf.py` / `convert_qsa_indexer_to_gguf.py` / `scripts/qsa-strip-indexer.py` 同梱）にて公開。
 - ~~indexer GGUF の公開先（推奨: DFly2 と同じ新しい HF リポジトリ）~~ → **解決済み:** [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF) にて QSA Indexer v2（`Q8_0` / `F32`）および DFly2（`Q4_K_M` / `Q8_0` / `BF16`）を同梱公開。
-- ~~本家への提出を目指すか~~ → **解決済み:** 汎用 `ggml` op のみで構成した独立パッチ群（`0001`–`0020`）として [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar) で保守・配布し、上流提案可能な粒度で管理。
+- ~~本家への提出を目指すか~~ → **解決済み:** 汎用 `ggml` op のみで構成した独立パッチ群（`0001`–`0027`）として [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar) で保守・配布し、上流提案可能な粒度で管理。
 
 ---
 

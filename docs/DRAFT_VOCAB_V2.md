@@ -1,11 +1,11 @@
 # Draft-head ショートリスト v2（`draft_vocab_48k_v2.txt`）
 
-> **アーカイブ注記（旧設計メモ）:** 本文書後半の A/B 速度実測は Phase 4 時点の中間モデル（`dfly2-p4`, `gamma=5`）およびカスタム検証バイナリによる記録です。この **`48,128` 語ショートリスト（`draft_vocab_48k_v2.txt`）自体は最終 Phase 6c でもそのまま採用**されており、最終版（`5 層 [47, 51, 55, 59, 63]`、`gamma=6`、GGUF 内 `d2t` テンソル＋`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` テンソル）および `llama.cpp` パッチ群 **`0001`–`0020`**（[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)、[`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）の現行仕様とベンチマークは [`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
+> **アーカイブ注記（旧設計メモ）:** 本文書後半の A/B 速度実測は Phase 4 時点の中間モデル（`dfly2-p4`, `gamma=5`）およびカスタム検証バイナリによる記録です。この **`48,128` 語ショートリスト（`draft_vocab_48k_v2.txt`）自体は最終 Phase 6c でもそのまま採用**されており、最終版（`5 層 [47, 51, 55, 59, 63]`、`gamma=6`、GGUF 内 `d2t` テンソル＋`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` テンソル）および `llama.cpp` パッチ群 **`0001`–`0027`**（[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)、[`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）の現行仕様とベンチマークは [`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
 
 - **ファイル**: [`configs/draft_vocab/draft_vocab_48k_v2.txt`](../configs/draft_vocab/draft_vocab_48k_v2.txt)（48,128 ID、1 行 1 ID、昇順）
 - **評価レポート**: [`configs/draft_vocab/draft_vocab_48k_v2.report.json`](../configs/draft_vocab/draft_vocab_48k_v2.report.json)
 - **ビルダー**: [`scripts/build_draft_vocab.py`](../scripts/build_draft_vocab.py)（テスト: [`tests/test_build_draft_vocab.py`](../tests/test_build_draft_vocab.py)）
-- **使い方（IKISUGI M15）**: `--draft-vocab-file ./models/qsa27b/draft_vocab_48k_v2.txt`。サイズが同じなので、VRAM と `draft_head` の時間は v1 と変わらない。
+- **使い方（初期検証バイナリ）**: `--draft-vocab-file ./models/qsa27b/draft_vocab_48k_v2.txt`。サイズが同じなので、VRAM と `draft_head` の時間は v1 と変わらない。
 - **V100 32GB での A/B 結果（末尾の節）**: MTP k=3 は全体で +13%（51.3 → 58.1 tok/s）、日本語では +11〜23%。DFly2 は +3%（44.0 → 45.4 tok/s）。
 
 ## なぜ作り直したか

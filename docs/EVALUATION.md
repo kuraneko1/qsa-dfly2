@@ -1,11 +1,11 @@
 # 評価・切り分け・Logit Lens 解析
 
-公開 BF16 チェックポイント [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)（`dfly2-p6c-angelspec-v2`, Step 3100）から変換した配布 GGUF [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF) を、[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patches `0001`–`0020` / Patch `0020`, 汎用 `ggml` op のみ）上で実測した結果と、MTP との差の原因を切り分けた診断ログです。
+公開 BF16 チェックポイント [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)（`dfly2-p6c-angelspec-v2`, Step 3100）から変換した配布 GGUF [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF) を、[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（Patches `0001`–`0027`、速度計測は Patch `0020`・262k VRAM 検証は Patch `0027`、汎用 `ggml` op のみ）上で実測した結果と、MTP との差の原因を切り分けた診断ログです。
 
 - **平均受理長 `tau` ($\tau$) の定義:** $\tau = 1 + (\text{平均受理ドラフトトークン数})$（検証 1 ラウンドあたりに確定する総トークン数の平均。ドラフトが全棄却でもターゲット検証のボーナストークン 1 個が進むため $\tau \ge 1$）。
 - **DMTP（Draft Multi-Token Prediction, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)）:** スロット 1 を高精度なターゲット内蔵 MTP 層（`blk.64`）で予測し、スロット `2..N` を DFly2 サイドカーで一括補完するハイブリッド構成（`LLAMA_DFLY2_DMTP=1`）。
 
-## 1. エンドツーエンド速度（V100 32GB 単体, Greedy, `-ngl 99 -np 1 -fa 1`）
+## 1. エンドツーエンド速度（V100 32GB 単体, Greedy, `-ngl 99 -np 1 -fa on`）
 
 使用ファイル: `Qwen3.8-27B-Q4_K_M.gguf` + `qsa-indexer-v2-q8_0.gguf`（55.7 MB）+ `dfly2-p6c-Q4_K_M.gguf`（1.26 GB）。既定の適応ドラフト長制御（`LLAMA_SPEC_ADAPTIVE=1`）有効時の実測値です。
 
@@ -17,6 +17,7 @@
 | QSA + DMTP `n_max=3` (`LLAMA_DFLY2_DMTP=1`) | `57.96 t/s` (`66.62 / 57.97 / 49.29`) | `1.53×` | `46.76 t/s` (`53.74 ms/rnd`, `tau=2.53`) | `1.41×` | PASS |
 | **QSA + 内蔵 MTP `n_max=3`** | **`63.68 t/s`** (`71.42 / 64.93 / 54.68`) | **`1.68×`** | **`58.63 t/s`** (`54.30 ms/rnd`, `tau=3.20`) | **`1.76×`** | PASS |
 
+- **262k フルコンテキスト VRAM（Patch `0027`, `-c 262144 -ctk q8_0 -ctv q8_0 -fa on --spec-draft-n-ubatch 128`）:** Patch `0026` による FlashAttention `f16_extra`（`1,024 MiB`）除去および Patch `0027` による DFly2 結合重み重複排除（`~765 MiB` 削減）の結果、単体 V100 32GB で **`27.1 GiB`（空き `4.6 GiB`）** にて安定稼働（4 条件 VRAM 比較の詳細は [`llama.cpp-qsa-sidecar/VERIFICATION.md`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/blob/main/VERIFICATION.md)）。
 - 1 ラウンドあたりの実行時間自体は `code` で **DFly2 (`42.44 ms/rnd`) < MTP (`45.16 ms/rnd`)** と DFly2 が高速ですが、受理長 `tau`（`2.51` vs `2.94`）の差で MTP が総合速度で上回っています。
 
 ## 2. 量子化・QSA 疎化の切り分け（8k `n_max=3`, `LLAMA_SPEC_ADAPTIVE=0`）

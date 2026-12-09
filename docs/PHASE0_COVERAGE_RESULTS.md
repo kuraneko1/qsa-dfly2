@@ -1,6 +1,6 @@
 # Phase 0 実測レポート：QSA v2 Indexer ブロック内 Top-512 カバー率
 
-> **アーカイブ注記（旧設計メモ）:** 本文書は学習着手前（Phase 0）の Index Share 成立検証メモです。ここで初期採用した 3 層 `[51, 55, 59]`・`gamma=5` は、最終公開版 **Phase 6c** では **`5 層 [47, 51, 55, 59, 63]`**・**`gamma=6`**・**`48,128` 語 `d2t` ショートリスト**（GGUF: `dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` テンソル）へ拡張され、`llama.cpp` パッチ群 **`0001`–`0020`**（[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)、[`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）で動作します。現行仕様と最終評価は [`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
+> **アーカイブ注記（旧設計メモ）:** 本文書は学習着手前（Phase 0）の Index Share 成立検証メモです。ここで初期採用した 3 層 `[51, 55, 59]`・`gamma=5` は、最終公開版 **Phase 6c** では **`5 層 [47, 51, 55, 59, 63]`**・**`gamma=6`**・**`48,128` 語 `d2t` ショートリスト**（GGUF: `dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` テンソル）へ拡張され、`llama.cpp` パッチ群 **`0001`–`0027`**（[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)、[`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）で動作します。現行仕様と最終評価は [`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
 
 DFly2（[arXiv:2611.34776](https://arxiv.org/abs/2611.34776) Section 3.3）が成立するための大前提である「**1ステップ前（row $A-1$）にターゲットの Indexer が選んだ Top-512 ブロックが、続くドラフトスロット $A, A+1, \dots, A+\gamma-1$ の重要スコア質量をどれだけカバーできるか（Top-K Mass Coverage）**」を、ローカル実機で実測した。
 

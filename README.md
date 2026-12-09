@@ -14,7 +14,7 @@
 - **BF16 チェックポイント (Step 3100):** [`higa2515/Qwen3.8-27B-QSA-DFly2`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2)
 - **変換済み GGUF (`Q4_K_M` / `Q8_0` / `BF16` + QSA Indexer):** [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)
 - **ベースモデル (QSA BF16 / GGUF):** [`higa2515/Qwen3.8-27B-QSA-BF16`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-BF16) · [`higa2515/Qwen3.8-27B-QSA-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-GGUF)
-- **`llama.cpp` パッチ (`0001`–`0020`, 汎用 `ggml` op のみ):** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)
+- **`llama.cpp` パッチ (`0001`–`0027`, 汎用 `ggml` op のみ):** [`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)
 - **オンポリシー学習データセット (Phase 6c 4 ドメイン + Phase 5 JA):** [`higa2515/p6-math-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-math-qwen38-27b) · [`higa2515/p6-code-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-code-qwen38-27b) · [`higa2515/p6-en-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-en-qwen38-27b) · [`higa2515/p6-ja-qwen38-27b`](https://huggingface.co/datasets/higa2515/p6-ja-qwen38-27b) · [`higa2515/ja-think-qwen38-27b`](https://huggingface.co/datasets/higa2515/ja-think-qwen38-27b)
 - **QSA Indexer 学習リポジトリ:** [`kuraneko1/qsa-indexer-forge`](https://github.com/kuraneko1/qsa-indexer-forge)
 
@@ -43,7 +43,7 @@
 - 48,128 語の縮小ドラフト語彙（`configs/draft_vocab/draft_vocab_48k_v2.txt`）を構築・A/B 評価する（`scripts/build_draft_vocab.py`）
 - 凍結した `Qwen3.8-27B-QSA-BF16` 教師モデルから、4 ドメイン均衡（`math / code / en / ja`）・最大 16,384 token のオンライン蒸留を実行する（`scripts/train_dfly2_online.py`, `scripts/modal_train_phase5.py`）
 - WSD スケジュール（`resume_state_pre_decay.pt` からのステップ延長）または公開 `best.safetensors`（`--init-weights`）から継続学習を実行する
-- 学習済み BF16 重みを `llama.cpp-qsa-sidecar` パッチ（`0001`–`0020`）で GGUF 変換・量子化し、単体 GPU で推論評価する
+- 学習済み BF16 重みを `llama.cpp-qsa-sidecar` パッチ（`0001`–`0027`）で GGUF 変換・量子化し、単体 GPU で推論評価する
 
 ## ドキュメント
 
@@ -147,7 +147,7 @@ modal run scripts/modal_train_phase5.py \
 
 ## GGUF 変換と `llama.cpp` 実行
 
-[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（パッチ `0001`–`0020`）を適用した `llama.cpp` で変換・量子化・推論します（生成される DFly2 GGUF は `dfly2.*` KV メタデータと接頭辞なし `blk.{i}.*` / `d2t` テンソルを持ちます）。
+[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)（パッチ `0001`–`0027`）を適用した `llama.cpp` で変換・量子化・推論します（生成される DFly2 GGUF は `dfly2.*` KV メタデータと接頭辞なし `blk.{i}.*` / `d2t` テンソルを持ちます）。
 
 ```bash
 # BF16 -> GGUF -> Q4_K_M / Q8_0
@@ -164,14 +164,16 @@ python3 convert_dfly2_to_gguf.py /path/to/qsa-dfly2/ckpt-step3100/best.safetenso
 ./build/bin/llama-server -m Qwen3.8-27B-Q4_K_M.gguf \
   --qsa-indexer qsa-indexer-v2-q8_0.gguf \
   --spec-type draft-dfly2 -md dfly2-p6c-Q4_K_M.gguf -ngld 99 \
-  --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa 1
+  --spec-draft-n-max 3 -c 40960 -ctk q8_0 -ctv q8_0 -ngl 99 -np 1 -fa on
 ```
+
+262k フルコンテキスト（`-c 262144`）で動かす場合は `--spec-draft-n-ubatch 128` を追加してください（Patches `0026`–`0027` の `f16_extra` 削減と DFly2 結合重み重複排除により、単体 V100 32GB で **27.1 GiB / 空き 4.6 GiB** にて動作します。詳細は [`VERIFICATION.md`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/blob/main/VERIFICATION.md)）。
 
 `-m` には [`unsloth/Qwen3.8-27B-GGUF`](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) などの未マージ dense GGUF をそのまま渡せます。マージ済み QSA GGUF から Indexer を分離する場合はサイドカー側の `scripts/qsa-strip-indexer.py` を使用してください（MTP / DMTP 実行時は `--drop-nextn` を指定しないこと）。
 
 ## 実測値・切り分け・Logit Lens の入口
 
-V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0020` + `qsa-indexer-v2-q8_0.gguf`, 汎用 `ggml` op のみ）の要約です。**DMTP**（Draft Multi-Token Prediction, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)）はスロット 1 をターゲット内蔵 MTP（`blk.64`）、スロット `2..N` を DFly2 で生成するハイブリッド構成（`LLAMA_DFLY2_DMTP=1`）です。
+V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0020` で速度計測、Patch `0027` で 262k VRAM 検証 + `qsa-indexer-v2-q8_0.gguf`, 汎用 `ggml` op のみ）の要約です。**DMTP**（Draft Multi-Token Prediction, [arXiv:2611.37561](https://arxiv.org/abs/2611.37561)）はスロット 1 をターゲット内蔵 MTP（`blk.64`）、スロット `2..N` を DFly2 で生成するハイブリッド構成（`LLAMA_DFLY2_DMTP=1`）です。
 
 | 構成 | 8k 平均 (`math / code / ja`) | 27.4k (`-c 40960`, `q8_0` KV) | Needle `AURORA-9421` |
 |---|---:|---:|:---:|
@@ -182,6 +184,8 @@ V100 32GB 単体（`llama.cpp-qsa-sidecar` Patch `0020` + `qsa-indexer-v2-q8_0.g
 
 - **切り分け結果 (`code`, 8k):** `Q4_K_M` 量子化ロスは `-0.04 tau`、QSA 疎化ロスは `-0.03 tau` に過ぎず、MTP との差（`tau 2.51` vs `2.94`）の大半は Step 3100 時点のドラフタモデル側。
 - **Logit Lens 知見 (`code`, `Q8_0`):** バックボーン前半 `L0`–`L3` が `15%→25%` で停滞し `L4` で急に立ち上がる点、および `s2`–`s4` における `IntraBlockCorrection` 修正量の約 9 割を `CorrSwiGLU`（`+25〜+33pt`）が担い Cross/Prefix Attention の寄与が小さい点を確認。
+
+- **262k VRAM 検証（Patch `0027`, `-c 262144 -ctk q8_0 -ctv q8_0 -fa on`）:** Base Dense は単体 32GB で OOM となる条件で、QSA + DFly2 `Q4_K_M` は **`27.1 GiB`（空き `4.6 GiB`）** に収束（[`VERIFICATION.md`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar/blob/main/VERIFICATION.md)）。
 
 詳細は [評価・切り分け・Logit Lens](docs/EVALUATION.md) を参照してください。
 

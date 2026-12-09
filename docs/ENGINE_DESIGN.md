@@ -1,6 +1,6 @@
 # 推論エンジン統合設計（llama.cpp QSA 先行 → Strata 将来統合）
 
-> **アーカイブ注記（旧設計メモ）:** 本文書は Phase 1 時点の初期エンジン設計メモ（3 層 `[51, 55, 59]`、`gamma=5`、テンソル接頭辞 `dfly2.blk.{i}.*`、専用 fork 前提）であり、最終公開版の仕様とは異なります。最終 Phase 6c（`5 層 [47, 51, 55, 59, 63]`、`gamma=6`、`48,128` 語 `d2t` ショートリスト、`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` GGUF テンソル）および本家 `llama.cpp` 向けサイドカーパッチ群 **`0001`–`0020`**（[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)、配布 GGUF: [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）の現行仕様・実測結果については、[`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
+> **アーカイブ注記（旧設計メモ）:** 本文書は Phase 1 時点の初期エンジン設計メモ（3 層 `[51, 55, 59]`、`gamma=5`、テンソル接頭辞 `dfly2.blk.{i}.*`、専用 fork 前提）であり、最終公開版の仕様とは異なります。最終 Phase 6c（`5 層 [47, 51, 55, 59, 63]`、`gamma=6`、`48,128` 語 `d2t` ショートリスト、`dfly2.*` KV メタデータ＋接頭辞なし `blk.{i}.*` GGUF テンソル）および本家 `llama.cpp` 向けサイドカーパッチ群 **`0001`–`0027`**（[`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar)、配布 GGUF: [`higa2515/Qwen3.8-27B-QSA-DFly2-GGUF`](https://huggingface.co/higa2515/Qwen3.8-27B-QSA-DFly2-GGUF)）の現行仕様・実測結果については、[`ARCHITECTURE.md`](ARCHITECTURE.md) および [`EVALUATION.md`](EVALUATION.md) を参照してください。
 
 本ドキュメントでは、`kuraneko1/Qwen3.8-27B-QSA-llama.cpp` へ DFly2 を最小依存で組み込む設計と、将来の **Strata** 統合を見据えた共通フォーマット・境界設計を定義する。
 

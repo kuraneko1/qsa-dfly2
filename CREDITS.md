@@ -39,7 +39,7 @@ This repository builds upon and draws technical inspiration from the following o
 
 ## Inference Engines & Kernel References
 
-- **llama.cpp-qsa-sidecar ([`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar))** — `MIT` License (Patches `0001`–`0020` for QSA v2 Indexer & DFly2 sidecar execution)
+- **llama.cpp-qsa-sidecar ([`kuraneko1/llama.cpp-qsa-sidecar`](https://github.com/kuraneko1/llama.cpp-qsa-sidecar))** — `MIT` License (Patches `0001`–`0027` for QSA v2 Indexer & DFly2 sidecar execution)
 - **llama.cpp ([`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp))** — `MIT` License
 - **Strata ([`Niko1221/Strata`](https://github.com/Niko1221/Strata))** — `MIT` License
 - **ninfer-volta ([`drcain1/ninfer-volta`](https://github.com/drcain1/ninfer-volta))** — `Apache-2.0` License
